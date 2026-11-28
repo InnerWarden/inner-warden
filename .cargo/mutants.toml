@@ -44,6 +44,9 @@ minimum_test_timeout = 300
 # and the mutant is tested again (and reported again, until the regex is
 # moved with it); it never hides another mutant.
 exclude_re = [
+  # An assignment never ends on the byte its command starts on: a blank or a
+  # separator stands between them, and a prefix assignment starts there.
+  'src/shell/ssh_client\.rs:949:42: replace > with >= in value_given_once',
   # A text over 64 bytes is no address, and neither is one of exactly 64:
   # four parts of at most 13 bytes and three dots make 55.
   'mcp_proxy/taint\.rs:1562:38: replace > with >= in inet_aton',
