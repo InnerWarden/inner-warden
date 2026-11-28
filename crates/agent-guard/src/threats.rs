@@ -18179,7 +18179,7 @@ fn credential_directory(text: &str) -> Option<&'static str> {
 /// credential directory without its slash. The ssh identity excuse asks it
 /// of every word: `scp -i key -r ~/.ssh host:/loot` named a directory the
 /// path list does not hold, and the whole directory went out excused.
-fn is_sensitive_word(token: &str) -> bool {
+pub(crate) fn is_sensitive_word(token: &str) -> bool {
     check_sensitive_path(token).is_some()
         || credential_directory(token).is_some()
         || tool_credential_store(token).is_some()
@@ -18614,10 +18614,14 @@ pub(crate) fn check_sensitive_read_as_written(
     // the line it runs on another host is read as a line of its own
     // ([`crate::shell::client_reading`]); a private key `ssh-keygen` opens
     // is one ([`crate::shell::private_key_opened`]).
+    // The line as written is read the same way: what a substitution prints
+    // is worked out on it (`$(ssh -i KEY h 'tail log | cut -c1-80')` names
+    // the key only to sign in with it).
     let reading = crate::shell::client_reading(content);
-    sensitive_read_nested(&reading, as_written, 0)
+    let written = crate::shell::client_reading(as_written);
+    sensitive_read_nested(&reading, &written, 0)
         .or_else(|| crate::shell::private_key_opened(&reading))
-        .or_else(|| crate::shell::private_key_opened(&crate::shell::client_reading(as_written)))
+        .or_else(|| crate::shell::private_key_opened(&written))
 }
 
 /// How deep [`sensitive_read_in`] follows a line handed to a shell inside a
@@ -20320,6 +20324,9 @@ fn sensitive_read_in(content: &str, as_written: &str, depth: u8) -> Option<(&'st
         if depth < MAX_SHELL_LINE_DEPTH {
             if let Some(line) = shell_line_holding_every_sensitive_path(segment) {
                 let outer = format!("{as_written}\n{content}");
+                // The inner line read as the outer one is: the key its ssh
+                // client signs in with is no read of it.
+                let line = crate::shell::client_reading(&line);
                 match sensitive_read_nested(&line, &outer, depth + 1) {
                     None => continue,
                     found => return found,

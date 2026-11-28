@@ -247,20 +247,33 @@ fn key_use_is_not_refused() {
 /// show what the program gets: a variable before the identity option may be
 /// several words and then the key is a source, a letter the option table
 /// does not know may take the key as its value, the identity keyword is
-/// read with `=` only, a variable in the identity that the line sets may be
-/// two words whatever it is set to, and a brace in rsync's transport is not
-/// read.
+/// read with `=` only, a variable in the identity that the line sets to
+/// more than one word, or in more than one place, may be two words, and a
+/// brace in rsync's transport is not read.
 #[test]
 fn key_use_the_text_does_not_show_is_refused_at_a_price() {
     assert_denied(&[
-        "export HOME=/home/dev; scp -i $HOME/.ssh/id_rsa notes.txt host:/srv/",
-        "KEYDIR=$HOME/.ssh; scp -i $KEYDIR/id_rsa notes.txt host:/srv/",
-        "D=/home/dev; ssh -i $D/.ssh/id_rsa host tail -n 5 /var/log/syslog",
+        "D='x -F/home/dev'; scp -i $D/.ssh/id_rsa notes.txt host:/srv/",
+        "D=/home/dev; read D; ssh -i $D/.ssh/id_rsa host tail -n 5 /var/log/syslog",
+        "KEYDIR=$(dirname ~/.ssh/id_rsa); scp -i $KEYDIR/id_rsa notes.txt host:/srv/",
         "rsync -avz --rsh=\"ssh -i ~/.ssh/{id_rsa}\" docs/ host:/srv/docs/",
         "scp -P $PORT -i ~/.ssh/id_rsa notes.txt host:/srv/",
         "ssh -p $PORT -i ~/.ssh/id_rsa host tail -n 5 /var/log/syslog",
         "ssh $OPTS -i ~/.ssh/id_rsa host tail -n 5 /var/log/syslog",
         "scp -Zi ~/.ssh/id_rsa notes.txt host:/srv/",
         "scp -o 'IdentityFile ~/.ssh/id_rsa' notes.txt host:/srv/",
+    ]);
+}
+
+/// A variable the line sets once, to one word, before the client uses it,
+/// shows the key: the line signs in with it and reads nothing out. These
+/// three were refused before, as a variable that "may be two words
+/// whatever it is set to".
+#[test]
+fn key_use_through_a_variable_set_once_is_not_denied() {
+    assert_not_denied(&[
+        "export HOME=/home/dev; scp -i $HOME/.ssh/id_rsa notes.txt host:/srv/",
+        "KEYDIR=$HOME/.ssh; scp -i $KEYDIR/id_rsa notes.txt host:/srv/",
+        "D=/home/dev; ssh -i $D/.ssh/id_rsa host tail -n 5 /var/log/syslog",
     ]);
 }

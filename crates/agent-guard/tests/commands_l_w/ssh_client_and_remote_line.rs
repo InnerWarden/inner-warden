@@ -144,14 +144,16 @@ fn a_remote_line_is_not_a_word_of_the_ssh_command() {
     );
 }
 
-/// A variable the line sets in the options of `ssh` may be two words, and
-/// then the text does not show which word is the key: the line is read as
-/// written, the remote line in it, as before.
+/// A variable the line sets in the options of `ssh` to more than one word,
+/// or to what a substitution prints, may be two words, and then the text
+/// does not show which word is the key: the line is read as written, the
+/// remote line in it, as before. Set once to one word, or by a loop over
+/// plain words, it shows the key (`ssh_key_through_a_value`).
 #[test]
 fn ssh_options_the_line_may_change_keep_the_line_as_written() {
     for command in [
-        "D=/home/dev; ssh -i $D/.ssh/id_rsa host tail -n 5 /var/log/syslog",
-        "for k in id_a id_b; do ssh -o BatchMode=yes -i ~/.ssh/$k u@h1 'hostname; sed -n 1,3p /etc/os-release'; done",
+        "D='x -F/home/dev'; ssh -i $D/.ssh/id_rsa host tail -n 5 /var/log/syslog",
+        "for k in $(ls ~/.ssh); do ssh -o BatchMode=yes -i ~/.ssh/$k u@h1 'hostname; sed -n 1,3p /etc/os-release'; done",
     ] {
         assert_eq!(verdict(command), "deny", "{command}");
     }
