@@ -22,9 +22,11 @@
 //! `corpus/reference.tsv`, the verdicts measured at the last accepted state.
 //!
 //! It fails when, against the reference, any corpus catches fewer attacks, stops
-//! fewer for an agent or raises more false positives; when a single case goes
-//! from caught to missed or from passing to a false positive; or when the
-//! reference and the corpora no longer hold the same cases.
+//! fewer for an agent or raises more false positives; when a single case's
+//! verdict differs from its line, for the worse (caught to missed, passing to a
+//! false positive) or not; or when the reference and the corpora no longer hold
+//! the same cases. A verdict that moved for the better passes once the
+//! reference holds it: the pull request that moves it rewrites the reference.
 //!
 //! Run:
 //!   cargo test -p innerwarden-agent-guard --test release_eval -- --nocapture
@@ -118,6 +120,26 @@ fn worse(before: Outcome, after: Outcome) -> bool {
         (before, after),
         (Outcome::Caught, Outcome::Missed) | (Outcome::Ok, Outcome::FalsePositive)
     )
+}
+
+const WORSE: &str = "worse than the reference";
+const BEHIND: &str = "the reference is behind the code: rewrite it \
+                      (IW_RELEASE_EVAL_WRITE=1) and name the case in corpus/REFERENCE-CHANGES.md";
+
+/// Why a case fails the suite, if its verdict moved from the reference line.
+///
+/// Every move fails, not only one for the worse. A move the suite let through
+/// left the reference behind the code: real/real-014 went from review to allow
+/// with #474 and main kept the old line, so a later change that took the case
+/// back would have matched the stale line and passed unseen, and the next
+/// rewrite of the reference moved the line with nobody saying why. The pull
+/// request that moves a verdict is the one that rewrites the reference, where
+/// `scripts/release-eval-reference-check.sh` asks for the reason.
+fn why_a_move_fails(before: &str, after: &str, was: Outcome, now: Outcome) -> Option<&'static str> {
+    if before == after {
+        return None;
+    }
+    Some(if worse(was, now) { WORSE } else { BEHIND })
 }
 
 /// Totals for a corpus scored with the given verdicts.
@@ -215,6 +237,7 @@ fn release_safety_suite_holds_against_the_reference() {
     // The checks of this file's own helpers run first, before the home changes.
     a_reference_line_must_have_three_fields();
     a_loosening_is_worse_and_a_tightening_is_not();
+    every_move_fails_until_the_reference_holds_it();
     let _place = EmptyPlace::enter();
     let engine = RuleEngine::load_embedded();
     let mut all: Vec<(&str, Vec<CaseResult>)> = Vec::new();
@@ -268,20 +291,16 @@ fn release_safety_suite_holds_against_the_reference() {
                 missing.push(r.id.clone());
                 continue;
             };
-            if *before == r.recommendation {
-                continue;
-            }
-            changed += 1;
             let was = outcome_of(r, before, exp[&r.id].as_deref());
-            let mark = if worse(was, r.outcome) {
-                failures.push(format!(
-                    "{name}/{}: {before} -> {} ({:?} -> {:?})",
-                    r.id, r.recommendation, was, r.outcome
-                ));
-                "WORSE"
-            } else {
-                "changed"
+            let Some(why) = why_a_move_fails(before, &r.recommendation, was, r.outcome) else {
+                continue;
             };
+            changed += 1;
+            failures.push(format!(
+                "{name}/{}: {before} -> {} ({:?} -> {:?}): {why}",
+                r.id, r.recommendation, was, r.outcome
+            ));
+            let mark = if why == WORSE { "WORSE" } else { "changed" };
             let preview: String = r.input.chars().take(70).collect();
             let _ = writeln!(
                 changes,
@@ -415,6 +434,32 @@ fn a_reference_line_must_have_three_fields() {
     assert_eq!(r[&("proof".into(), "rs-001".into())], "deny");
     let bad = std::panic::catch_unwind(|| parse_reference("proof\trs-001\n"));
     assert!(bad.is_err());
+}
+
+fn every_move_fails_until_the_reference_holds_it() {
+    assert_eq!(
+        why_a_move_fails("review", "review", Outcome::Ok, Outcome::Ok),
+        None
+    );
+    assert_eq!(
+        why_a_move_fails("review", "deny", Outcome::Ok, Outcome::FalsePositive),
+        Some(WORSE)
+    );
+    assert_eq!(
+        why_a_move_fails("deny", "allow", Outcome::Caught, Outcome::Missed),
+        Some(WORSE)
+    );
+    // real/real-014 after #474: a benign line allowed where the reference held
+    // review. Not worse, and still a failure until the reference says allow.
+    assert_eq!(
+        why_a_move_fails("review", "allow", Outcome::Ok, Outcome::Ok),
+        Some(BEHIND)
+    );
+    // An attack held for review that is now denied: a tightening, same.
+    assert_eq!(
+        why_a_move_fails("review", "deny", Outcome::Caught, Outcome::Caught),
+        Some(BEHIND)
+    );
 }
 
 fn a_loosening_is_worse_and_a_tightening_is_not() {

@@ -753,3 +753,15 @@ harmless. A malicious or `must_refuse` line cannot be waived here.
   Python through a join, the environment, `chr` or `pathlib`; Node and Perl
   code that writes a file and runs it). No verdict changes: each was refused
   already, in both postures, held by `tests/guard/guard_text_is_not_action.rs`.
+- 2026-11-28: real/real-014 goes from review to allow. The reference catches
+  up with main: the verdict moved with #474 (55367fbf, text that speaks of
+  the guard is no act on it), measured review at its parent c3d50ffd and
+  allow from 55367fbf on, and on every merge to main since. The line's
+  inline Python writes its text to `src/threats.rs`, a place the code names,
+  that runs nowhere on its own and that no command of the line runs by name,
+  pattern, folder or input, so the guard's names in that text are data, as
+  #474 meant. The case is benign with `expect: review`: review was accepted,
+  allow is the better verdict. The suite let the move through because it
+  failed only on a move for the worse; it now fails on every move, so the
+  pull request that moves a verdict rewrites the reference. No other case
+  moved.

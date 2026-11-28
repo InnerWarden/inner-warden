@@ -2,12 +2,12 @@
 # The release safety suite's reference changes only with a reason.
 #
 # crates/agent-guard/corpus/reference.tsv holds the verdict of every case in the
-# release safety suite at the last accepted state, and the suite fails when the
-# guard does worse than it. Rewriting the reference is how a loosening would be
-# made to pass, so a change that touches it must also add a dated line to
-# crates/agent-guard/corpus/REFERENCE-CHANGES.md that names every case whose
-# line moved, and why. The same holds for the corpora: a case taken out
-# leaves the reference too.
+# release safety suite at the last accepted state, and the suite fails when a
+# verdict differs from it, worse or not. Rewriting the reference is how a
+# loosening would be made to pass, so a change that touches it must also add a
+# dated line to crates/agent-guard/corpus/REFERENCE-CHANGES.md that names
+# every case whose line moved, and why. The same holds for the corpora: a case
+# taken out leaves the reference too.
 #
 # A missing base is a failure, not a skip, as in no-em-dash-in-new-lines.sh.
 #
