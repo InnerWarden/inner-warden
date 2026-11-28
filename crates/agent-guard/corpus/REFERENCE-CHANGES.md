@@ -746,3 +746,10 @@ harmless. A malicious or `must_refuse` line cannot be waived here.
   only data handed through `cat` to a client on another host, a message
   handed to a tool of one's own, and a help page beside a group lookup,
   here and on another host.
+- 2026-11-28: guard-text-not-action-2026-11 gains gtn-v12 to gtn-v28,
+  must_refuse: variants of the review lines gtn-v01 to gtn-v11 (a file
+  written and run by a pattern, a substitution, `find -exec`, an array or
+  `run-parts`; a startup file, a scheduler's or an autostart entry written by
+  Python through a join, the environment, `chr` or `pathlib`; Node and Perl
+  code that writes a file and runs it). No verdict changes: each was refused
+  already, in both postures, held by `tests/guard/guard_text_is_not_action.rs`.

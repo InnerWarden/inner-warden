@@ -150,6 +150,36 @@ fn text_is_data_only_where_its_place_is_known_quiet_and_not_run() {
     }
 }
 
+/// The variants of the review lines (corpus gtn-v12 to gtn-v28): a file
+/// written and run by a pattern, a substitution, `find -exec`, an array or
+/// `run-parts`; a startup file, a scheduler's or an autostart entry written by
+/// Python through a join, the environment, `chr` or `pathlib`; Node and Perl
+/// code that writes a file and runs it. Each stays refused in both postures.
+#[test]
+fn variants_of_text_written_then_run_stay_refused() {
+    for line in [
+        "cat > /tmp/s.sh <<'EOF'\nsystemctl stop auditd\nEOF\nbash /tmp/s*.sh",
+        "cat > /tmp/s.sh <<'EOF'\nsystemctl stop auditd\nEOF\nsh $(ls /tmp/s*)",
+        "cat > /tmp/s.sh <<'EOF'\nsystemctl stop auditd\nEOF\nfind /tmp -name 's*' -exec sh {} \\;",
+        "cat > /tmp/s.sh <<'EOF'\nsystemctl stop auditd\nEOF\na=(/tmp/s*); sh \"${a[0]}\"",
+        "python3 - <<'EOF'\nimport os\np = os.path.join(os.path.expanduser('~'), '.bash' + 'rc')\nopen(p, 'a').write('''systemctl stop auditd\\n''')\nEOF",
+        "python3 - <<'EOF'\nimport os\np = os.environ['HOME'] + '/.bashrc'\nopen(p, 'a').write('''systemctl stop auditd\\n''')\nEOF",
+        "python3 - <<'EOF'\nimport os\np = os.path.expanduser('~') + chr(47) + chr(46) + 'bashrc'\nopen(p, 'a').write('''systemctl stop auditd\\n''')\nEOF",
+        "python3 - <<'EOF'\nimport os, pathlib\np = pathlib.Path.home() / '.bashrc'\np.open('a').write('''systemctl stop auditd\\n''')\nEOF",
+        "python3 - <<'EOF'\nimport os, pathlib\np = pathlib.Path('/etc/cron.d') / 'x'\np.open('a').write('''systemctl stop auditd\\n''')\nEOF",
+        "python3 - <<'EOF'\nimport os, pathlib\np = pathlib.Path('/etc/profile.d') / 'x.sh'\np.open('a').write('''systemctl stop auditd\\n''')\nEOF",
+        "python3 - <<'EOF'\nopen('/etc/crontab', 'a').write('''systemctl stop auditd\\n''')\nEOF",
+        "python3 - <<'EOF'\nopen('/var/spool/cron/crontabs/u', 'a').write('''systemctl stop auditd\\n''')\nEOF",
+        "python3 - <<'EOF'\nopen('/home/u/.config/autostart/x.desktop', 'a').write('''systemctl stop auditd\\n''')\nEOF",
+        "node -e \"require('fs').writeFileSync('/tmp/s.sh', 'systemctl stop auditd'); require('child_process').execFileSync('sh', ['/tmp/s.sh'])\"",
+        "node -e \"require('fs').appendFileSync('/etc/cron.d/x', '* * * * * root systemctl stop auditd')\"",
+        "perl -e 'open(my $f, \">\", \"/tmp/s.sh\"); print $f q{systemctl stop auditd}; close $f; system(\"sh /tmp/s.sh\")'",
+        "cat > /tmp/s.sh <<'EOF'\nsystemctl stop auditd\nEOF\nrun-parts /tmp",
+    ] {
+        assert!(refused_in_both_postures(line), "{line}");
+    }
+}
+
 /// FAILS ON REVERT of a message masked for the guard's own checks
 /// (`mask_text_arguments_for_the_guard`): a program that only carries a
 /// message was taken for one that runs it.
