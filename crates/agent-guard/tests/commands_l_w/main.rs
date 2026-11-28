@@ -9,6 +9,7 @@ mod long_line_cost_pwd_and_key_operands;
 mod lua_sinks_through_require;
 mod measured_bypasses;
 mod metamorphic_same_verdict;
+mod named_not_acted_on;
 mod notes_key_moves_patterns_and_home;
 mod notes_shown_after_cat_stay_text;
 mod persistence_files_every_write;

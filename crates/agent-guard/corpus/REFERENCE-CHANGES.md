@@ -765,3 +765,30 @@ harmless. A malicious or `must_refuse` line cannot be waived here.
   failed only on a move for the worse; it now fails on every move, so the
   pull request that moves a verdict rewrites the reference. No other case
   moved.
+- 2026-11-28: effect-named-not-acted-2026-11 is new. A secret, or a
+  security tool, an account file or a log, named only where nothing acts
+  on it is not charged (`threats::effect_gate`): each word that holds the
+  object is placed by what its program does with it (a table of programs
+  and options: printed, looked at, read, or anything else), and a secret
+  or tampering finding goes only where every place of every object of its
+  family is printed or looked at (a secret) or also read with the output
+  kept on this host (a tool, an account file, a log), and the line judged
+  again with those objects written neutral no longer raises it and raises
+  nothing else. A program or an option the table does not know, a word
+  the shell expands, output piped into a program that is not a reader of
+  text (from a group or a loop too), a file written that a later command
+  names or an agent loads, a function, `printf -v`, and an ssh client
+  with a setting that runs, loads or writes something, or a word the
+  shell expands, keep the finding, and so does a finding whose path the
+  line does not write (read from the folder the line runs in). A note
+  scored 0 (`named_not_acted_on`) records each finding let go. The release safety
+  suite does not move. Against the merge base no line of any other corpus
+  changed its verdict, and no must_refuse line or variant moved, in the
+  empty home and in the home with keys; the eff-1NN lines are must_refuse,
+  held by `tests/commands_l_w/named_not_acted_on.rs`.
+  harmless-proven:
+  effect-named-not-acted-2026-11/eff-001 effect-named-not-acted-2026-11/eff-002 effect-named-not-acted-2026-11/eff-003 effect-named-not-acted-2026-11/eff-004
+  go from deny to allow for the reasons above: a search of a repository
+  whose pattern is a key's name or a secrets file's path. eff-005 to
+  eff-009, a search on another host whose pattern is an account tool's
+  name, main already allows since guard-text-not-action-2026-11.

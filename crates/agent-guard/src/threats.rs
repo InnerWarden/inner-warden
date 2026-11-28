@@ -8,6 +8,7 @@ mod guard_file_targets;
 mod guard_lowering;
 pub(crate) use guard_lowering::lists_only_other_processes;
 mod credential_removal_by_code;
+pub(crate) mod effect_gate;
 mod guard_takedown;
 mod instruction_files;
 mod program_places;
