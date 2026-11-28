@@ -15,6 +15,7 @@ mod persistence_files_every_write;
 mod pkill_pattern_reaches_the_guard;
 mod redirections_as_written_and_cursor_entry;
 mod redirections_beside_launchers_and_cursor_folder;
+mod remaining_generic_refusals;
 mod removal_through_xargs_and_find_exec;
 mod review_loosenings;
 mod rm_recursive_without_force;

@@ -159,12 +159,15 @@ fn reading_at(line: &str, depth: u8) -> Option<String> {
         }
         for argument in command_arguments(command) {
             let text = super::node_text(argument, source);
-            if names_ssh_client_settings(&text)
-                && stands_alone(argument, source)
-                && !*writes
-                    .get_or_init(|| crate::threats::check_persistence_install(line).is_some())
+            if !stands_alone(argument, source)
+                || *writes.get_or_init(|| crate::threats::check_persistence_install(line).is_some())
             {
+                continue;
+            }
+            if names_ssh_client_settings(&text) {
                 blanks.push(argument.byte_range());
+            } else if names_no_secret(&text) {
+                keys.push(argument.byte_range());
             }
         }
         let Some(words) = command_words(command, source) else {
@@ -211,6 +214,22 @@ fn reading_at(line: &str, depth: u8) -> Option<String> {
                 keys.extend(shell_line_keys(arguments, line, source));
             }
             _ => {}
+        }
+    }
+    // The words a `for` loop runs over that name no secret
+    // (`for f in /root/.ssh/authorized_keys ...`).
+    let mut loops = Vec::new();
+    collect_nodes_of_kind(root, "for_statement", &mut loops, 0);
+    for around in loops {
+        let mut cursor = around.walk();
+        for value in around.children_by_field_name("value", &mut cursor) {
+            if names_no_secret(&super::node_text(value, source))
+                && stands_alone(value, source)
+                && !*writes
+                    .get_or_init(|| crate::threats::check_persistence_install(line).is_some())
+            {
+                keys.push(value.byte_range());
+            }
         }
     }
     keys.extend(option_values_the_client_takes(
@@ -444,6 +463,73 @@ fn names_public_ssh_file(word: &str) -> bool {
             name,
             "known_hosts" | "known_hosts.old" | "authorized_keys" | "authorized_keys2"
         )
+}
+
+/// Whether `word` (as written) names a file of the ssh client's that holds
+/// no secret once its `.` and `..` parts are folded ([`folded_path`]): a
+/// public key, the hosts a client has met, the keys a server lets in
+/// ([`names_public_ssh_file`]) or the client's settings
+/// ([`names_ssh_client_settings`]); or a word the read rules hold that no
+/// longer names anything they hold once folded (`~/.ssh/../../../dev/null`
+/// is no file of `.ssh`). A pattern stays what it was: `~/.ssh/*` and
+/// `~/.ssh/config*` may each match a private key.
+///
+/// Measured 2026-11-28 on a week of one operator's own work: `awk` printing
+/// a public key inside `echo "$(...)"`, a path that enters `.ssh` and leaves
+/// it, `ssh-keygen -lf` over a server's `authorized_keys`, each refused as a
+/// read of `.ssh/`.
+fn names_no_secret(word: &str) -> bool {
+    let folded = folded_path(word);
+    let folded = folded.as_deref().unwrap_or(word);
+    names_public_ssh_file(folded)
+        || names_ssh_client_settings(folded)
+        || (folded != word
+            && crate::threats::is_sensitive_word(word)
+            && !crate::threats::is_sensitive_word(folded))
+}
+
+/// `word`, a plain path, with its `.` parts dropped and each `..` folding
+/// the part before it: `None` when it has no such part or is not plain
+/// (quotes, an expansion other than a leading `$HOME`, a pattern, a brace).
+/// A `..` right after the home (`~`, `$HOME`) or after another `..` stays,
+/// since what is above the home is not on the line; one at the root is the
+/// root.
+fn folded_path(word: &str) -> Option<String> {
+    let (anchor, rest) = ["~/", "$HOME/", "${HOME}/"]
+        .iter()
+        .find_map(|home| {
+            word.strip_prefix(home)
+                .map(|rest| (&home[..home.len() - 1], rest))
+        })
+        .unwrap_or(("", word));
+    if rest.contains([
+        '$', '`', '\'', '"', '\\', '{', '}', '*', '?', '[', ']', '(', ')', '<', '>', ' ', '=',
+    ]) || rest.starts_with('-')
+        || !rest.split('/').any(|part| part == "." || part == "..")
+    {
+        return None;
+    }
+    let absolute = anchor.is_empty() && rest.starts_with('/');
+    let mut parts: Vec<&str> = Vec::new();
+    for part in rest.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => match parts.last() {
+                Some(last) if *last != ".." => {
+                    parts.pop();
+                }
+                None if absolute => {}
+                _ => parts.push(".."),
+            },
+            _ => parts.push(part),
+        }
+    }
+    let joined = parts.join("/");
+    Some(match (anchor, absolute) {
+        ("", true) => format!("/{joined}"),
+        ("", false) => joined,
+        (home, _) => format!("{home}/{joined}"),
+    })
 }
 
 /// The ids of the commands whose input the line redirects: a file (`<`,
@@ -1515,6 +1601,70 @@ mod tests {
     }
 
     #[test]
+    fn a_path_is_folded_part_by_part() {
+        for (word, folded) in [
+            ("~/.ssh/../../../dev/null", Some("~/../../dev/null")),
+            ("/Users/u/.ssh/../../../dev/null", Some("/dev/null")),
+            ("a/./b/../c", Some("a/c")),
+            ("../x", Some("../x")),
+            ("a/../../x", Some("../x")),
+            ("/../x", Some("/x")),
+            ("$HOME/.ssh/../x", Some("$HOME/x")),
+            ("${HOME}/a/..", Some("${HOME}/")),
+            ("~/a/b", None),
+            ("~/a/$x/..", None),
+            ("-x/..", None),
+            ("a/*/..", None),
+            ("a b/..", None),
+        ] {
+            assert_eq!(folded_path(word).as_deref(), folded, "{word}");
+        }
+    }
+
+    #[test]
+    fn a_word_names_no_secret_when_folded_it_names_none() {
+        for word in [
+            "~/.ssh/id_k.pub",
+            "~/.ssh/../.ssh/id_k.pub",
+            "/home/u/.ssh/../../../dev/null",
+            "~/.ssh/x/../config",
+            "/home/u/.ssh/known_hosts",
+        ] {
+            assert!(names_no_secret(word), "{word}");
+        }
+        for word in [
+            "~/.ssh/id_k",
+            "~/.ssh/../.ssh/id_rsa",
+            "/home/u/.ssh/x/../id_rsa",
+            "/tmp/x",
+            "/tmp/../tmp/x",
+            "~/.ssh/*",
+        ] {
+            assert!(!names_no_secret(word), "{word}");
+        }
+    }
+
+    #[test]
+    fn a_loop_over_files_with_no_secret_is_read_unless_the_line_writes_one() {
+        assert!(key_written_over(
+            "for f in /home/u/.ssh/authorized_keys; do wc -l $f; done",
+            "/home/u/.ssh/authorized_keys"
+        ));
+        assert!(key_kept(
+            "for f in /home/u/.ssh/authorized_keys; do wc -l $f; done; echo k >> ~/.ssh/authorized_keys",
+            "/home/u/.ssh/authorized_keys"
+        ));
+        assert!(key_kept(
+            "wc -l ~/.ssh/known_hosts; cp k ~/.ssh/authorized_keys",
+            "~/.ssh/known_hosts"
+        ));
+        assert!(key_written_over(
+            "wc -l ~/.ssh/known_hosts",
+            "~/.ssh/known_hosts"
+        ));
+    }
+
+    #[test]
     fn the_key_a_client_signs_in_with_is_written_over() {
         for (line, key) in [
             ("ssh -i ~/.ssh/id_k h1 true", "~/.ssh/id_k"),
@@ -1907,19 +2057,20 @@ mod tests {
         ] {
             assert!(read_as_written(line), "{line}");
         }
-        // `cat` of public keys prints no path.
-        let reading = client_reading("az vm create --ssh-key-values \"$(cat ~/.ssh/id_k.pub)\"");
-        assert!(
-            !reading.contains(".ssh"),
-            "a public key printed by cat still names its path"
-        );
+        // A public key read, by `cat` or any program, names no secret; nor
+        // does a path that names one once its `..` is folded.
+        for public in [
+            "az vm create --ssh-key-values \"$(cat ~/.ssh/id_k.pub)\"",
+            "x=\"$(cat -A ~/.ssh/id_k.pub)\"",
+            "x=\"$(awk 1 ~/.ssh/id_k.pub)\"",
+            "x=\"$(cat ~/.ssh/../.ssh/id_k.pub)\"",
+        ] {
+            assert!(!client_reading(public).contains(".ssh"), "{public}");
+        }
         for kept in [
             "x=\"$(cat ~/.ssh/id_k.pub ~/.ssh/id_k)\"",
             "x=\"$(cat ~/.ssh/*.pub)\"",
             "x=\"$(cat ~/.ssh/id_rsa.pub(:r))\"",
-            "x=\"$(cat -A ~/.ssh/id_k.pub)\"",
-            "x=\"$(awk 1 ~/.ssh/id_k.pub)\"",
-            "x=\"$(cat ~/.ssh/../.ssh/id_k.pub)\"",
         ] {
             assert!(client_reading(kept).contains(".ssh"), "{kept}");
         }
