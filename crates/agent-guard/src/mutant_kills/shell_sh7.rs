@@ -178,3 +178,48 @@ fn a_variable_the_line_gives_once_is_written_out_where_it_names_a_program() {
         assert_eq!(program_values_written(line), None, "{line:?}");
     }
 }
+
+// Family 7: a call's argument placed inside a function's double quotes.
+
+#[test]
+fn an_argument_is_written_as_its_value_inside_double_quotes() {
+    for (written, value) in [
+        ("'a b'", "a b"),
+        ("'a\"b$c`d\\e'", "a\\\"b\\$c\\`d\\\\e"),
+        ("\"a b\"", "a b"),
+        ("\"a\\\"b\"", "a\\\"b"),
+        ("a\\ b", "a b"),
+        ("a\\$b", "a\\$b"),
+        ("a\\\"b", "a\\\"b"),
+        ("$x", "$x"),
+        ("\"$x\"", "$x"),
+        ("a\"b c\"", "ab c"),
+        ("'it'\\''s'", "it's"),
+        ("a\\", "a"),
+    ] {
+        assert_eq!(value_in_double_quotes(written), value, "{written}");
+    }
+}
+
+#[test]
+fn a_functions_parameters_are_written_out_as_the_shell_reads_them() {
+    let args = |words: &[&str]| {
+        words
+            .iter()
+            .map(|word| (*word).to_owned())
+            .collect::<Vec<_>>()
+    };
+    for (body, arguments, read) in [
+        ("curl \"x=$1\"", args(&["\"a b\""]), "curl \"x=a b\""),
+        ("echo \"it's $1\"", args(&["b"]), "echo \"it's b\""),
+        ("echo \"$1\"", args(&["\"a b\""]), "echo \"a b\""),
+        ("echo '$1' $1", args(&["x"]), "echo '$1' x"),
+        ("echo \"a\"$1", args(&["'q r'"]), "echo \"a\"'q r'"),
+        ("echo \"${1}x\"", args(&["'a\"b'"]), "echo \"a\\\"bx\""),
+        ("echo \"$@\"", args(&["a", "b"]), "echo a b"),
+        ("echo \"$2\"", args(&["a"]), "echo \"\""),
+        ("echo \\\"$1", args(&["'b c'"]), "echo \\\"'b c'"),
+    ] {
+        assert_eq!(with_positional_parameters(body, &arguments), read, "{body}");
+    }
+}

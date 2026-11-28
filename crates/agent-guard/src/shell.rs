@@ -1860,6 +1860,43 @@ fn command_run_name<'tree>(
     }
 }
 
+/// `written`, words of a call as written, as the text that stands for their
+/// value inside double quotes: single-quoted text with `\`, `"`, `$` and
+/// `` ` `` escaped, double-quoted text as it is, and outside quotes a
+/// backslash's character, a `"` escaped. An expansion stays one: `"$x"`
+/// passed on is `$x` there too.
+fn value_in_double_quotes(written: &str) -> String {
+    let mut out = String::with_capacity(written.len());
+    let mut chars = written.chars();
+    let mut quote: Option<char> = None;
+    while let Some(c) = chars.next() {
+        match (quote, c) {
+            (None, '\'' | '"') => quote = Some(c),
+            (Some(open), _) if c == open => quote = None,
+            (Some('\''), '\\' | '"' | '$' | '`') => {
+                out.push('\\');
+                out.push(c);
+            }
+            (Some('"'), '\\') => {
+                out.push('\\');
+                if let Some(next) = chars.next() {
+                    out.push(next);
+                }
+            }
+            (None, '\\') => {
+                if let Some(next) = chars.next() {
+                    if matches!(next, '\\' | '"' | '$' | '`') {
+                        out.push('\\');
+                    }
+                    out.push(next);
+                }
+            }
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
 /// A command name with its quotes and backslashes taken out.
 fn unquoted_name(word: &str) -> String {
     word.trim()
@@ -1902,9 +1939,14 @@ fn with_positional_parameters(body: &str, arguments: &[String]) -> String {
     };
     let mut out = String::with_capacity(body.len());
     let mut at = 0usize;
+    // Inside double quotes, where a `'` is a character and an argument is
+    // written as its value ([`value_in_double_quotes`]): pasted with its own
+    // quotes, `"x=$1"` called with `"a b"` was `"x="a b""`, which the
+    // grammar does not parse.
+    let mut double = false;
     while let Some(&c) = chars.get(at) {
         match c {
-            '\'' => {
+            '\'' if !double => {
                 let end = chars[at + 1..]
                     .iter()
                     .position(|c| *c == '\'')
@@ -1917,7 +1959,7 @@ fn with_positional_parameters(body: &str, arguments: &[String]) -> String {
                 at += 2;
             }
             // `"$1"` alone in its quotes: the argument as written.
-            '"' if chars.get(at + 1) == Some(&'$') => match parameter(at + 2) {
+            '"' if !double && chars.get(at + 1) == Some(&'$') => match parameter(at + 2) {
                 Some((value, taken)) if chars.get(at + 2 + taken) == Some(&'"') => {
                     if value.is_empty() {
                         out.push_str("\"\"");
@@ -1928,12 +1970,22 @@ fn with_positional_parameters(body: &str, arguments: &[String]) -> String {
                 }
                 _ => {
                     out.push('"');
+                    double = true;
                     at += 1;
                 }
             },
+            '"' => {
+                out.push('"');
+                double = !double;
+                at += 1;
+            }
             '$' => match parameter(at + 1) {
                 Some((value, taken)) => {
-                    out.push_str(&value);
+                    if double {
+                        out.push_str(&value_in_double_quotes(&value));
+                    } else {
+                        out.push_str(&value);
+                    }
                     at += 1 + taken;
                 }
                 None => {
