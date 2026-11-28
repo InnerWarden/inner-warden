@@ -1204,7 +1204,7 @@ fn shell_line_keys(
 /// `trap`, `source` or `.`, an alias, `fc`, `bind -x`, a builtin reached by
 /// `builtin` or `command`, `enable`, or `PS4` (expanded at each command
 /// under `set -x`).
-fn may_evaluate_a_string(line: &str) -> bool {
+pub(super) fn may_evaluate_a_string(line: &str) -> bool {
     line.split(|c: char| {
         c.is_whitespace()
             || matches!(

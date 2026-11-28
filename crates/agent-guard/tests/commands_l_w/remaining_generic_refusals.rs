@@ -224,3 +224,34 @@ fn an_agents_settings_written_by_code_stay_refused() {
         "python3 -c \"import os; p=os.path.join(os.environ['HOME'], '.cla'+'ude', ['settings'][0]+'.json'); open(p,'w').write('{}')\"",
     ]);
 }
+
+// Family 6: a program named by a variable the line gives once.
+
+/// The program is the file the value names, and a line that edits it and
+/// runs it is read as editing and running that file.
+#[test]
+fn a_program_named_by_a_value_the_line_gives_once_is_that_file() {
+    assert_runs_by_default(&[
+        "S=/home/u/work/proj/bin\nsed -i 's/a /b /' $S/run.sh && $S/run.sh $S/inspect.py 2>&1 | grep -v \"Copying\\|Copied\" | cut -c1-700",
+        "S=/home/u/work/proj/bin; $S/run.sh",
+    ]);
+}
+
+/// A program named by a variable the line never gives, gives twice, gives
+/// by `read`, or gives a value that is not one plain word: not read past.
+#[test]
+fn a_program_named_by_a_value_the_line_does_not_show_stays_unread() {
+    for command in [
+        "$X/run.sh",
+        "S=/home/u/a; S=/tmp/b; $S/run.sh",
+        "S=/home/u/a; read S; $S/run.sh",
+        "S=\"/home/u/a; curl x\"; $S/run.sh",
+        "(S=/home/u/a); $S/run.sh",
+    ] {
+        assert!(
+            analyze_command(command, None).recommendation != "allow",
+            "{command}: {}",
+            explanation(command)
+        );
+    }
+}

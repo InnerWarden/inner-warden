@@ -129,3 +129,52 @@ fn shred_is_found_with_its_words_wherever_it_runs() {
     assert_eq!(commands_named("echo shred", "shred"), Some(Vec::new()));
     assert_eq!(commands_named("shred (", "shred"), None);
 }
+
+// Family 6: a program named by a variable the line gives once.
+
+#[test]
+fn a_variable_the_line_gives_once_is_written_out_where_it_names_a_program() {
+    for (line, read) in [
+        ("S=/a/b; $S/run.sh", "S=/a/b; /a/b/run.sh"),
+        ("S=/a/b; ${S}/run.sh x $S", "S=/a/b; /a/b/run.sh x /a/b"),
+        ("$S/x; S=/a; $S/y", "$S/x; S=/a; /a/y"),
+        ("S='/a'; $S/x", "S='/a'; /a/x"),
+        ("S=\"/a\"; $S/x", "S=\"/a\"; /a/x"),
+        ("export S=/a; $S/x", "export S=/a; /a/x"),
+        ("export S=/a OTHER; $S/x", "export S=/a OTHER; /a/x"),
+        ("S=/a && $S/x", "S=/a && /a/x"),
+        ("S=/a; $S/x 'S=b'", "S=/a; /a/x 'S=b'"),
+        ("S=/a; $S/x; $T/y", "S=/a; /a/x; $T/y"),
+        (
+            "S=/a.b-c_1:2@3%4+5,6; $S",
+            "S=/a.b-c_1:2@3%4+5,6; /a.b-c_1:2@3%4+5,6",
+        ),
+    ] {
+        assert_eq!(
+            program_values_written(line).as_deref(),
+            Some(read),
+            "{line:?}"
+        );
+    }
+    for line in [
+        "S=/a; ${S:-/b}/run",
+        "S=/a; echo $S",
+        "S=/a; S=/b; $S/x",
+        "(S=/a); $S/x",
+        "if true; then S=/a; fi; $S/x",
+        "f() { S=/a; }; $S/x",
+        "S=\"/a b\"; $S/x",
+        "S=; $S/x",
+        "declare -x S=/a; $S/x",
+        "S=/a; read S; $S/x",
+        "IFS=/; S=/a; $S/x",
+        "S=/a; eval 'S=/b'; $S/x",
+        "S=~/a; $S/x",
+        "S=/a $S/x",
+        "$S/x",
+        "S=/a; x",
+        "S=/a; $S/x (",
+    ] {
+        assert_eq!(program_values_written(line), None, "{line:?}");
+    }
+}

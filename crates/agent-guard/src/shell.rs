@@ -1482,6 +1482,182 @@ const FUNCTION_CALLS_WRITTEN_OUT: usize = 64;
 ///
 /// `None` when nothing is resolved.
 fn with_names_resolved(text: &str) -> NamesResolved {
+    let values = program_values_written(text);
+    let Some(written) = values else {
+        return with_aliases_and_functions_resolved(text);
+    };
+    let resolved = with_aliases_and_functions_resolved(&written);
+    NamesResolved {
+        text: resolved.text.or(Some(written)),
+        over_budget: resolved.over_budget,
+    }
+}
+
+/// The line with each variable a command's program is named by
+/// (`$S/run.sh`) written out as the one value the line gives it, wherever
+/// the line expands it after that ([`value_given_once`]): the program is
+/// read as the file it is, and a line that writes `$S/run.sh` and runs it
+/// is read writing and running the same file. A variable given another
+/// way, or a value that is not one plain word, is left as written.
+fn program_values_written(text: &str) -> Option<String> {
+    if !text.contains('$') {
+        return None;
+    }
+    let tree = parse_bash(text)?;
+    let root = tree.root_node();
+    if root.has_error() {
+        return None;
+    }
+    let source = text.as_bytes();
+    let mut commands = Vec::new();
+    collect_all_commands(root, &mut commands, 0);
+    let mut names: Vec<String> = commands
+        .iter()
+        .filter_map(|command| command.child_by_field_name("name"))
+        .flat_map(|program| {
+            let mut found = Vec::new();
+            collect_nodes_of_kind(program, "simple_expansion", &mut found, 0);
+            collect_nodes_of_kind(program, "expansion", &mut found, 0);
+            found
+                .into_iter()
+                .filter_map(|use_| use_.named_child(0))
+                .filter(|name| name.kind() == "variable_name")
+                .map(|name| node_text(name, source))
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    names.sort();
+    names.dedup();
+    let mut edits: Vec<(Range<usize>, String)> = Vec::new();
+    for name in names {
+        let Some((value, after)) = value_given_once(root, &name, text) else {
+            continue;
+        };
+        let mut uses = Vec::new();
+        collect_nodes_of_kind(root, "simple_expansion", &mut uses, 0);
+        collect_nodes_of_kind(root, "expansion", &mut uses, 0);
+        let uses: Vec<tree_sitter::Node<'_>> = uses
+            .into_iter()
+            .filter(|use_| {
+                use_.named_child(0).is_some_and(|child| {
+                    child.kind() == "variable_name" && node_text(child, source) == name
+                })
+            })
+            .collect();
+        // `${S:-x}`, `${S#/}`: not the value as the line gives it.
+        if uses.iter().any(|use_| {
+            let written = node_text(*use_, source);
+            written != format!("${name}") && written != format!("${{{name}}}")
+        }) {
+            continue;
+        }
+        edits.extend(
+            uses.into_iter()
+                .filter(|use_| use_.start_byte() >= after)
+                .map(|use_| (use_.byte_range(), value.clone())),
+        );
+    }
+    if edits.is_empty() {
+        return None;
+    }
+    // Plain uses of a name never hold one another, and a use with an
+    // operator is not written out: the edits do not overlap.
+    edits.sort_by_key(|(range, _)| range.start);
+    let mut out = String::with_capacity(text.len());
+    let mut at = 0usize;
+    for (range, value) in edits {
+        out.push_str(&text[at..range.start]);
+        out.push_str(&value);
+        at = range.end;
+    }
+    out.push_str(&text[at..]);
+    Some(out)
+}
+
+/// The one value the line gives `name`, and the byte after the place it
+/// gives it: a single assignment at the top of the line (not in a subshell,
+/// a group, a branch, a loop or a function, nor a prefix of one command),
+/// under no option of `declare`, of one plain word (letters, digits and
+/// `._/-+:@%,`, in quotes or not), and no other way the line may set it
+/// (a second assignment, `read`, a loop, a string handed back to the shell,
+/// [`crate::threats::names_a_line_may_set`]), nor `IFS`.
+fn value_given_once(
+    root: tree_sitter::Node<'_>,
+    name: &str,
+    text: &str,
+) -> Option<(String, usize)> {
+    let source = text.as_bytes();
+    let mut assignments = Vec::new();
+    collect_nodes_of_kind(root, "variable_assignment", &mut assignments, 0);
+    let mut mine = assignments.into_iter().filter(|assignment| {
+        assignment
+            .child_by_field_name("name")
+            .is_some_and(|node| node_text(node, source) == name)
+    });
+    let assignment = mine.next()?;
+    if mine.next().is_some() {
+        return None;
+    }
+    let mut around = assignment.parent();
+    while let Some(node) = around {
+        match node.kind() {
+            "program" => break,
+            "list" => {}
+            "declaration_command" => {
+                let mut cursor = node.walk();
+                if node.named_children(&mut cursor).any(|child| {
+                    child.kind() != "variable_assignment"
+                        && node_text(child, source).starts_with(['-', '+'])
+                }) {
+                    return None;
+                }
+            }
+            _ => return None,
+        }
+        around = node.parent();
+    }
+    let value = node_text(assignment.child_by_field_name("value")?, source);
+    let value = value
+        .strip_prefix('"')
+        .and_then(|inside| inside.strip_suffix('"'))
+        .or_else(|| {
+            value
+                .strip_prefix('\'')
+                .and_then(|inside| inside.strip_suffix('\''))
+        })
+        .unwrap_or(&value)
+        .to_owned();
+    if value.is_empty()
+        || !value
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "._/-+:@%,".contains(c))
+    {
+        return None;
+    }
+    let setter = assignment.child_by_field_name("name")?;
+    let mut renamed = text.as_bytes().to_vec();
+    for byte in renamed.get_mut(setter.byte_range()).into_iter().flatten() {
+        *byte = b'_';
+    }
+    if !ssh_client::may_evaluate_a_string(text) {
+        let mut quoted = Vec::new();
+        collect_nodes_of_kind(root, "raw_string", &mut quoted, 0);
+        for string in quoted {
+            for byte in renamed.get_mut(string.byte_range()).into_iter().flatten() {
+                *byte = b' ';
+            }
+        }
+    }
+    let renamed = String::from_utf8(renamed).ok()?;
+    let sets = crate::threats::names_a_line_may_set(&renamed);
+    if sets.contains(name) || sets.contains("IFS") {
+        return None;
+    }
+    Some((value, assignment.end_byte()))
+}
+
+/// [`with_names_resolved`] of aliases and functions defined on the line.
+fn with_aliases_and_functions_resolved(text: &str) -> NamesResolved {
     let unresolved = NamesResolved {
         text: None,
         over_budget: false,
