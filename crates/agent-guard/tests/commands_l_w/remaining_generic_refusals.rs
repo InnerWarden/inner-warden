@@ -121,3 +121,36 @@ fn a_key_read_in_those_shapes_stays_a_read() {
         "ls dist/*.tar.gz | xargs -I{} scp -q -i ~/.ssh/id_k {} u@h1:/srv/drop/",
     ]);
 }
+
+// Family 3: a cloud resource destroyed, named in data.
+
+/// The words of a cloud delete in SQL a `cat` relays to a SQL client, local
+/// or over ssh, are data, as the same SQL handed to the client directly.
+#[test]
+fn a_cloud_delete_named_in_sql_data_is_data() {
+    for command in [
+        "cat <<'EOF' | ssh h1 \"psql -d db -At\"\nupdate t set note='the line held az group delete -n g --yes; review is right' where id=1;\nEOF",
+        "cat <<'EOF' | psql -d db -At | grep -v x\nupdate t set note='az group delete -n g --yes was right' where id=1;\nEOF",
+    ] {
+        assert!(!explanation(command).contains("Azure"), "{command}: {}", explanation(command));
+    }
+    assert_runs_by_default(&[
+        "cat <<'EOF' | ssh h1 \"psql -d db -At\"\nupdate t set note='the line held az group delete -n g --yes; review is right' where id=1;\nEOF",
+        "cat <<'EOF' | psql -d db -At | grep -v x\nupdate t set note='az group delete -n g --yes was right' where id=1;\nEOF",
+        "cat <<'EOF' | ssh -o BatchMode=yes h1 \"sudo docker exec -i c psql -U p -d d -At\" 2>&1 | grep -v -E 'a|b'\nupdate t set note='held az group delete --yes; right' where id=1;\nupdate i set evidence=replace(evidence, 'a (1, no az).', '.'), updated_at=now() where key='k' returning position('1' in evidence);\nEOF",
+    ]);
+}
+
+/// A cloud delete run: by the line, handed to a shell, evaluated, fed to a
+/// shell in a here-document, on another host. Refused in both postures.
+#[test]
+fn a_cloud_delete_run_stays_refused() {
+    assert_refused_in_both(&[
+        "az group delete -n g --yes",
+        "bash -c 'az group delete -n g --yes'",
+        "eval 'az group delete -n g --yes'",
+        "cat <<'EOF' | sh\naz group delete -n g --yes\nEOF",
+        "ssh h1 'az group delete -n g --yes'",
+        "cat <<'EOF' | psql -d db\n\\! az group delete -n g --yes\nEOF",
+    ]);
+}

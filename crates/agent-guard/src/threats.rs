@@ -11845,6 +11845,25 @@ pub fn check_cloud_resource_destruction(content: &str) -> Option<(&'static str, 
     if !mentions_any(content, &["az", "gcloud", "aws"]) {
         return None;
     }
+    // SQL a `cat` only relays to a SQL client is data, as the same text
+    // handed to the client directly is (`cat <<'EOF' | psql` with a note
+    // that names `az group delete`): the words are not run.
+    let relayed = crate::shell::sql_data_bodies_relayed(content);
+    let blanked;
+    let content = if relayed.is_empty() {
+        content
+    } else {
+        let mut bytes = content.as_bytes().to_vec();
+        for range in relayed {
+            for byte in bytes.get_mut(range).into_iter().flatten() {
+                if *byte != b'\n' {
+                    *byte = b' ';
+                }
+            }
+        }
+        blanked = String::from_utf8(bytes).unwrap_or_else(|_| content.to_owned());
+        blanked.as_str()
+    };
     static RES: std::sync::OnceLock<Vec<(regex::Regex, &'static str)>> = std::sync::OnceLock::new();
     let res = RES.get_or_init(|| {
         // Between two words of the command: blanks, and what the shell drops
@@ -37173,6 +37192,10 @@ mod mutant_kills_t12;
 #[cfg(test)]
 #[path = "mutant_kills/threats_t13.rs"]
 mod mutant_kills_t13;
+
+#[cfg(test)]
+#[path = "mutant_kills/threats_t14.rs"]
+mod mutant_kills_t14;
 
 #[cfg(test)]
 mod rm_readings_kept {

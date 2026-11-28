@@ -14723,6 +14723,73 @@ fn echo_feeds_sql_data(command: tree_sitter::Node<'_>, name: &str, source: &[u8]
     texts.iter().all(|text| sql_text::sql_text_is_data(text))
 }
 
+/// The bodies of the here-documents a `cat` only relays to a SQL client on
+/// the pipe after it ([`sql_client_words`]: local, in a container or over
+/// `ssh`) as SQL that is only data ([`sql_text::sql_text_is_data`]), each
+/// as a byte range of `source`: `cat <<'EOF' | psql` hands the client the
+/// body as `psql <<'EOF'` does, which is read as data already. What comes
+/// after the client on the pipe only handles data. A `cat` the line
+/// defines, or a pipe inside a substitution, is not read.
+pub(crate) fn sql_data_bodies_relayed(source: &str) -> Vec<Range<usize>> {
+    if !source.contains("<<") {
+        return Vec::new();
+    }
+    let Some(tree) = parse_bash(source) else {
+        return Vec::new();
+    };
+    let root = tree.root_node();
+    if root.has_error() {
+        return Vec::new();
+    }
+    let bytes = source.as_bytes();
+    let mut bodies = Vec::new();
+    collect_nodes_of_kind(root, "heredoc_body", &mut bodies, 0);
+    bodies
+        .into_iter()
+        .filter(|body| {
+            let Some(owner) = heredoc_owner(*body) else {
+                return false;
+            };
+            let Some(words) = command_words(owner, bytes) else {
+                return false;
+            };
+            if normalized_command_name(&words[0]) != "cat"
+                || words[1..].iter().any(|word| word != "-")
+                || line_redefines(root, "cat", bytes)
+            {
+                return false;
+            }
+            // The grammar hangs the rest of the pipe on the here-document's
+            // redirect: `cat <<'EOF' | psql` is the redirect holding `psql`.
+            let Some(redirect) = body
+                .parent()
+                .filter(|parent| parent.kind() == "heredoc_redirect")
+            else {
+                return false;
+            };
+            if inside_a_substitution(redirect) {
+                return false;
+            }
+            let mut cursor = redirect.walk();
+            let Some(rest) = redirect
+                .named_children(&mut cursor)
+                .find(|child| child.kind() == "pipeline")
+            else {
+                return false;
+            };
+            let mut commands = Vec::new();
+            collect_commands(rest, &mut commands, 0);
+            commands.sort_by_key(|command| command.start_byte());
+            matches!(
+                commands.as_slice(),
+                [client, ..] if sql_client_words(*client, bytes).is_some()
+                    && stages_after_are_data_only(rest, *client, bytes)
+            ) && sql_text::sql_text_is_data(&node_text(*body, bytes))
+        })
+        .map(|body| body.byte_range())
+        .collect()
+}
+
 /// The SQL client a command runs, behind the wrappers the guard unwraps,
 /// a container runner or `ssh` ([`sql_runner`]), with the words after
 /// its name, shell quotes taken off.
@@ -20213,6 +20280,9 @@ mod mutant_kills_sh5;
 #[cfg(test)]
 #[path = "mutant_kills/shell_sh6.rs"]
 mod mutant_kills_sh6;
+#[cfg(test)]
+#[path = "mutant_kills/shell_sh7.rs"]
+mod mutant_kills_sh7;
 
 #[cfg(test)]
 mod line_through_links_offsets {
