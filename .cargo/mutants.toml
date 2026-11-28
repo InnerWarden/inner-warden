@@ -122,4 +122,9 @@ exclude_re = [
   # expansion in the word it makes, which is read as a command word not
   # shown whole either way.
   'guard_doubt/rules\.rs:1238:13: replace \|\| with && in Judge::resolved',
+  # At the depth where a line ssh runs on another host is no longer judged as
+  # a line of its own, the lines around it hold its text as written (a
+  # shell's -c string, a substitution), and they read it raw: masking the
+  # remote words there too changes no verdict.
+  'mcp\.rs:\d+:\d+: replace < with <= in GuardReading<.a>::text',
 ]

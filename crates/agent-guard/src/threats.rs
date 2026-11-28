@@ -22270,8 +22270,14 @@ fn check_account_manipulation(lower: &str) -> Option<&'static str> {
     if lower.contains("useradd") && (lower.contains("-u 0") || lower.contains("--uid 0")) {
         return Some("create a second uid-0 account");
     }
-    if lower.contains("usermod")
-        && (lower.contains("sudo") || lower.contains("wheel") || lower.contains("admin"))
+    // The program and the group in the same command: `usermod --help | grep
+    // append; getent group sudo` adds no one (measured 2026-11-28: refused,
+    // here and in the line ssh runs on another host).
+    let privileged =
+        |text: &str| text.contains("sudo") || text.contains("wheel") || text.contains("admin");
+    if shell_command_segments(lower)
+        .iter()
+        .any(|segment| segment.contains("usermod") && privileged(segment))
     {
         return Some("add an account to a privileged group");
     }
