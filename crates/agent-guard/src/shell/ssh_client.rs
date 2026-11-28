@@ -114,7 +114,9 @@ pub(super) fn ssh_command_start(args: &[String]) -> Option<usize> {
 /// word stays where it is, so a key copied, printed, sent on the input or
 /// named outside these places is read as before.
 pub(crate) fn client_reading(line: &str) -> Cow<'_, str> {
-    if !line.contains("ssh") {
+    // A here-document's body is read for the quotes it leaves open
+    // ([`reading_at`]) on any line.
+    if !line.contains("ssh") && !line.contains("<<") {
         return Cow::Borrowed(line);
     }
     reading_at(line, 0).map_or(Cow::Borrowed(line), Cow::Owned)
@@ -214,6 +216,26 @@ fn reading_at(line: &str, depth: u8) -> Option<String> {
                 keys.extend(shell_line_keys(arguments, line, source));
             }
             _ => {}
+        }
+    }
+    // The body of a here-document is no shell text: its quotes are
+    // characters (`a = '''x` in Python opens no quote of the line). The
+    // readers that skip a body find its end after reading its quotes, so a
+    // quote a body leaves open ran on past its end and made the commands
+    // after it one word with it. In a body that leaves one open, each quote
+    // is written over.
+    let mut bodies = Vec::new();
+    collect_nodes_of_kind(root, "heredoc_body", &mut bodies, 0);
+    for body in bodies {
+        let text = super::node_text(body, source);
+        let open = ['\'', '"', '`']
+            .iter()
+            .any(|quote| text.matches(*quote).count() % 2 == 1);
+        if open {
+            keys.extend(
+                text.match_indices(['\'', '"', '`'])
+                    .map(|(at, _)| body.start_byte() + at..body.start_byte() + at + 1),
+            );
         }
     }
     // The words a `for` loop runs over that name no secret
@@ -1329,19 +1351,88 @@ fn used_only_as_client_options(root: tree_sitter::Node<'_>, name: &str, source: 
         if text != plain && text != wrapped {
             return false;
         }
-        let Some(command) = found.parent().filter(|parent| parent.kind() == "command") else {
+        let Some(parent) = found.parent() else {
             return false;
         };
-        let program = command_words(command, source).and_then(|words| {
-            effective_command_words(&words, 0)
-                .and_then(|effective| effective.first().map(|word| normalized_command_name(word)))
-        });
-        if !matches!(program.as_deref(), Some("ssh" | "scp" | "sftp")) {
+        let client_use = match parent.kind() {
+            "command" => {
+                let program = command_words(parent, source).and_then(|words| {
+                    effective_command_words(&words, 0).and_then(|effective| {
+                        effective.first().map(|word| normalized_command_name(word))
+                    })
+                });
+                matches!(program.as_deref(), Some("ssh" | "scp" | "sftp"))
+            }
+            // `bash -c "ssh $K h1 ..."`: the line the shell is handed, with
+            // the value in it, read as the line it is.
+            "string" => shell_line_of(parent, source)
+                .and_then(|inner| parse_bash(&inner).map(|tree| (tree, inner)))
+                .is_some_and(|(tree, inner)| {
+                    !tree.root_node().has_error()
+                        && used_only_as_client_options(tree.root_node(), name, inner.as_bytes())
+                }),
+            _ => false,
+        };
+        if !client_use {
             return false;
         }
         used = true;
     }
     used
+}
+
+/// The line a shell is handed in `string`, a word in double quotes after
+/// its `-c` (`bash -c "ssh $K h1 'uptime'"`), with the quotes taken off as
+/// the shell takes them (`\"` is `"`, `\$` is `$`); `None` for any other
+/// string. Its expansions stay as written: the outer shell puts their value
+/// there, and the inner one splits it into words as `ssh $K` would.
+fn shell_line_of(string: tree_sitter::Node<'_>, source: &[u8]) -> Option<String> {
+    let command = string
+        .parent()
+        .filter(|parent| parent.kind() == "command")?;
+    let words = command_words(command, source)?;
+    let effective = effective_command_words(&words, 0)?;
+    if !matches!(
+        normalized_command_name(effective.first()?).as_str(),
+        "bash" | "sh" | "zsh" | "dash" | "ksh"
+    ) {
+        return None;
+    }
+    let arguments = command_arguments(command);
+    let at = arguments
+        .iter()
+        .position(|argument| argument.id() == string.id())?;
+    let flag = super::node_text(*arguments.get(at.checked_sub(1)?)?, source);
+    let letters = flag.strip_prefix('-')?;
+    if !(letters.contains('c') && letters.chars().all(|c| c.is_ascii_alphabetic())) {
+        return None;
+    }
+    let written = super::node_text(string, source);
+    Some(double_quotes_taken_off(
+        written.strip_prefix('"')?.strip_suffix('"')?,
+    ))
+}
+
+/// `inside`, the text between a pair of double quotes, as the shell hands
+/// it on: `\"`, `\\`, `\$` and `` \` `` are the character after the
+/// backslash, a backslash before a line end takes both away, and any other
+/// backslash stays.
+fn double_quotes_taken_off(inside: &str) -> String {
+    let mut line = String::with_capacity(inside.len());
+    let mut chars = inside.chars().peekable();
+    while let Some(c) = chars.next() {
+        match (c, chars.peek()) {
+            ('\\', Some('\n')) => {
+                chars.next();
+            }
+            ('\\', Some(&next @ ('"' | '\\' | '$' | '`'))) => {
+                chars.next();
+                line.push(next);
+            }
+            _ => line.push(c),
+        }
+    }
+    line
 }
 
 /// The names of the variables `$NAME` and `${NAME}` in `word`, when they
@@ -1858,6 +1949,9 @@ mod tests {
             "K=\"-i $HOME/.ssh/id_k\"; ssh \"$K\" h1 true",
             "K=\"-i $HOME/.ssh/id_k\"; ssh $K h1 true; cat $K",
             "K=\"-i $HOME/.ssh/id_k\"; ssh ${K:-x} h1 true",
+            // A shell handed no `-c`, or a flag that is not only letters.
+            "K=\"-i $HOME/.ssh/id_k\"; bash -x \"ssh $K h1 true\"",
+            "K=\"-i $HOME/.ssh/id_k\"; bash -c1 \"ssh $K h1 true\"",
             "K=\"-i $HOME/.ssh/id_k\" ssh $K h1 true",
             "K=\"-i $HOME/.ssh/id_k\"; K=-q; ssh $K h1 true",
             "K=\"-i $HOME/.ssh/id_k\"; read K; ssh $K h1 true",
@@ -2085,10 +2179,61 @@ mod tests {
         ] {
             assert!(read_as_written(line), "{line}");
         }
+        // A body that leaves a quote open has its quotes written over, and
+        // only those: the rest of the body and of the line as written.
+        let line = "python3 - <<'EOF'\na = '''x\nEOF\nK=~/.ssh/id_k && scp -i $K a h1:";
+        let reading = client_reading(line);
+        assert!(
+            reading.contains("a = ___x") && reading.contains("K=~/.ssh/id_k"),
+            "a quote a body leaves open is not written over"
+        );
         // Its output sent to a file feeds it nothing: its remote line is
         // read on its own.
         for line in ["ssh h1 uptime > out", "ssh h1 uptime 2>> err"] {
             assert!(!read_as_written(line), "{line}");
+        }
+    }
+
+    #[test]
+    fn double_quotes_are_taken_off_as_the_shell_takes_them() {
+        for (inside, line) in [
+            ("a\\\"b", "a\"b"),
+            ("a\\\\b", "a\\b"),
+            ("a\\$b", "a$b"),
+            ("a\\`b", "a`b"),
+            ("a\\\nb", "ab"),
+            ("a\\xb", "a\\xb"),
+            ("a\\", "a\\"),
+        ] {
+            assert_eq!(double_quotes_taken_off(inside), line, "{inside:?}");
+        }
+    }
+
+    #[test]
+    fn only_a_body_that_leaves_a_quote_open_has_its_quotes_written_over() {
+        for line in [
+            "cat <<'EOF' > f\na 'b' c\nEOF",
+            "cat <<'EOF' > f\na ''''b\nEOF",
+            "cat <<'EOF' > f\na \"b\" `c`\nEOF",
+        ] {
+            assert!(read_as_written(line), "{line}");
+        }
+        for (line, read) in [
+            (
+                "cat <<'EOF' > f\na '''b\nEOF",
+                "cat <<'EOF' > f\na ___b\nEOF",
+            ),
+            (
+                "cat <<'EOF' > f\na '''''b\nEOF",
+                "cat <<'EOF' > f\na _____b\nEOF",
+            ),
+            (
+                "cat <<'EOF' > f\na \"b 'c'\nEOF",
+                "cat <<'EOF' > f\na _b _c_\nEOF",
+            ),
+            ("cat <<'EOF' > f\na `b\nEOF", "cat <<'EOF' > f\na _b\nEOF"),
+        ] {
+            assert_eq!(client_reading(line), read, "{line:?}");
         }
     }
 

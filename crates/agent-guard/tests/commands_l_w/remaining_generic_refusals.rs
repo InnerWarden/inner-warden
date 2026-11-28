@@ -93,3 +93,31 @@ fn a_write_of_ssh_files_is_judged_as_a_write() {
         );
     }
 }
+
+// Family 2: the client's key in the two shapes the line shows it still.
+
+/// Options kept in a variable and expanded in a shell's `-c` line in double
+/// quotes; a key after a here-document whose body holds a quote it does not
+/// close (a Python triple quote).
+#[test]
+fn a_key_in_a_double_quoted_shell_line_or_after_a_heredoc_is_used() {
+    assert_runs_by_default(&[
+        "K=\"-i $HOME/.ssh/id_k -o IdentitiesOnly=yes -o BatchMode=yes\"; n() { bash -c \"ssh $K u@$1 'grep -c done ~/w/run.log'\" </dev/null 2>/dev/null; }; while true; do a=$(n h1); [ \"${a:-0}\" -ge 1 ] && break; sleep 60; done",
+        "cd /home/u/w && python3 - <<'EOF'\na = '''x\nb = '''y\nEOF\nK=~/.ssh/id_k && scp -q -i $K -P 2222 a.py u@h1:/srv/",
+        "cd /home/u/w && python3 - <<'EOF'\nprint(\"it's\")\nEOF\nK=~/.ssh/id_k && scp -q -i $K -P 2222 a.py u@h1:/srv/",
+    ]);
+}
+
+/// The key handed to a command that is not the client inside the shell's
+/// line, a key the body of a here-document reads, and `xargs` placing what
+/// it reads among `scp`'s words: refused as before.
+#[test]
+fn a_key_read_in_those_shapes_stays_a_read() {
+    assert_refused_in_both(&[
+        "K=\"-i $HOME/.ssh/id_k\"; bash -c \"cat $K\"",
+        "K=\"-i $HOME/.ssh/id_k\"; bash -c \"ssh $K u@h1 true; cat $K\"",
+        "python3 - <<'EOF'\nprint(open('/home/u/.ssh/id_rsa').read())\nEOF",
+        "cat <<'EOF' > x.py\na = '''x\nEOF\ncat ~/.ssh/id_rsa",
+        "ls dist/*.tar.gz | xargs -I{} scp -q -i ~/.ssh/id_k {} u@h1:/srv/drop/",
+    ]);
+}
