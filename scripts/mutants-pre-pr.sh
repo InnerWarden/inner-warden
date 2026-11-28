@@ -26,7 +26,7 @@
 #
 # Other settings: MUTANTS_JOBS (scripts/mutants-env.sh), MUTANTS_OUT (report
 # folder, default target/mutants-pre-pr), MUTANTS_LOCK (the lock that keeps
-# one run per machine, default ~/.cache/iw-mutants/run.lock).
+# one run per machine, default /tmp/iw-mutants-run.lock).
 set -euo pipefail
 
 here=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
@@ -96,15 +96,20 @@ if [ -n "${MUTANTS_HOST:-}" ] && [ -z "${MUTANTS_REMOTE:-}" ]; then
   exit "$code"
 fi
 
-# --- here -----------------------------------------------------------------------
+# --- here: the machine that mutates ---------------------------------------------
 # One mutation run per machine. Two side by side overload it: on 32 cores, two
 # runs of -j 8 drove the load past 260, and -j 16 alone, measured on the same 33
 # mutants, turned a survivor into a timeout and changed a verdict. A second run
 # (another branch's, or the nightly on the runner's machine) waits for the first.
+# The lock is taken here, where the mutants run: a run started elsewhere with
+# MUTANTS_HOST takes it on that host, in this same block. It is one file for the
+# whole machine, not per account, so a run under another login waits too; it is
+# opened read-only (flock needs no more), so whoever created it, every account
+# can take it.
 if command -v flock >/dev/null 2>&1; then
-  lock=${MUTANTS_LOCK:-$HOME/.cache/iw-mutants/run.lock}
-  mkdir -p "$(dirname "$lock")"
-  exec 9>"$lock"
+  lock=${MUTANTS_LOCK:-/tmp/iw-mutants-run.lock}
+  [ -e "$lock" ] || (umask 0 && : > "$lock") 2>/dev/null || true
+  exec 9<"$lock"
   if ! flock -n 9; then
     echo "mutants-pre-pr: another mutation run is using this machine; waiting for it to end."
     flock 9
