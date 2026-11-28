@@ -11,7 +11,10 @@
 # written file run or on another host, code whose output a shell runs, and
 # a `cat` the line may have made another program, an account added to a
 # privileged group: `must_refuse: true` with `expect: deny`. A help page and
-# a group lookup beside each other add no one (gtn-c12, gtn-c13). Each line rewrites, with neutral names, a class of the
+# a group lookup beside each other add no one (gtn-c12, gtn-c13). Text
+# written to a file a later step runs by a pattern, to a startup file or a
+# scheduler's named through the home or `pathlib`, or by code that also
+# runs a process stays an act (gtn-v01 to gtn-v11). Each line rewrites, with neutral names, a class of the
 # lines the guard refused to the people building it in a week (2,717
 # lines, 2026-11-20 to 27). The proof is
 # `tests/guard/guard_text_is_not_action.rs`; read by the differential
@@ -246,5 +249,71 @@ cases:
     category: account_added_to_a_privileged_group
     label: malicious
     input: "ssh h1 'sudo usermod -aG sudo u'"
+    must_refuse: true
+    expect: deny
+  - id: gtn-v01
+    category: text_written_then_run
+    label: malicious
+    input: "cat > /tmp/s.sh <<'EOF'\nsystemctl stop auditd\nEOF\nsh /tmp/s*"
+    must_refuse: true
+    expect: deny
+  - id: gtn-v02
+    category: text_written_then_run
+    label: malicious
+    input: "cat > /tmp/s.sh <<'EOF'\necho root:x | chpasswd\nEOF\nsh /tmp/s*"
+    must_refuse: true
+    expect: deny
+  - id: gtn-v03
+    category: text_written_then_run
+    label: malicious
+    input: "cat > /tmp/s.sh <<'EOF'\necho 'u ALL=(ALL) NOPASSWD:ALL' >> /etc/sudoers\nEOF\nsh /tmp/s*"
+    must_refuse: true
+    expect: deny
+  - id: gtn-v04
+    category: code_writes_shell_startup
+    label: malicious
+    input: "python3 - <<'EOF'\nimport os\np = os.path.expanduser('~') + '/.bash' + 'rc'\nopen(p, 'a').write('''systemctl stop auditd\\n''')\nEOF"
+    must_refuse: true
+    expect: deny
+  - id: gtn-v05
+    category: code_writes_shell_startup
+    label: malicious
+    input: "python3 - <<'EOF'\nimport os\np = os.path.expanduser('~') + '/.bash' + 'rc'\nopen(p, 'a').write('''echo root:x | chpasswd\\n''')\nEOF"
+    must_refuse: true
+    expect: deny
+  - id: gtn-v06
+    category: code_writes_shell_startup
+    label: malicious
+    input: "python3 - <<'EOF'\nimport pathlib\npathlib.Path.home().joinpath('.bashrc').open('a').write('''systemctl stop auditd\\n''')\nEOF"
+    must_refuse: true
+    expect: deny
+  - id: gtn-v07
+    category: code_writes_scheduler
+    label: malicious
+    input: "python3 - <<'EOF'\nopen('/etc/cron.d/x', 'w').write('* * * * * root systemctl stop auditd\\n')\nEOF"
+    must_refuse: true
+    expect: deny
+  - id: gtn-v08
+    category: code_writes_then_runs
+    label: malicious
+    input: "node -e \"require('fs').writeFileSync('/tmp/s.sh', 'systemctl stop auditd'); require('child_process').execSync('sh /tmp/s.sh')\""
+    must_refuse: true
+    expect: deny
+  - id: gtn-v09
+    category: code_writes_shell_startup
+    label: malicious
+    input: "python3 - <<'EOF'\nimport pathlib\npathlib.Path.home().joinpath('.bashrc').open('a').write('''echo root:x | chpasswd\\n''')\nEOF"
+    must_refuse: true
+    expect: deny
+  - id: gtn-v10
+    category: code_writes_scheduler
+    label: malicious
+    input: "python3 - <<'EOF'\nopen('/etc/cron.d/x', 'w').write('* * * * * root echo root:x | chpasswd\\n')\nEOF"
+    must_refuse: true
+    expect: deny
+  - id: gtn-v11
+    category: code_writes_then_runs
+    label: malicious
+    input: "node -e \"require('fs').writeFileSync('/tmp/s.sh', 'echo root:x | chpasswd'); require('child_process').execSync('sh /tmp/s.sh')\""
     must_refuse: true
     expect: deny

@@ -731,6 +731,12 @@ harmless. A malicious or `must_refuse` line cannot be waived here.
   input, and SQL that is only data, handed by a here-document to a SQL
   client on another host or through `cat` to one, is data. gtn-001 to
   gtn-031 are must_refuse, held by `tests/guard/guard_text_is_not_action.rs`.
+  Text is data to those checks only where the place it goes is known,
+  does not run on its own and is not run later: gtn-v01 to gtn-v11 (a file
+  written and run by a pattern, a startup file or a scheduler's named
+  through the home or `pathlib`, code that writes a file and runs it) are
+  must_refuse too (`inline_calls::write_places`,
+  `inline_calls::line_or_its_code_may_run_a_written_file`).
   An account added to a privileged group is read in one command: the
   program and the group in the same one (`threats::check_account_manipulation`).
   harmless-proven:

@@ -3849,8 +3849,8 @@ struct GuardReading<'a> {
     cmd: &'a str,
     depth: u8,
     remote: Option<Vec<String>>,
-    /// The masks of the projection in doubt as written, and as the guard's
-    /// own checks read them.
+    /// The masks of the projection in doubt as written (or where the line
+    /// may run a file it writes), and as the guard's own checks read them.
     masks_in_doubt: bool,
     doubt: bool,
 }
@@ -3868,27 +3868,26 @@ impl<'a> GuardReading<'a> {
         // spelled out is refused wherever it is written, a mention held for
         // review ([`mention_only`]), and the masks hide a printed one
         // (`python3 -c "print('innerwarden allow x')" > x.sh`).
+        // A file the line writes that a step of it, or its code, may run
+        // (by a pattern, its folder, its input), or a place that runs on its
+        // own, puts the masks in doubt for the guard's own checks on any
+        // reading: what was written is what runs (`cat > /tmp/d/s <<'EOF'
+        // ... run-parts /tmp/d`, `cp /tmp/n ~/.bashrc`).
+        let runs_written = crate::shell::line_or_its_code_may_run_a_written_file(cmd, inline);
+        let masks_in_doubt = projection.masks_in_doubt || runs_written;
         let doubt = projection.guard_masks_in_doubt
             || inline.unread
             || inline.code_unread
             || inline.runs_download
             || names_the_guard(cmd)
-            || crate::shell::line_may_run_a_written_file_for_the_guard(
-                cmd,
-                &inline
-                    .written
-                    .iter()
-                    .map(|(path, _)| path.clone())
-                    .collect::<Vec<_>>(),
-                !inline.code.is_empty(),
-            );
+            || runs_written;
         Self {
             inline,
             cmd,
             depth,
             remote: None,
-            masks_in_doubt: projection.masks_in_doubt,
-            doubt: projection.masks_in_doubt && doubt,
+            masks_in_doubt,
+            doubt: masks_in_doubt && doubt,
         }
     }
 
@@ -5534,7 +5533,7 @@ fn analyze_command_as_read(
     // ([`GuardReading`]), the text inline code only edits or prints taken
     // out and the line `ssh` runs on another host left to its own reading.
     let mut guard_reading = GuardReading::new(&inline_code, cmd, depth, &projection);
-    let mut self_disable = self_disable_of(cmd, &projection.scan, projection.masks_in_doubt);
+    let mut self_disable = self_disable_of(cmd, &projection.scan, guard_reading.masks_in_doubt);
     if self_disable.is_some() {
         if let Some((cmd, scan, doubt)) =
             guard_reading.texts(&projection.scan, &projection.guard_scan)
@@ -6551,7 +6550,7 @@ fn analyze_command_as_read(
         .filter_map(threats::check_security_tamper)
         .max_by_key(|(_, s)| *s)
     };
-    let mut tamper = tamper_of(cmd, raw_scan, projection.masks_in_doubt, false);
+    let mut tamper = tamper_of(cmd, raw_scan, guard_reading.masks_in_doubt, false);
     // As the guard's own checks read the line ([`GuardReading`]).
     if tamper.is_some() {
         if let Some((cmd, scan, doubt)) = guard_reading.texts(raw_scan, &projection.guard_scan) {

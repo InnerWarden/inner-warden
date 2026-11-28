@@ -18,7 +18,7 @@ mod sql_text;
 mod ssh_client;
 mod unread_parts;
 
-pub(crate) use inline_calls::{line_may_run_a_written_file_for_the_guard, InlineReading};
+pub(crate) use inline_calls::{line_or_its_code_may_run_a_written_file, InlineReading};
 pub(crate) use sql_runner::{ssh_remote_lines, ssh_remote_words_blanked};
 pub(crate) use ssh_client::{client_reading, private_key_opened};
 pub(crate) use unread_parts::unread_part;
@@ -3200,6 +3200,7 @@ pub(crate) fn inline_code_reading(source: &str) -> InlineReading {
                 as_written.clone()
             };
             let mut piece = inline_calls::read_code(lang, &code, inline_calls::CODE_DEPTH);
+            piece.places_written = inline_calls::write_places_of(lang, &code);
             // A file the code writes that a command of the line runs: what
             // the code wrote is what runs (`php -r 'file_put_contents("x.sh",
             // ...)' && sh x.sh`).
@@ -3247,15 +3248,7 @@ pub(crate) fn inline_code_reading(source: &str) -> InlineReading {
         reading.data_blanked.clear();
     }
     if code_output_reaches_a_command(source)
-        || inline_calls::line_may_run_a_written_file_for_the_guard(
-            source,
-            &reading
-                .written
-                .iter()
-                .map(|(path, _)| path.clone())
-                .collect::<Vec<_>>(),
-            !reading.code.is_empty(),
-        )
+        || inline_calls::line_or_its_code_may_run_a_written_file(source, &reading)
     {
         reading.guard_blanked.clear();
     }

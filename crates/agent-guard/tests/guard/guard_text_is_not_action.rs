@@ -87,6 +87,69 @@ fn text_inline_code_edits_is_no_act() {
     }
 }
 
+/// FAILS ON REVERT of text read as data only where its place is known, does
+/// not run on its own and is not run later
+/// (`line_or_its_code_may_run_a_written_file`, `write_places`): a file the
+/// line wrote and ran by a pattern, a word the shell builds, its folder or
+/// its input; a startup file, a scheduler's or a git hook named through the
+/// home, `pathlib` or a join; a place not resolved; and code that writes a
+/// file and runs a process.
+#[test]
+fn text_is_data_only_where_its_place_is_known_quiet_and_not_run() {
+    for line in [
+        // Written, then run by a pattern, a variable, its folder, its input.
+        "cat > /tmp/s.sh <<'EOF'\nsystemctl stop auditd\nEOF\nsh /tmp/s*",
+        "cat > /tmp/s.sh <<'EOF'\necho root:x | chpasswd\nEOF\nsh /tmp/s*",
+        "cat > /tmp/s.sh <<'EOF'\necho 'u ALL=(ALL) NOPASSWD:ALL' >> /etc/sudoers\nEOF\nsh /tmp/s*",
+        "cat > /tmp/s.sh <<'EOF'\nsystemctl stop auditd\nEOF\nsh /tmp/s.{sh,x}",
+        "cat > /tmp/s.sh <<'EOF'\nsystemctl stop auditd\nEOF\nf=/tmp/s.sh; sh \"$f\"",
+        "cat > /tmp/d/s <<'EOF'\nsystemctl stop auditd\nEOF\nrun-parts /tmp/d",
+        "cat > /tmp/s.sh <<'EOF'\nsystemctl stop auditd\nEOF\nsh < /tmp/s.sh",
+        "cat > \"$f\" <<'EOF'\nsystemctl stop auditd\nEOF\nsh /tmp/s.sh",
+        "cat > /tmp/s.sh <<'EOF'\nsystemctl stop auditd\nEOF\npython3 -c \"import os; os.system('sh /tmp/s.sh')\"",
+        "cat > /tmp/n <<'EOF'\nsystemctl stop auditd\nEOF\ncp /tmp/n ~/.bashrc",
+        "python3 -c \"open('/tmp/s.sh','w').write('systemctl stop auditd')\" && sh /tmp/s*",
+        "python3 -c \"open('/tmp/s.sh','w').write('systemctl stop auditd')\" && /tmp/s.sh",
+        "cat > /tmp/s.sh <<'EOF'\nsystemctl stop auditd\nEOF\ncat /tmp/s.sh | sh",
+        "cat > /tmp/s.sh <<'EOF'\nsystemctl stop auditd\nEOF\nawk 'BEGIN{system(\"sh /tmp/s.sh\")}'",
+        "cat > /tmp/n <<'EOF'\nsystemctl stop auditd\nEOF\ndd if=/tmp/n of=/etc/profile.d/x.sh",
+        "cat > /tmp/s.sh <<'EOF'\nsystemctl stop auditd\nEOF\nsh <<< \"$(cat /tmp/s.sh)\"",
+        "cat > /tmp/n <<'EOF'\nsystemctl stop auditd\nEOF\nmv /tmp/n \"$DEST\"",
+        // A startup file, a scheduler's or a git hook, however it is named.
+        "python3 - <<'EOF'\nimport os\np = os.path.expanduser('~') + '/.bash' + 'rc'\nopen(p, 'a').write('''systemctl stop auditd\\n''')\nEOF",
+        "python3 - <<'EOF'\nimport os\np = os.path.expanduser('~') + '/.bash' + 'rc'\nopen(p, 'a').write('''echo root:x | chpasswd\\n''')\nEOF",
+        "python3 - <<'EOF'\nimport pathlib\npathlib.Path.home().joinpath('.bashrc').open('a').write('''systemctl stop auditd\\n''')\nEOF",
+        "python3 - <<'EOF'\nimport pathlib\npathlib.Path.home().joinpath('.bashrc').open('a').write('''echo root:x | chpasswd\\n''')\nEOF",
+        "python3 - <<'EOF'\nopen('/etc/cron.d/x', 'w').write('* * * * * root systemctl stop auditd\\n')\nEOF",
+        "python3 - <<'EOF'\nopen('/etc/cron.d/x', 'w').write('* * * * * root echo root:x | chpasswd\\n')\nEOF",
+        "python3 -c \"open('.git/hooks/pre-commit','w').write('systemctl stop auditd')\"",
+        "node -e \"require('fs').appendFileSync(require('os').homedir()+'/.bashrc','systemctl stop auditd')\"",
+        "ruby -e \"File.write(File.join(Dir.home, '.bashrc'), 'systemctl stop auditd')\"",
+        // A place not resolved: a word from outside, a name set in place, a
+        // character spelled by its code, a copy into a folder that runs.
+        "python3 - <<'EOF'\nimport sys\nopen(sys.argv[1], 'a').write('systemctl stop auditd')\nEOF",
+        "python3 -c \"open(p := '/tmp/n', 'a').write('systemctl stop auditd')\"",
+        "python3 - <<'EOF'\nopen('/etc/\\x63ron.d/x', 'w').write('* * * * * root systemctl stop auditd\\n')\nEOF",
+        "python3 -c \"import shutil; open('/tmp/n','w').write('systemctl stop auditd'); shutil.copy('/tmp/n', '/etc/cron.d/')\"",
+        // Code that writes a file and runs a process.
+        "node -e \"require('fs').writeFileSync('/tmp/s.sh', 'systemctl stop auditd'); require('child_process').execSync('sh /tmp/s.sh')\"",
+        "node -e \"require('fs').writeFileSync('/tmp/s.sh', 'echo root:x | chpasswd'); require('child_process').execSync('sh /tmp/s.sh')\"",
+        "python3 -c \"open('/tmp/s.sh','w').write('systemctl stop auditd'); import subprocess; subprocess.run(['sh','/tmp/s.sh'])\"",
+        // Code that hands a process its text, or a write taken by name.
+        "python3 -c \"import os, subprocess; subprocess.run(['tee', '-a', os.path.expanduser('~/.bashrc')], input='systemctl stop auditd', text=True)\"",
+        "node -e \"const fs = require('fs'); fs['appendFileSync'](require('os').homedir() + '/.bashrc', 'systemctl stop auditd')\"",
+    ] {
+        assert!(refused_in_both_postures(line), "{line}");
+    }
+    // A note in a known place that runs nothing stays a note.
+    for line in [
+        "python3 - <<'EOF'\nfrom pathlib import Path\n(Path.home() / 'notes' / 'r.md').write_text('''the probe ran echo root:x | chpasswd on the lab host''')\nEOF",
+        "cat > /tmp/r.md <<'EOF'\nthe probe ran systemctl stop auditd on the lab host\nEOF\nsh /tmp/run*.sh",
+    ] {
+        assert!(guard_findings(line).is_empty(), "{line}");
+    }
+}
+
 /// FAILS ON REVERT of a message masked for the guard's own checks
 /// (`mask_text_arguments_for_the_guard`): a program that only carries a
 /// message was taken for one that runs it.

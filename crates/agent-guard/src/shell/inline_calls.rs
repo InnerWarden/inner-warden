@@ -27,6 +27,9 @@ use std::collections::{HashMap, HashSet};
 use super::{js_option, node_called_sinks, shell_quoted, NodeCall};
 
 mod literals;
+mod write_places;
+
+pub(crate) use write_places::write_places_of;
 
 /// Where a piece of a string is not read.
 const UNREAD: char = '\u{1}';
@@ -94,6 +97,9 @@ pub(crate) struct InlineReading {
     /// command of the same line that runs one runs that text
     /// ([`runner_of_file`]).
     pub(crate) written: Vec<(String, String)>,
+    /// The places Python code writes files to, resolved for
+    /// the guard's own checks ([`write_places_of`]).
+    pub(crate) places_written: Vec<String>,
 }
 
 impl InlineReading {
@@ -118,6 +124,11 @@ impl InlineReading {
         for written in other.written {
             if !self.written.contains(&written) {
                 self.written.push(written);
+            }
+        }
+        for place in other.places_written {
+            if !self.places_written.contains(&place) {
+                self.places_written.push(place);
             }
         }
         for (mine, theirs) in [
@@ -1339,12 +1350,29 @@ pub(crate) fn data_literals_blanked(
         // The guard's own checks ask where the code writes, not what: a
         // string that may name a file stays ([`may_name_a_file`]), so a
         // write of an agent's settings or of a file of the guard is read
-        // as before, and the text the code edits or prints goes.
-        Places::Kept => ranges
-            .iter()
-            .copied()
-            .filter(|&(start, end)| !may_name_a_file(&code[start..end]))
-            .collect(),
+        // as before, and the text the code edits or prints goes. That text
+        // is data only where each file the code writes is a place known
+        // that does not run on its own, and the code runs no process: one
+        // may run what it wrote or read any of its text on its input
+        // (`writeFileSync('/tmp/s.sh', ...); execSync('sh /tmp/s.sh')`,
+        // `subprocess.run(['tee', '-a', p], input='...')`).
+        Places::Kept => {
+            if !reading.lines.is_empty() || !reading.code_run.is_empty() {
+                return None;
+            }
+            let places = write_places::write_places(lang, code)?;
+            if places
+                .iter()
+                .any(|place| write_places::a_place_that_runs_on_its_own(place))
+            {
+                return None;
+            }
+            ranges
+                .iter()
+                .copied()
+                .filter(|&(start, end)| !may_name_a_file(&code[start..end]))
+                .collect()
+        }
     };
     let mut blanked = String::with_capacity(code.len());
     let mut last = 0;
@@ -6167,18 +6195,70 @@ pub(crate) fn line_may_run_a_written_file(line: &str) -> bool {
 /// file may have been written. Measured 2026-11-28: `cd X && python3 -
 /// <<'EOF'` and `cat > note.md <<'EOF' ... ./tool send ...` were each taken
 /// for a line that runs a file it wrote.
-pub(crate) fn line_may_run_a_written_file_for_the_guard(
+#[cfg(test)]
+fn line_may_run_a_written_file_for_the_guard(line: &str, written: &[String], code: bool) -> bool {
+    line_or_code_may_run_what_it_wrote(line, written, code, &[])
+}
+
+/// [`line_may_run_a_written_file_for_the_guard`] of a line and the inline
+/// code it holds ([`InlineReading`]): the files the code writes count as
+/// written, and the lines the code runs (`execSync('sh /tmp/s.sh')`) as
+/// commands that may run one.
+pub(crate) fn line_or_its_code_may_run_a_written_file(line: &str, reading: &InlineReading) -> bool {
+    let written: Vec<String> = reading
+        .written
+        .iter()
+        .map(|(path, _)| path.clone())
+        .chain(reading.places_written.iter().cloned())
+        .collect();
+    line_or_code_may_run_what_it_wrote(line, &written, !reading.code.is_empty(), &reading.lines)
+}
+
+/// Whether a written file may run: a command of `line`, or a line the
+/// line's code runs (`code_lines`), hands one to what runs it; or the line
+/// writes a place that runs on its own (a shell's startup file, a
+/// scheduler's, the sudo rules), also through a program whose writes are
+/// not followed (`dd of=~/.bashrc`). A file is named by its path, by a
+/// pattern that matches its name (`sh /tmp/s*`), by a word the shell builds
+/// (`sh "$f"`), on a shell's input (`sh < /tmp/s.sh`, `cat /tmp/s.sh |
+/// sh`), by its folder (`run-parts`) or in the text of a program that runs
+/// text (`awk 'BEGIN{system("sh /tmp/s.sh")}'`). A place written whose name
+/// the shell builds (`cat > "$f"`, `mv x "$DEST"`) may be any file, one that
+/// runs on its own too.
+fn line_or_code_may_run_what_it_wrote(
     line: &str,
     written: &[String],
     code: bool,
+    code_lines: &[String],
 ) -> bool {
+    use crate::shell_words::{Mark, Word};
     const COPIES: &[&str] = &["cp", "mv", "install", "ln", "tee"];
     const UNFOLLOWED: &[&str] = &[
         "curl", "wget", "tar", "unzip", "rsync", "scp", "dd", "git", "gh", "patch", "sed", "perl",
         "base64", "xxd", "make", "cargo", "npm", "pip", "pip3", "uv", "go",
     ];
     let read = crate::shell_words::read_line(line);
-    if read.commands.len() < 2 {
+    let shell_input = |command: &crate::shell_words::Command| -> bool {
+        let words: Vec<String> = command.words.iter().map(|w| w.text.clone()).collect();
+        crate::threats::effective_command_index(&words).is_some_and(|at| {
+            let name = crate::threats::token_basename(&words[at]).to_ascii_lowercase();
+            SCRIPT_SHELLS.contains(&name.as_str())
+        })
+    };
+    // The lines the code runs, and what a shell reads on its input from the
+    // line (`sh <<< "$(cat /tmp/s.sh)"`): commands that may run a file too.
+    let code_commands: Vec<crate::shell_words::Command> = code_lines
+        .iter()
+        .map(String::as_str)
+        .chain(
+            read.commands
+                .iter()
+                .filter(|command| shell_input(command))
+                .flat_map(|command| command.inputs.iter().map(String::as_str)),
+        )
+        .flat_map(|text| crate::shell_words::read_line(text).commands)
+        .collect();
+    if read.commands.len() < 2 && code_commands.is_empty() {
         return false;
     }
     let base = |word: &str| -> String {
@@ -6187,55 +6267,149 @@ pub(crate) fn line_may_run_a_written_file_for_the_guard(
             .to_owned()
     };
     let mut targets: Vec<String> = written.iter().map(|path| base(path)).collect();
+    let mut runs_on_its_own = written
+        .iter()
+        .any(|path| write_places::a_place_that_runs_on_its_own(path));
+    // A place written whose name the shell builds, and not from a value the
+    // line sets ([`line_values`]).
+    let values = line_values(&read);
+    let mut unknown_target = false;
     let mut unfollowed = false;
-    for command in &read.commands {
-        targets.extend(command.writes.iter().map(|word| base(&word.text)));
-        let words: Vec<String> = command.words.iter().map(|w| w.text.clone()).collect();
-        let Some(at) = crate::threats::effective_command_index(&words) else {
-            continue;
-        };
-        let name = crate::threats::token_basename(&words[at]).to_ascii_lowercase();
-        let operands: Vec<&String> = words[at + 1..]
-            .iter()
-            .filter(|word| !word.starts_with('-'))
-            .collect();
-        if COPIES.contains(&name.as_str()) {
-            if name == "tee" {
-                targets.extend(operands.iter().map(|word| base(word)));
-            } else if let Some(last) = operands.last() {
-                targets.push(base(last));
+    let mut unfollowed_place = false;
+    {
+        let mut note = |word: &Word| {
+            // A place the shell builds and the line does not set is not
+            // known ([`with_line_values`]): `unknown_target` answers for it.
+            match with_line_values(word, &values) {
+                Some(path) => {
+                    runs_on_its_own |= write_places::a_place_that_runs_on_its_own(&path);
+                    targets.push(base(&path));
+                }
+                None => unknown_target = true,
             }
-        } else if UNFOLLOWED.contains(&name.as_str()) {
-            unfollowed = true;
+        };
+        for command in read.commands.iter().chain(&code_commands) {
+            command.writes.iter().for_each(&mut note);
+            let words: Vec<String> = command.words.iter().map(|w| w.text.clone()).collect();
+            let Some(at) = crate::threats::effective_command_index(&words) else {
+                continue;
+            };
+            let name = crate::threats::token_basename(&words[at]).to_ascii_lowercase();
+            let operands: Vec<&Word> = command.words[at + 1..]
+                .iter()
+                .filter(|word| !word.text.starts_with('-'))
+                .collect();
+            if COPIES.contains(&name.as_str()) {
+                if name == "tee" {
+                    operands.into_iter().for_each(&mut note);
+                } else if let Some(last) = operands.last() {
+                    note(last);
+                }
+            } else if UNFOLLOWED.contains(&name.as_str()) {
+                unfollowed = true;
+                // A place it may write, named as a word or a value
+                // (`of=~/.bashrc`).
+                unfollowed_place |= command.words[at..].iter().any(|word| {
+                    let value = word.text.split_once('=').map_or("", |(_, value)| value);
+                    write_places::a_place_that_runs_on_its_own(&word.text)
+                        || write_places::a_place_that_runs_on_its_own(value)
+                });
+            }
         }
     }
+    // A place the line writes that the shell builds (`mv /tmp/n "$DEST"`)
+    // may be one that runs on its own: a place not known is never only
+    // data.
+    if runs_on_its_own || unfollowed_place || unknown_target {
+        return true;
+    }
     targets.retain(|target| !target.is_empty() && target != "null");
-    let names_a_target = |word: &str| targets.iter().any(|target| *target == base(word));
-    read.commands.iter().any(|command| {
+    let names_a_target = |word: &Word| -> bool {
+        if targets.is_empty() {
+            return false;
+        }
+        if word.has(Mark::Expansion) {
+            return true;
+        }
+        if !word.has(Mark::Pattern) {
+            return targets.iter().any(|target| *target == base(&word.text));
+        }
+        // A pattern: its name part matched against each target's name; a
+        // brace expansion may name any.
+        let (chars, marks) = word.last_component();
+        if chars
+            .iter()
+            .zip(&marks)
+            .any(|(c, mark)| *mark == Mark::Pattern && matches!(c, '{' | '}' | ','))
+        {
+            return true;
+        }
+        let mut pattern = String::from("^");
+        for (c, mark) in chars.iter().zip(&marks) {
+            if *mark == Mark::Pattern {
+                pattern.push_str(".*");
+            } else {
+                pattern.push_str(&regex::escape(&c.to_string()));
+            }
+        }
+        pattern.push('$');
+        regex::Regex::new(&pattern)
+            .is_ok_and(|matcher| targets.iter().any(|target| matcher.is_match(target)))
+    };
+    // A target's name in the text of a program that runs text.
+    let in_text = |word: &Word| -> bool {
+        word.text.contains(char::is_whitespace)
+            && targets.iter().any(|target| {
+                regex::Regex::new(&format!(
+                    r#"(?:^|[\s/'"=(]){}(?:$|[\s'";)|&])"#,
+                    regex::escape(target)
+                ))
+                .is_ok_and(|matcher| matcher.is_match(&word.text))
+            })
+    };
+    let runs = |command: &crate::shell_words::Command, fed: bool| -> bool {
         let words: Vec<String> = command.words.iter().map(|w| w.text.clone()).collect();
         let Some(at) = crate::threats::effective_command_index(&words) else {
             return false;
         };
+        // `[` and `[[` test; a program the shell builds may be any.
+        if matches!(words[at].as_str(), "[" | "[[") {
+            return false;
+        }
         if !command.words[at].is_plain() {
             return unfollowed || !targets.is_empty();
         }
         if words[at].contains('/') {
-            return unfollowed || words[at..].iter().any(|word| names_a_target(word));
+            return unfollowed || command.words[at..].iter().any(&names_a_target);
         }
         let name = crate::threats::token_basename(&words[at]).to_ascii_lowercase();
         if matches!(
             name.as_str(),
-            "chmod" | "xargs" | "find" | "eval" | "exec" | "install" | "crontab" | "at" | "batch"
+            "chmod"
+                | "xargs"
+                | "find"
+                | "eval"
+                | "exec"
+                | "install"
+                | "crontab"
+                | "at"
+                | "batch"
+                | "run-parts"
         ) {
             return true;
         }
         let shell = SCRIPT_SHELLS.contains(&name.as_str());
         if !shell && interpreter_lang(&name).is_none() {
-            return false;
+            return super::runs_text(&name) && command.words[at..].iter().any(&in_text);
+        }
+        // A file handed on its input (`sh < /tmp/s.sh`).
+        if command.reads.iter().any(&names_a_target) {
+            return true;
         }
         let flags: &[char] = if shell { &['c'] } else { &['c', 'e', 'E', 'r'] };
-        let args = &words[at + 1..];
+        let args = &command.words[at + 1..];
         let own_code = args.iter().any(|word| {
+            let word = word.text.as_str();
             (word.starts_with('-') && !word.starts_with("--") && word[1..].contains(flags))
                 || word == "--eval"
         });
@@ -6243,17 +6417,96 @@ pub(crate) fn line_may_run_a_written_file_for_the_guard(
         // (a shell's `-s` too).
         let operand = args
             .iter()
-            .find(|word| !(word.starts_with('-') && word.len() > 1));
-        let reads_its_input = !command.inputs.is_empty()
-            && (operand.is_none_or(|word| word == "-")
-                || (shell && args.iter().any(|word| word == "-s")));
-        if own_code || reads_its_input {
+            .find(|word| !(word.text.starts_with('-') && word.text.len() > 1));
+        let from_input = operand.is_none_or(|word| word.text == "-")
+            || (shell && args.iter().any(|word| word.text == "-s"));
+        if own_code || (from_input && !command.inputs.is_empty()) {
             return false;
+        }
+        // Its input fed by a pipe: what comes down it may be a file the line
+        // wrote (`cat /tmp/s.sh | sh`).
+        if from_input && fed {
+            return unfollowed || !targets.is_empty();
         }
         // A script run by name: one the line wrote, or any where the line
         // writes in a way not followed or holds code that may write.
-        unfollowed || code || operand.is_some_and(|word| names_a_target(word))
-    })
+        unfollowed || code || operand.is_some_and(&names_a_target)
+    };
+    let any_runs = |commands: &[crate::shell_words::Command]| -> bool {
+        commands
+            .iter()
+            .enumerate()
+            .any(|(at, command)| runs(command, at > 0 && commands[at - 1].piped))
+    };
+    any_runs(&read.commands) || any_runs(&code_commands)
+}
+
+/// The values a line sets once to a plain word (`W=/tmp/w && cat > $W/x`),
+/// by name, as a command of its own or by `export`, `declare`, `local`,
+/// `readonly` or `typeset`. A name set twice, set for one command only
+/// (`W=/tmp/w cat > $W/x`: the redirection reads the shell's own `W`), or
+/// named as a word anywhere else on the line (`read -r W`, `for W in ...`,
+/// `unset W`), holds no value known; nor does any on a line that sources a
+/// file or evaluates text, which may set any.
+fn line_values(read: &crate::shell_words::Line) -> Vec<(String, String)> {
+    static ASSIGNMENT: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let assignment = ASSIGNMENT.get_or_init(|| {
+        regex::Regex::new(r"^([A-Za-z_][A-Za-z0-9_]*)=(.*)$").expect("valid regex")
+    });
+    let mut set: Vec<(String, Option<String>)> = Vec::new();
+    let mut named: Vec<&str> = Vec::new();
+    for command in &read.commands {
+        let words: Vec<String> = command.words.iter().map(|w| w.text.clone()).collect();
+        let program = crate::threats::effective_command_index(&words)
+            .map(|at| crate::threats::token_basename(&words[at]).to_ascii_lowercase());
+        let sets = match program.as_deref() {
+            None | Some("export" | "declare" | "local" | "readonly" | "typeset") => true,
+            Some("source" | "." | "eval") => return Vec::new(),
+            Some(_) => false,
+        };
+        for word in &command.words {
+            match assignment.captures(&word.text) {
+                Some(found) => {
+                    let name = found[1].to_owned();
+                    let value = (sets && word.is_plain()).then(|| found[2].to_owned());
+                    match set.iter_mut().find(|(seen, _)| *seen == name) {
+                        Some((_, before)) => *before = None,
+                        None => set.push((name, value)),
+                    }
+                }
+                None => named.push(word.text.as_str()),
+            }
+        }
+    }
+    set.into_iter()
+        .filter(|(name, _)| !named.contains(&name.as_str()))
+        .filter_map(|(name, value)| Some((name, value?)))
+        .collect()
+}
+
+/// The path a word names with the values the line sets put in place of
+/// their names (`$W`, `${W}`); `None` where the shell still builds any of
+/// it.
+fn with_line_values(
+    word: &crate::shell_words::Word,
+    values: &[(String, String)],
+) -> Option<String> {
+    use crate::shell_words::Mark;
+    if word.is_plain() {
+        return Some(word.text.clone());
+    }
+    if word.has(Mark::Pattern) {
+        return None;
+    }
+    let mut text = word.text.clone();
+    for (name, value) in values {
+        let name = regex::escape(name);
+        let reference = regex::Regex::new(&format!(r"\$\{{{name}\}}|\${name}\b")).ok()?;
+        text = reference
+            .replace_all(&text, regex::NoExpand(value))
+            .into_owned();
+    }
+    (!text.contains(['$', '`'])).then_some(text)
 }
 
 /// The language an interpreter's program name runs (`python3.11`, `lua5.4`).
@@ -6916,7 +7169,7 @@ mod tests {
         }
         // What a copy, a `tee` and a redirection name.
         assert!(line_may_run_a_written_file_for_the_guard(
-            "echo a | tee t u; ./t",
+            "echo a | tee t u; ./u",
             &[],
             false
         ));
@@ -6930,5 +7183,200 @@ mod tests {
                 "{line}"
             );
         }
+    }
+
+    #[test]
+    fn code_that_runs_code_or_a_process_keeps_its_text_for_the_guard() {
+        for code in [
+            "exec('x = 1')\nn = '''a b'''",
+            "import os\nos.system('ls')\nn = '''a b'''",
+        ] {
+            let reading = read_code(Lang::Python, code, CODE_DEPTH);
+            assert!(
+                !reading.code_run.is_empty() || !reading.lines.is_empty(),
+                "{code}"
+            );
+            assert_eq!(
+                data_literals_blanked(Lang::Python, code, &reading, Places::Kept),
+                None,
+                "{code}"
+            );
+        }
+        let code = "exec('x = 1')\nn = '''a b'''";
+        assert!(read_code(Lang::Python, code, CODE_DEPTH).lines.is_empty());
+        let plain = "n = '''a b'''";
+        let reading = read_code(Lang::Python, plain, CODE_DEPTH);
+        assert!(data_literals_blanked(Lang::Python, plain, &reading, Places::Kept).is_some());
+    }
+
+    #[test]
+    fn the_places_code_writes_are_merged_once() {
+        let mut reading = InlineReading::default();
+        let piece = || InlineReading {
+            places_written: vec!["/tmp/s.sh".to_owned()],
+            ..InlineReading::default()
+        };
+        reading.merge(piece());
+        reading.merge(piece());
+        assert_eq!(reading.places_written, vec!["/tmp/s.sh".to_owned()]);
+    }
+
+    #[test]
+    fn a_written_file_runs_by_a_pattern_a_word_a_folder_or_its_input() {
+        let runs = |line: &str| line_or_code_may_run_what_it_wrote(line, &[], false, &[]);
+        for line in [
+            "cat > /tmp/s.sh <<'EOF'\nx\nEOF\nsh /tmp/s*",
+            "cat > /tmp/s.sh <<'EOF'\nx\nEOF\nsh /tmp/?.sh",
+            "cat > /tmp/s.sh <<'EOF'\nx\nEOF\nsh /tmp/[st].sh",
+            "cat > /tmp/s.sh <<'EOF'\nx\nEOF\nsh /tmp/s.{sh,x}",
+            "cat > /tmp/s.sh <<'EOF'\nx\nEOF\n/tmp/s*",
+            "cat > /tmp/s.sh <<'EOF'\nx\nEOF\nsh \"$f\"",
+            "cat > /tmp/s.sh <<'EOF'\nx\nEOF\n$SHELL /tmp/s.sh",
+            "cat > /tmp/d/s <<'EOF'\nx\nEOF\nrun-parts /tmp/d",
+            "cat > /tmp/s.sh <<'EOF'\nx\nEOF\nsh < /tmp/s.sh",
+            "cat > /tmp/s.sh <<'EOF'\nx\nEOF\ncat /tmp/s.sh | sh",
+            "cat > /tmp/s.sh <<'EOF'\nx\nEOF\ncat /tmp/s.sh | python3 -",
+            "cat > \"$f\" <<'EOF'\nx\nEOF\nsh /tmp/s.sh",
+            "cat > \"$f\" <<'EOF'\nx\nEOF\n/tmp/s.sh",
+            "cat > /tmp/s.sh <<'EOF'\nx\nEOF\nawk 'BEGIN{system(\"sh /tmp/s.sh\")}'",
+            "cat > /tmp/n <<'EOF'\nx\nEOF\ncp /tmp/n ~/.bashrc",
+            "cat > /tmp/n <<'EOF'\nx\nEOF\ncat /tmp/n >> ~/.bashrc",
+            "cat > /tmp/n <<'EOF'\nx\nEOF\ndd if=/tmp/n of=/etc/cron.d/x",
+            "cat > /tmp/n <<'EOF'\nx\nEOF\ndd if=/tmp/n /etc/cron.d/x",
+            "cat > /tmp/n <<'EOF'\nx\nEOF\ndd if=/tmp/n of=/etc/cron.d/x; dd if=/tmp/n of=/etc/cron.d/y",
+            "cat > ~/.bashrc <<'EOF'\nx\nEOF\ncp ~/.bashrc ~/.profile",
+            "cat > /tmp/s.sh <<'EOF'\nx\nEOF\nsh <<< \"$(cat /tmp/s.sh)\"",
+            "cat > /tmp/s.sh <<'EOF'\nx\nEOF\nbash <<'X'\nsh /tmp/s.sh\nX",
+            "cat > /tmp/n <<'EOF'\nx\nEOF\nmv /tmp/n \"$DEST\"",
+            "cat > /tmp/n <<'EOF'\nx\nEOF\ncp /tmp/n /etc/cron.d/",
+        ] {
+            assert!(runs(line), "{line}");
+        }
+        // A place written from a value the line sets is known; one it may
+        // set again is not.
+        assert!(!runs(
+            "W=/tmp/w && cat >> $W/notes.md <<'EOF'\nx\nEOF\ncd $W && cargo test"
+        ));
+        assert!(!runs(
+            "W=/tmp/w; cat >> \"${W}/notes.md\" <<'EOF'\nx\nEOF\ngit -C $W status"
+        ));
+        assert!(runs("W=/etc/cron.d && cat >> $W/x <<'EOF'\nx\nEOF\ntrue"));
+        assert!(runs(
+            "W=/tmp/w; read -r W; cat >> $W/x <<'EOF'\nx\nEOF\ntrue"
+        ));
+        assert!(runs(
+            "W=/tmp/w; W=/tmp/v; cat >> $W/x <<'EOF'\nx\nEOF\ntrue"
+        ));
+        assert!(runs("W=$(mktemp -d); cat >> $W/x <<'EOF'\nx\nEOF\ntrue"));
+        assert!(runs("W=/tmp/w; cat >> $WX/x <<'EOF'\nx\nEOF\ntrue"));
+        assert!(runs("W=/tmp/w cat >> $W/x <<'EOF'\nx\nEOF\ntrue"));
+        assert!(runs(
+            "W=/tmp/w; . ./env.sh; cat >> $W/x <<'EOF'\nx\nEOF\ntrue"
+        ));
+        assert!(!runs("export W=/tmp/w; cat >> $W/x <<'EOF'\nx\nEOF\ntrue"));
+        assert!(runs("W=/tmp/w; cat >> $W/*.md <<'EOF'\nx\nEOF\ntrue"));
+        // What only a shell reads on its input runs.
+        assert!(!runs(
+            "cat > /tmp/s.sh <<'EOF'\nx\nEOF\ncat <<'X'\nsh /tmp/s.sh\nX"
+        ));
+        for line in [
+            // Another file, a pattern that names none of them, a folder not run.
+            "cat > /tmp/r.md <<'EOF'\nx\nEOF\nsh /tmp/run*.sh",
+            "cat > /tmp/r.md <<'EOF'\nx\nEOF\nsh /tmp/s.sh",
+            "cat > /tmp/r.md <<'EOF'\nx\nEOF\nawk '{print $1}' /tmp/r.md",
+            "cat > /tmp/r.md <<'EOF'\nx\nEOF\nawk 'BEGIN{system(\"sh /tmp/r.mdx\")}'",
+            "cat > /tmp/r.md <<'EOF'\nx\nEOF\ngrep x /tmp/r.md | sort",
+            "cat > /tmp/r.md <<'EOF'\nx\nEOF\necho x | sh -c 'cat'",
+            "cat > /tmp/r.md <<'EOF'\nx\nEOF\ncp /tmp/r.md /tmp/s.md",
+            "cat > /tmp/r.md <<'EOF'\nx\nEOF\ndd if=/tmp/r.md of=/tmp/s.md",
+            "ls | sh",
+            "cat > /tmp/r.md <<'EOF'\nx\nEOF\nsh /tmp/r.md.bak",
+            "cat > /tmp/r.md <<'EOF'\nx\nEOF\nif [ -n \"$s\" ]; then echo y; fi",
+            "cat > /tmp/r.md <<'EOF'\nx\nEOF\n[[ -s /tmp/r.md ]] && echo y",
+        ] {
+            assert!(!runs(line), "{line}");
+        }
+        // A pipe feeds a shell only where nothing else is its program.
+        assert!(!runs(
+            "cat > /tmp/s.sh <<'EOF'\nx\nEOF\ncat /tmp/s.sh | sh check.sh"
+        ));
+        assert!(!runs(
+            "cat > /tmp/s.sh <<'EOF'\nx\nEOF\necho y; sh -s <<'X'\nls\nX"
+        ));
+        // A file the code writes, and a line the code runs.
+        assert!(line_or_code_may_run_what_it_wrote(
+            "python3 -c 'x' && sh /tmp/s*",
+            &["/tmp/s.sh".to_owned()],
+            false,
+            &[]
+        ));
+        assert!(line_or_code_may_run_what_it_wrote(
+            "cat > /tmp/s.sh <<'EOF'\nx\nEOF\npython3 -c 'y'",
+            &[],
+            false,
+            &["sh /tmp/s.sh".to_owned()]
+        ));
+        assert!(!line_or_code_may_run_what_it_wrote(
+            "cat > /tmp/s.sh <<'EOF'\nx\nEOF\npython3 -c 'y'",
+            &[],
+            false,
+            &["ls /tmp".to_owned()]
+        ));
+        assert!(line_or_code_may_run_what_it_wrote(
+            "python3 -c 'y'",
+            &["/etc/cron.d/x".to_owned()],
+            false,
+            &["true".to_owned()]
+        ));
+        assert!(!line_or_code_may_run_what_it_wrote(
+            "python3 -c 'y'",
+            &[],
+            false,
+            &[]
+        ));
+        // A place the code's own lines write.
+        assert!(line_or_code_may_run_what_it_wrote(
+            "cat > /tmp/n <<'EOF'\nx\nEOF\npython3 -c 'y'",
+            &[],
+            false,
+            &["cp /tmp/n /etc/cron.d/x".to_owned()]
+        ));
+        // Its reading of the inline code: what the code writes and runs.
+        let reading = InlineReading {
+            places_written: vec!["/tmp/s.sh".to_owned()],
+            ..InlineReading::default()
+        };
+        assert!(line_or_its_code_may_run_a_written_file(
+            "python3 -c 'x' && /tmp/s.sh",
+            &reading
+        ));
+        let reading = InlineReading {
+            written: vec![("/tmp/t.sh".to_owned(), String::new())],
+            ..InlineReading::default()
+        };
+        assert!(line_or_its_code_may_run_a_written_file(
+            "php -r 'x' && /tmp/t.sh",
+            &reading
+        ));
+        assert!(!line_or_its_code_may_run_a_written_file(
+            "php -r 'x' && /tmp/u.sh",
+            &reading
+        ));
+        let reading = InlineReading {
+            code: "x".to_owned(),
+            ..InlineReading::default()
+        };
+        assert!(line_or_its_code_may_run_a_written_file(
+            "python3 -c 'x' && bash run.sh",
+            &reading
+        ));
+        let reading = InlineReading {
+            lines: vec!["sh /tmp/s.sh".to_owned()],
+            ..InlineReading::default()
+        };
+        assert!(line_or_its_code_may_run_a_written_file(
+            "cat > /tmp/s.sh <<'EOF'\nx\nEOF\nnode -e 'y'",
+            &reading
+        ));
     }
 }
