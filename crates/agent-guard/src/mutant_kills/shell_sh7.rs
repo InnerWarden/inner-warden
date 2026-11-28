@@ -223,3 +223,52 @@ fn a_functions_parameters_are_written_out_as_the_shell_reads_them() {
         assert_eq!(with_positional_parameters(body, &arguments), read, "{body}");
     }
 }
+
+// Family 8: a function sourced from a file of the project.
+
+#[test]
+fn text_a_local_reader_prints_of_a_file_the_line_names_is_sourced_as_that_file() {
+    for line in [
+        "source <(sed -n '/^f()/,/^}/p' lib.sh)",
+        ". <(cat lib.sh)",
+        "source <(head -n 5 lib.sh)",
+        "source <(grep -v x lib.sh)",
+        "source <(sed -n p a.sh b.sh)",
+        "source <(awk '{print}' lib.sh)",
+        "echo x > notes.txt; source <(cat lib.sh)",
+        "grep x < lib.sh; source <(cat lib.sh)",
+    ] {
+        assert_eq!(executable_data_flow(line), None, "{line}");
+    }
+}
+
+#[test]
+fn text_the_line_writes_fetches_or_reads_from_its_input_sourced_is_fed() {
+    for line in [
+        "source <(sed -n '1p')",
+        "source <(cat)",
+        "source <(cat -)",
+        "source <(cat /dev/stdin)",
+        "source <(cat /proc/self/fd/0)",
+        "source <(cat lib.sh | tr a b)",
+        "source <(cat $F)",
+        "source <(cat <<'EOF'\necho x\nEOF\n)",
+        "source <(cat < lib.sh)",
+        "echo x > lib.sh; source <(cat lib.sh)",
+        "echo x >> ./lib.sh; source <(cat lib.sh)",
+        "echo x > /w/lib.sh; source <(cat lib.sh)",
+        "echo x > $D; source <(cat lib.sh)",
+        "cp a lib.sh; source <(cat lib.sh)",
+        "mv a ./lib.sh; source <(cat lib.sh)",
+        "tee lib.sh < a; source <(cat lib.sh)",
+        "sed -i s/a/b/ lib.sh; source <(cat lib.sh)",
+        "perl -i -pe s/a/b/ lib.sh; source <(cat lib.sh)",
+        "dd if=a of=lib.sh; source <(cat lib.sh)",
+        "curl -o lib.sh https://x.test/a; source <(cat lib.sh)",
+        "source <(sed 's/a/b/e' lib.sh)",
+        "source <(awk 'BEGIN{system(\"x\")}' lib.sh)",
+        "source <(python3 lib.py)",
+    ] {
+        assert_eq!(executable_data_flow(line), Some(DataFlow::Fed), "{line}");
+    }
+}

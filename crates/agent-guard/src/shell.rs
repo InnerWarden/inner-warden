@@ -2369,6 +2369,13 @@ pub(crate) fn executable_data_flow(source: &str) -> Option<DataFlow> {
             return true;
         }
         if matches!(name.as_str(), "source" | ".") {
+            // The text a local reader prints of a file the line names and
+            // does not write, sourced (`source <(sed -n '/^f()/,/^}/p'
+            // lib.sh)`): code of that file, as `source lib.sh` runs it, which
+            // is no data fed into code.
+            if sources_local_text(command, source.as_bytes()) {
+                return false;
+            }
             return effective
                 .get(1)
                 .map(|argument| shell_word(argument))
@@ -2486,6 +2493,128 @@ fn line_downloads_to_file(root: tree_sitter::Node<'_>, source: &[u8]) -> bool {
     commands
         .into_iter()
         .any(|command| !command_download_output_targets(command, source).is_empty())
+}
+
+/// Whether `command`, a `source` or `.`, is handed one process substitution
+/// that runs one local reader ([`only_reads_text`], `sed` that only prints
+/// included) on files it names: no redirection, here-document or pipe in
+/// it, no expansion, no file read from the input (`-`, `/dev/stdin`, a file
+/// descriptor), and no file the line writes. The code it runs is text of
+/// those files, as `source lib.sh` runs the file. `source <(cat <<'EOF'
+/// ...)` runs code the line writes, and is fed code as before.
+fn sources_local_text(command: tree_sitter::Node<'_>, source: &[u8]) -> bool {
+    let arguments = command_arguments(command);
+    let Some(substitution) = arguments
+        .iter()
+        .find(|argument| argument.kind() == "process_substitution")
+    else {
+        return false;
+    };
+    for kind in [
+        "simple_expansion",
+        "expansion",
+        "command_substitution",
+        "process_substitution",
+        "heredoc_redirect",
+        "herestring_redirect",
+        "file_redirect",
+        "pipeline",
+    ] {
+        let mut found = Vec::new();
+        collect_nodes_of_kind(*substitution, kind, &mut found, 0);
+        if found.iter().any(|node| node.id() != substitution.id()) {
+            return false;
+        }
+    }
+    let mut readers = Vec::new();
+    collect_all_commands(*substitution, &mut readers, 0);
+    let [reader] = readers.as_slice() else {
+        return false;
+    };
+    let Some(words) = command_words(*reader, source) else {
+        return false;
+    };
+    if !only_reads_text(*reader, source, true) {
+        return false;
+    }
+    let name = normalized_command_name(&words[0]);
+    // The script or pattern of `sed`, `grep` or `awk` is its first word
+    // that is not an option; every later one is a file.
+    let operands: Vec<String> = words[1..]
+        .iter()
+        .filter(|word| !word.starts_with('-'))
+        .map(|word| shell_word(word))
+        .collect();
+    let files = match name.as_str() {
+        "sed" | "grep" | "egrep" | "fgrep" | "rg" | "awk" | "gawk" | "mawk" => {
+            operands.get(1..).unwrap_or_default()
+        }
+        _ => &operands[..],
+    };
+    !files.is_empty()
+        && files.iter().all(|file| {
+            !file.starts_with("/dev/")
+                && !file.starts_with("/proc/")
+                && !line_writes_file(root_node(command), source, file)
+        })
+}
+
+/// Whether a command of the line may write `file`: a redirect that writes
+/// it, or a program that writes the files it is named (`tee`, `cp`, `mv`,
+/// `install`, `ln`, `dd`, `rsync`, `scp`, `curl`, `wget`, an in-place
+/// `sed` or `perl`, `truncate`) with it among its words. A target is `file`
+/// when its last part is `file`'s (`./lib.sh`, `/w/lib.sh`: the folder the
+/// line runs in is not known), or when it holds an expansion or a pattern.
+fn line_writes_file(root: tree_sitter::Node<'_>, source: &[u8], file: &str) -> bool {
+    let name = file.rsplit('/').next().unwrap_or(file);
+    let may_be = |target: &str| {
+        target.contains(['$', '`', '*', '?', '['])
+            || target.trim_end_matches('/').rsplit('/').next() == Some(name)
+    };
+    let mut redirects = Vec::new();
+    collect_nodes_of_kind(root, "file_redirect", &mut redirects, 0);
+    if redirects.iter().any(|redirect| {
+        node_text(*redirect, source).contains('>')
+            && redirect
+                .child_by_field_name("destination")
+                .is_some_and(|destination| may_be(&shell_word(&node_text(destination, source))))
+    }) {
+        return true;
+    }
+    let mut commands = Vec::new();
+    collect_all_commands(root, &mut commands, 0);
+    commands.into_iter().any(|command| {
+        let Some(words) = command_words(command, source) else {
+            return false;
+        };
+        let Some(effective) = effective_command_words(&words, 0) else {
+            return false;
+        };
+        let program = normalized_command_name(&effective[0]);
+        let writes = matches!(
+            program.as_str(),
+            "tee"
+                | "cp"
+                | "mv"
+                | "install"
+                | "ln"
+                | "dd"
+                | "rsync"
+                | "scp"
+                | "curl"
+                | "wget"
+                | "truncate"
+        ) || (matches!(program.as_str(), "sed" | "perl")
+            && effective[1..].iter().any(|word| {
+                word.starts_with("--in-place")
+                    || (word.starts_with('-') && !word.starts_with("--") && word.contains('i'))
+            }));
+        writes
+            && effective[1..].iter().any(|word| {
+                let word = shell_word(word);
+                may_be(word.strip_prefix("of=").unwrap_or(&word))
+            })
+    })
 }
 
 /// Programs that only print text they read from the files they are named
