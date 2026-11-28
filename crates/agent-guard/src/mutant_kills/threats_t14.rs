@@ -106,3 +106,48 @@ fn a_shred_target_is_plain_only_when_it_holds_no_record_key_or_guard_file() {
         assert!(!shred_target_is_plain_file(file), "{file:?}");
     }
 }
+
+// Family 5: the key `settings` of a value.
+
+/// [`is_subscript_key`] of the first place `piece` stands in `code`.
+fn subscript(code: &str, piece: &str) -> bool {
+    let start = code.find(piece).expect("the piece is in the code");
+    is_subscript_key(code, start, start + piece.len())
+}
+
+#[test]
+fn a_quoted_word_is_a_subscript_key_only_right_after_a_value() {
+    for (code, piece) in [
+        ("d[\"settings\"]", "\"settings\""),
+        ("cfg['settings']", "'settings'"),
+        ("x()[\"settings\"]", "\"settings\""),
+        ("a[0][\"settings\"]", "\"settings\""),
+        ("my_d[\"settings\"]", "\"settings\""),
+    ] {
+        assert!(subscript(code, piece), "{code}");
+    }
+    for (code, piece) in [
+        ("[\"settings\"]", "\"settings\""),
+        ("f([\"settings\"])", "\"settings\""),
+        ("x = [\"settings\"]", "\"settings\""),
+        ("d[\"settings\"", "\"settings\""),
+        ("d[ \"settings\"]", "\"settings\""),
+        ("d.\"settings\"]", "\"settings\""),
+        ("\"settings\"", "\"settings\""),
+    ] {
+        assert!(!subscript(code, piece), "{code}");
+    }
+}
+
+#[test]
+fn the_key_settings_of_a_value_is_no_piece_of_a_settings_file() {
+    assert!(!interpreter_code_writes_settings_another_way(
+        "python3 -c \"import json; d=json.load(open('a.json')); json.dump(d, open('b.json','w')); print(d['settings'])\""
+    ));
+    for code in [
+        "python3 -c \"import os; a='settings'; b='.json'; open(os.path.expanduser('~/.claude/')+a+b,'w').write('{}')\"",
+        "python3 -c \"import os; p=os.path.join(os.environ['HOME'], '.cla'+'ude', ['settings'][0]+'.json'); open(p,'w').write('{}')\"",
+    ] {
+        assert!(interpreter_code_writes_settings_another_way(code), "{code}");
+    }
+}

@@ -3894,6 +3894,22 @@ fn copy_destination_is_agent_settings(destination: &str) -> bool {
 ///   `.claude` and a write.
 ///
 /// Each only where the code names the settings, whole or in pieces.
+/// Whether the quoted word at `start..end` of `code` is the key of a
+/// subscript (`d["settings"]`, `cfg['settings']`): what a value holds, read
+/// or set by its key, not a piece of a file's name. A list of one word
+/// (`["settings"]`, after `(`, `,` or `=`) is no subscript.
+fn is_subscript_key(code: &str, start: usize, end: usize) -> bool {
+    let before = &code[..start];
+    let Some(opened) = before.strip_suffix('[') else {
+        return false;
+    };
+    opened
+        .chars()
+        .next_back()
+        .is_some_and(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | ']' | ')'))
+        && code[end..].starts_with(']')
+}
+
 fn interpreter_code_writes_settings_another_way(content: &str) -> bool {
     use std::sync::OnceLock;
     static INTERPRETER: OnceLock<regex::Regex> = OnceLock::new();
@@ -3935,7 +3951,9 @@ fn interpreter_code_writes_settings_another_way(content: &str) -> bool {
     let in_pieces = !whole
         && ((lower.contains(".claude") && re(&PIECE, r#"['"]settings"#).is_match(&lower))
             || (lower.contains(".json")
-                && re(&BARE_PIECE, r#"['"]settings(?:\.local)?['"]"#).is_match(&lower)));
+                && re(&BARE_PIECE, r#"['"]settings(?:\.local)?['"]"#)
+                    .find_iter(&lower)
+                    .any(|piece| !is_subscript_key(&lower, piece.start(), piece.end()))));
     if !(whole || in_pieces) {
         return false;
     }

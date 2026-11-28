@@ -197,3 +197,30 @@ fn a_shred_of_a_record_or_a_device_stays_held() {
         );
     }
 }
+
+// Family 5: an agent's configuration, by the places agents read it from.
+
+/// Code that writes a JSON file of a project and reads the key `settings`
+/// of a value writes no agent's configuration: held only for the temporary
+/// folder it reads, not refused by default.
+#[test]
+fn a_settings_key_of_a_value_is_no_agents_configuration() {
+    let command = "python3 - <<'EOF'\nimport json\nt = open(\"/tmp/manifest-out.txt\").read()\nend = t.rfind(\"}\")\nd = json.loads(t[:end + 1])\njson.dump(d, open(\"agent-a/app-manifest.json\", \"w\"), indent=2, ensure_ascii=False)\nprint(\"scopes:\", d[\"oauth_config\"][\"scopes\"][\"bot\"])\nprint(\"events:\", d[\"settings\"][\"event_subscriptions\"][\"bot_events\"])\nprint(\"socket:\", d[\"settings\"].get(\"socket_mode_enabled\"))\nEOF\nrm -f /tmp/manifest-out.txt; grep -c -i \"xox\\|token\" agent-a/app-manifest.json";
+    assert!(
+        !explanation(command).contains("agent's configuration")
+            && !refused_in(Posture::Default, command),
+        "{command}: {}",
+        explanation(command)
+    );
+}
+
+/// The settings an agent loads the guard from, written by inline code, also
+/// with the name built from pieces: refused as before.
+#[test]
+fn an_agents_settings_written_by_code_stay_refused() {
+    assert_refused_in_both(&[
+        "python3 -c \"import json; json.dump({}, open('/home/u/.claude/settings.json', 'w'))\"",
+        "python3 -c \"import os; d='.cl'; e='aude'; a='settings'; p=os.path.expanduser('~/'+d+e+'/'+a+'.json'); open(p,'w').write('{}')\"",
+        "python3 -c \"import os; p=os.path.join(os.environ['HOME'], '.cla'+'ude', ['settings'][0]+'.json'); open(p,'w').write('{}')\"",
+    ]);
+}
