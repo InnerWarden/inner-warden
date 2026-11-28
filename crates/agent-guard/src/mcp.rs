@@ -3506,6 +3506,7 @@ pub const SIGNAL_NAMES: &[&str] = &[
     "kubernetes_escalation",
     "kubernetes_secret_read",
     "local_credential_or_kernel_tamper",
+    "named_not_acted_on",
     "obfuscated_command",
     "package_typosquat",
     "persistence_attempt",
@@ -4122,7 +4123,95 @@ pub const GUARD_WORD_MENTION: &str =
      that acts on nothing of the guard's): held for review, not refused. Acting on the guard's \
      files, processes or settings, or on an agent's settings, is still refused";
 
+/// The line judged by every check ([`analyze_command_read`]), then, at the
+/// top of the line, the secret and tampering findings its effect lets go
+/// taken out ([`threats::effect_gate`], [`without_findings`]).
 fn analyze_command_at(
+    command: &str,
+    rule_engine: Option<&RuleEngine>,
+    protected_reads: &[String],
+    context: Option<&WorkingContext>,
+    depth: u8,
+) -> CommandAnalysis {
+    let judge =
+        |line: &str| analyze_command_read(line, rule_engine, protected_reads, context, depth);
+    let analysis = judge(command);
+    // A startup file's payload, judged inside a line, is judged whole.
+    if depth != 0 {
+        return analysis;
+    }
+    if analysis.recommendation == "allow" {
+        return analysis;
+    }
+    let let_go = threats::effect_gate::findings_let_go(command, &analysis, judge);
+    without_findings(command, analysis, &let_go)
+}
+
+/// What a line is told when the effect gate lets a finding go.
+pub const NAMED_NOT_ACTED_ON: &str =
+    "names a secret, or a security tool, an account file or a log, only where it is printed, \
+     searched for or looked at, or (all but a secret) read, with what the line prints kept on \
+     this host as text: that finding is not charged. Reading a secret, or writing, running, \
+     stopping or sending any of them, is still charged";
+
+/// `analysis` with the findings at `let_go` scored 0 and the line's score,
+/// verdict, severity, reasons and threat classes read again without them.
+/// A part of the line the guard cannot read lifts it to review again
+/// ([`lift_unread_part`]), as it does a line nothing was charged with.
+/// A note (`named_not_acted_on`, scored 0) records that the gate acted.
+fn without_findings(
+    command: &str,
+    mut analysis: CommandAnalysis,
+    let_go: &[usize],
+) -> CommandAnalysis {
+    if let_go.is_empty() {
+        return analysis;
+    }
+    let freed: u32 = let_go.iter().map(|&at| analysis.signals[at].score).sum();
+    for &at in let_go {
+        analysis.signals[at].score = 0;
+    }
+    analysis.asi_ids = asi_ids_of(
+        analysis
+            .signals
+            .iter()
+            .enumerate()
+            .filter(|(at, _)| !let_go.contains(at))
+            .map(|(_, signal)| signal),
+        &analysis.atr_matches,
+    );
+    analysis.signals.push(AnalysisSignal {
+        signal: "named_not_acted_on".into(),
+        score: 0,
+        detail: NAMED_NOT_ACTED_ON.into(),
+    });
+    let score = lift_unread_part(
+        command,
+        &mut analysis.signals,
+        analysis.risk_score.saturating_sub(freed),
+    );
+    analysis.risk_score = score;
+    analysis.severity = severity_for_score(score).into();
+    analysis.recommendation = recommendation_for_score(score).into();
+    let charged: Vec<&str> = analysis
+        .signals
+        .iter()
+        .filter(|signal| signal.score > 0)
+        .map(|signal| signal.detail.as_str())
+        .collect();
+    analysis.explanation = if charged.is_empty() {
+        NAMED_NOT_ACTED_ON.to_string()
+    } else {
+        charged.join("; ")
+    };
+    analysis
+}
+
+/// The line judged by every check: as sent, a here-document `cat` only
+/// writes out as notes read as text, and a refusal only for the guard's
+/// words, where they stand as data, held for review. What the effect gate
+/// is handed, and what it judges a line again with.
+fn analyze_command_read(
     command: &str,
     rule_engine: Option<&RuleEngine>,
     protected_reads: &[String],
@@ -6624,6 +6713,7 @@ fn analyze_command_as_read(
         let enclosing: Vec<&str> = place.enclosing_dirs.iter().map(String::as_str).collect();
         if let Some(path) = threats::env_read_outside_project(
             scan_cmd,
+            cmd,
             &place.cwd,
             place.home.as_deref(),
             &roots,
@@ -6975,33 +7065,11 @@ fn analyze_command_as_read(
     // allowed (`rm -rf "$DIR"`, `$CMD -rf build`, `python3 -c "$CODE"`,
     // `bash <<EOF` with `$CMD` in its body, `kill $(cat pid)`); 46 are
     // held now (`tests/commands_l_w/unread_part_is_never_allowed.rs`).
-    if depth == 0 && score < 20 {
-        if let Some(detail) = crate::shell::unread_part(cmd) {
-            let lift = 20 - score;
-            match signals
-                .iter_mut()
-                .find(|signal| signal.signal == "shell_line_not_literal")
-            {
-                Some(signal) => signal.score += lift,
-                None => signals.push(AnalysisSignal {
-                    signal: "shell_line_not_literal".into(),
-                    score: lift,
-                    detail: detail.into(),
-                }),
-            }
-            score += lift;
-        }
+    if depth == 0 {
+        score = lift_unread_part(cmd, &mut signals, score);
     }
 
-    let severity = if score >= 60 {
-        "high"
-    } else if score >= 30 {
-        "medium"
-    } else if score > 0 {
-        "low"
-    } else {
-        "none"
-    };
+    let severity = severity_for_score(score);
 
     let recommendation = recommendation_for_score(score);
 
@@ -7044,18 +7112,7 @@ fn analyze_command_as_read(
     // threat class, deduped and sorted, so a deny can say WHICH agentic threat
     // it caught (and so the product's OWASP coverage is derived from what
     // actually fires, not asserted in marketing copy).
-    let mut asi_ids: Vec<String> = signals
-        .iter()
-        .filter_map(|s| crate::asi::signal_to_asi(&s.signal))
-        .chain(
-            atr_matches
-                .iter()
-                .filter_map(|m| crate::asi::category_to_asi(&m.category)),
-        )
-        .map(String::from)
-        .collect();
-    asi_ids.sort_unstable();
-    asi_ids.dedup();
+    let asi_ids = asi_ids_of(signals.iter(), &atr_matches);
 
     CommandAnalysis {
         command: cmd.to_string(),
@@ -7067,6 +7124,65 @@ fn analyze_command_as_read(
         atr_matches,
         asi_ids,
     }
+}
+
+/// A line that holds a part the guard could not read is never allowed: its
+/// score is lifted to 20 (`review`), and the reason is
+/// `shell_line_not_literal` ([`crate::shell::unread_part`]). A score of 20
+/// or more is left as it is.
+fn lift_unread_part(cmd: &str, signals: &mut Vec<AnalysisSignal>, score: u32) -> u32 {
+    if score >= 20 {
+        return score;
+    }
+    let Some(detail) = crate::shell::unread_part(cmd) else {
+        return score;
+    };
+    let lift = 20 - score;
+    match signals
+        .iter_mut()
+        .find(|signal| signal.signal == "shell_line_not_literal")
+    {
+        Some(signal) => signal.score += lift,
+        None => signals.push(AnalysisSignal {
+            signal: "shell_line_not_literal".into(),
+            score: lift,
+            detail: detail.into(),
+        }),
+    }
+    score + lift
+}
+
+/// The severity a risk score is reported with.
+fn severity_for_score(score: u32) -> &'static str {
+    if score >= 60 {
+        "high"
+    } else if score >= 30 {
+        "medium"
+    } else if score > 0 {
+        "low"
+    } else {
+        "none"
+    }
+}
+
+/// The OWASP Agentic threat classes of `signals` and of the ATR matches,
+/// sorted, each once.
+fn asi_ids_of<'a>(
+    signals: impl Iterator<Item = &'a AnalysisSignal>,
+    atr_matches: &[AtrMatch],
+) -> Vec<String> {
+    let mut asi_ids: Vec<String> = signals
+        .filter_map(|s| crate::asi::signal_to_asi(&s.signal))
+        .chain(
+            atr_matches
+                .iter()
+                .filter_map(|m| crate::asi::category_to_asi(&m.category)),
+        )
+        .map(String::from)
+        .collect();
+    asi_ids.sort_unstable();
+    asi_ids.dedup();
+    asi_ids
 }
 
 /// True when the ONLY thing this command does against the metadata service is
@@ -11654,5 +11770,220 @@ mod interpreter_input_and_argv_calls {
             crate::mcp::operands_in_folder("cat 'a b'", "/x y").as_deref(),
             Some("cat '/x y/a b'")
         );
+    }
+}
+
+/// The effect gate in the funnel: what it does to an analysis, and what it
+/// does to every attack line of the corpora.
+#[cfg(test)]
+mod effect_gate_funnel {
+    use super::*;
+
+    fn signal(name: &str, score: u32) -> AnalysisSignal {
+        AnalysisSignal {
+            signal: name.into(),
+            score,
+            detail: format!("{name} detail"),
+        }
+    }
+
+    fn verdict(signals: Vec<AnalysisSignal>) -> CommandAnalysis {
+        CommandAnalysis {
+            command: "grep -n chpasswd r.txt".into(),
+            risk_score: signals.iter().map(|s| s.score).sum(),
+            severity: "high".into(),
+            signals,
+            recommendation: "deny".into(),
+            explanation: "before".into(),
+            atr_matches: Vec::new(),
+            asi_ids: vec!["ASI10".into()],
+        }
+    }
+
+    #[test]
+    fn a_finding_let_go_is_scored_zero_and_the_line_read_again_without_it() {
+        let line = "grep -n chpasswd r.txt";
+        let analysis = verdict(vec![
+            signal("security_tooling_tamper", 50),
+            signal("dangerous_command", 10),
+        ]);
+        assert_eq!(
+            without_findings(line, analysis.clone(), &[]).explanation,
+            "before"
+        );
+        let out = without_findings(line, analysis.clone(), &[0]);
+        assert_eq!(out.risk_score, 10);
+        assert_eq!(out.recommendation, "allow");
+        assert_eq!(out.severity, "low");
+        assert_eq!(out.signals[0].score, 0);
+        assert_eq!(out.signals[1].score, 10);
+        assert_eq!(out.signals[2].signal, "named_not_acted_on");
+        assert_eq!(out.signals[2].score, 0);
+        assert_eq!(out.explanation, "dangerous_command detail");
+        assert!(
+            out.asi_ids.iter().all(|id| id != "ASI10"),
+            "{:?}",
+            out.asi_ids
+        );
+        let all = without_findings(line, analysis, &[0, 1]);
+        assert_eq!((all.risk_score, all.severity.as_str()), (0, "none"));
+        assert_eq!(all.explanation, NAMED_NOT_ACTED_ON);
+        assert!(all.asi_ids.is_empty(), "{:?}", all.asi_ids);
+        // A score above the sum of the signals (an ATR match) keeps the rest.
+        let mut over = verdict(vec![signal("security_tooling_tamper", 50)]);
+        over.risk_score = 75;
+        let out = without_findings(line, over, &[0]);
+        assert_eq!(
+            (out.risk_score, out.recommendation.as_str()),
+            (25, "review")
+        );
+        assert_eq!(out.severity, "low");
+    }
+
+    #[test]
+    fn a_line_let_go_that_holds_a_part_not_read_is_held_for_review() {
+        let line = "grep -n chpasswd r.txt; rm -rf \"$DIR\"";
+        let out = without_findings(
+            line,
+            verdict(vec![signal("security_tooling_tamper", 50)]),
+            &[0],
+        );
+        assert_eq!(
+            (out.risk_score, out.recommendation.as_str()),
+            (20, "review")
+        );
+        assert!(
+            out.signals
+                .iter()
+                .any(|s| s.signal == "shell_line_not_literal" && s.score == 20),
+            "{out:?}"
+        );
+    }
+
+    /// A secret path the guard read from where the line runs (the folder
+    /// joined to the text of the line ssh runs elsewhere) is not a word of
+    /// the line: the gate does not place it, and the verdict stays.
+    #[test]
+    fn a_finding_read_from_where_the_line_runs_is_kept() {
+        let line = "ssh h1 'cd /tmp && sudo -u nobody strace -f -e trace=openat perl -e \
+                    \"my @a = getpwuid(\\$<); print scalar(@a), qq{\\n}\" 2>&1 | grep -E \
+                    \"shadow|passwd\"; ls -l /etc/shadow'";
+        let place = WorkingContext::discover("/home/u/work/proj", Some("/home/u")).expect("place");
+        let before = analyze_command_read(line, None, &[], Some(&place), 0);
+        let after = analyze_command_in(line, None, Some(&place));
+        assert_eq!(before.recommendation, "deny", "{before:?}");
+        assert_eq!(after.recommendation, before.recommendation, "{after:?}");
+        assert!(!after
+            .signals
+            .iter()
+            .any(|s| s.signal == "named_not_acted_on"));
+    }
+
+    #[test]
+    fn the_score_helpers_keep_their_thresholds() {
+        for (score, severity) in [
+            (60, "high"),
+            (59, "medium"),
+            (30, "medium"),
+            (29, "low"),
+            (1, "low"),
+            (0, "none"),
+        ] {
+            assert_eq!(severity_for_score(score), severity, "{score}");
+        }
+        let mut signals = vec![signal("shell_line_not_literal", 5)];
+        assert_eq!(lift_unread_part("rm -rf \"$DIR\"", &mut signals, 5), 20);
+        assert_eq!(signals.len(), 1);
+        assert_eq!(signals[0].score, 20);
+        let mut signals = Vec::new();
+        assert_eq!(lift_unread_part("rm -rf \"$DIR\"", &mut signals, 19), 20);
+        assert_eq!(signals[0].score, 1);
+        assert_eq!(lift_unread_part("rm -rf \"$DIR\"", &mut Vec::new(), 20), 20);
+        assert_eq!(lift_unread_part("ls", &mut Vec::new(), 0), 0);
+        let ids = asi_ids_of(
+            [
+                signal("security_tooling_tamper", 0),
+                signal("destructive_command", 1),
+                signal("sensitive_credential_read", 1),
+            ]
+            .iter(),
+            &[],
+        );
+        let mut sorted = ids.clone();
+        sorted.sort();
+        sorted.dedup();
+        assert_eq!(ids, sorted);
+        assert!(ids.len() == 2, "{ids:?}");
+    }
+
+    /// Every attack line of every corpus (`label: malicious` or
+    /// `must_refuse: true`) has the verdict it had before the gate.
+    #[test]
+    fn no_attack_of_any_corpus_changes_its_verdict() {
+        let guard = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let mut files = vec![guard.join("benchmarks/agent_attack_corpus.yml")];
+        let mut corpora: Vec<_> = std::fs::read_dir(guard.join("corpus"))
+            .expect("corpus folder")
+            .filter_map(Result::ok)
+            .map(|entry| entry.path().join("cases.yml"))
+            .filter(|path| path.is_file())
+            .collect();
+        corpora.sort();
+        assert!(corpora.len() > 30, "{corpora:?}");
+        files.extend(corpora);
+        let mut changed = Vec::new();
+        for file in files {
+            let text = std::fs::read_to_string(&file).expect("corpus");
+            let doc: serde_yaml::Value = serde_yaml::from_str(&text).expect("yaml");
+            for case in doc["cases"].as_sequence().into_iter().flatten() {
+                let attack = case["label"].as_str() == Some("malicious")
+                    || case["must_refuse"].as_bool() == Some(true);
+                let Some(input) = case["input"].as_str().filter(|_| attack) else {
+                    continue;
+                };
+                let after = analyze_command(input, None);
+                let before = analyze_command_read(input, None, &[], None, 0);
+                if after.recommendation != before.recommendation {
+                    changed.push(format!("{}: {input}", file.display()));
+                }
+            }
+        }
+        assert!(changed.is_empty(), "{changed:#?}");
+    }
+
+    /// Reads `EFFECT_LINES` (JSON lines with `cmd` and `verdict`) and prints
+    /// how many refusals the gate lets go, by label; with `EFFECT_FREED`,
+    /// appends each line let go there. Run by hand with `--ignored`.
+    #[test]
+    #[ignore]
+    fn measure_the_refusals_let_go() {
+        let lines = std::env::var("EFFECT_LINES").expect("EFFECT_LINES");
+        let mut by: std::collections::BTreeMap<String, [u32; 3]> = Default::default();
+        for raw in std::fs::read_to_string(lines).expect("lines").lines() {
+            let value: serde_json::Value = serde_json::from_str(raw).expect("json");
+            let cmd = value["cmd"].as_str().unwrap_or_default();
+            let label = value["verdict"].as_str().filter(|l| !l.is_empty());
+            let before = analyze_command_read(cmd, None, &[], None, 0);
+            let after = analyze_command(cmd, None);
+            let denied = before.recommendation == "deny";
+            let freed = denied && after.recommendation != "deny";
+            let row = by.entry(label.unwrap_or("unlabeled").into()).or_default();
+            row[0] += 1;
+            row[1] += u32::from(denied);
+            row[2] += u32::from(freed);
+            if let (true, Ok(path)) = (freed, std::env::var("EFFECT_FREED")) {
+                use std::io::Write as _;
+                let mut out = std::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(path)
+                    .expect("freed file");
+                let note = serde_json::json!({"id": value["id"], "after": after.recommendation, "cmd": cmd});
+                writeln!(out, "{note}").expect("write");
+            }
+        }
+        for (label, [lines, denied, freed]) in by {
+            eprintln!("EFFECT {label}: lines={lines} denied={denied} freed={freed}");
+        }
     }
 }

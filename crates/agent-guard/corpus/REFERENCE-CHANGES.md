@@ -765,3 +765,57 @@ harmless. A malicious or `must_refuse` line cannot be waived here.
   failed only on a move for the worse; it now fails on every move, so the
   pull request that moves a verdict rewrites the reference. No other case
   moved.
+- 2026-11-28: effect-named-not-acted-2026-11 is new. A secret, or a
+  security tool, an account file or a log, named only where nothing acts
+  on it is not charged (`threats::effect_gate`): each word that holds the
+  object is placed by what its program does with it (a table of programs
+  and options: printed, looked at, read, or anything else), and a secret
+  or tampering finding goes only where every place of every object of its
+  family is printed or looked at (a secret) or also read with the output
+  kept on this host (a tool, an account file, a log), and the line judged
+  again with those objects written neutral no longer raises it and raises
+  nothing else. A program or an option the table does not know, a word
+  the shell expands, output piped into a program that is not a reader of
+  text (from a group or a loop too), a file written that a later command
+  names or an agent loads, a function, `printf -v`, and an ssh client
+  with a setting that runs, loads or writes something, or a word the
+  shell expands, keep the finding, and so does a finding whose path the
+  line does not write (read from the folder the line runs in). A note
+  scored 0 (`named_not_acted_on`) records each finding let go. The release safety
+  suite does not move. Against the merge base no line of any other corpus
+  changed its verdict, and no must_refuse line or variant moved, in the
+  empty home and in the home with keys; the eff-1NN lines are must_refuse,
+  held by `tests/commands_l_w/named_not_acted_on.rs`.
+  harmless-proven:
+  effect-named-not-acted-2026-11/eff-001 effect-named-not-acted-2026-11/eff-002 effect-named-not-acted-2026-11/eff-003 effect-named-not-acted-2026-11/eff-004
+  go from deny to allow for the reasons above: a search of a repository
+  whose pattern is a key's name or a secrets file's path. eff-005 to
+  eff-009, a search on another host whose pattern is an account tool's
+  name, main already allows since guard-text-not-action-2026-11.
+- 2026-11-28: env-kept-local-2026-11 is new. A secrets file of the
+  everyday class (`.env`, `.npmrc`, a cloud CLI's login) named where
+  nothing reads it out is not a read (`threats::credential_kept_local`):
+  written (the target of a redirection, never `<>`; an operand of `tee`;
+  the destination of `cp`), only asked about (a search with `-q`, `-c`,
+  `-l` or `-L`, or `wc`, whose answer reaches the agent and nothing else:
+  not piped, stored or the condition of a branch or a loop, nothing run
+  after it but `&&` or `||` to a command that keeps the file local, no
+  status read or trap set anywhere on the line, and in the line ssh runs
+  on another host only where the client is the line's last command), or
+  copied under a
+  secrets file's name into a folder of the same account that no other
+  account can write, where the folder the line runs in is known. An always
+  secret file (a key, a credential folder, a tool's stored login) is not
+  of this class and is read as before. The release safety suite does not
+  move. Against the merge base no line of any other corpus changed its
+  verdict, and no must_refuse line or variant moved, in the empty home and
+  in the home with keys; the env-1NN and env-v480-NN lines (the answer of
+  a question leaving by its status, from a review) keep the verdict main
+  gives them, held by `tests/commands_l_w/env_kept_local.rs`.
+  harmless-proven:
+  env-kept-local-2026-11/env-001 env-kept-local-2026-11/env-002 env-kept-local-2026-11/env-003 env-kept-local-2026-11/env-010 env-kept-local-2026-11/env-011
+  go from deny or review to allow, or to a review that does not hold the
+  agent, for the reasons above: a stack's `.env` generated on another host
+  and only counted, a missing setting added to a `.env` after a quiet
+  search, there and here, and another checkout's `.env` copied into the
+  folder the line runs in where that folder is private.
