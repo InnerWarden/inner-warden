@@ -175,9 +175,11 @@ jobs:
       # The release safety suite: attacks caught, stopped for an agent and false
       # positives over the proof corpus, the lines the guard's tests fixed and
       # labelled lines agents really ran, against crates/agent-guard/corpus/
-      # reference.tsv. The Test step above already gates on it; this run prints
-      # the table into the job summary. Ubuntu only: the verdicts are judged from
-      # an empty home and folder, so one OS answers for all.
+      # reference.tsv. Any verdict that differs from its line fails, a move for
+      # the better too, so the reference never falls behind main. The Test step
+      # above already gates on it; this run prints the table into the job
+      # summary. Ubuntu only: the verdicts are judged from an empty home and
+      # folder, so one OS answers for all.
       - name: Release safety suite
         if: matrix.os == 'ubuntu-latest'
         run: cargo test -p innerwarden-agent-guard --test release_eval -- --nocapture

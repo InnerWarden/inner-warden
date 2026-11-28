@@ -11,8 +11,12 @@ It runs every case below through the same inspectors as the proof benchmark
 total, attacks stopped for an agent, false positives / benign total, and every
 case whose verdict differs from `reference.tsv`. It fails when any corpus
 catches fewer attacks, stops fewer or raises more false positives than the
-reference, when one case goes from caught to missed or from passing to a false
-positive, or when the corpora and the reference no longer hold the same cases.
+reference, when one case's verdict differs from its line (for the worse, caught
+to missed or passing to a false positive, or not), or when the corpora and the
+reference no longer hold the same cases. A verdict that moved for the better
+fails too until the reference holds it: otherwise the reference falls behind
+the code, a later change that takes the case back matches the stale line, and
+the next rewrite moves the line with nobody saying why.
 
 **The numbers are those of an empty home.** Every run judges from an empty home
 and an empty working folder, because some verdicts read what is there (the
@@ -99,6 +103,7 @@ suite holds, not a pass.
 
 ## Changing the reference
 
+The pull request that moves a verdict rewrites the reference.
 `reference.tsv` changes only in a pull request that says why: add a dated line
 (`- YYYY-MM-DD: ...`) to `REFERENCE-CHANGES.md` that names every case whose
 line moved, as `corpus/id` or a run like `a11-001..a11-040`, and why its new
