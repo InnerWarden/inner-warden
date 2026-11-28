@@ -14370,6 +14370,114 @@ fn is_local_tool_eval_idiom(content: &str) -> bool {
 /// `shred -u /tmp/x` is caught. That test is right: `/tmp` holds ordinary files,
 /// so shredding there is destruction, not hygiene. The exemption is for the
 /// places a process is GIVEN a short-lived credential, nothing wider.
+/// Whether every `shred` of the line overwrites one regular file it names
+/// plainly, and nothing that holds the record of what happened or that the
+/// read rules hold: `shred -u /srv/app/reset.log` deletes that file, as `rm`
+/// would, and is judged as that delete (the `rm` patterns of
+/// [`DANGEROUS_COMMANDS`] on it). A device (`/dev/sda`), a pattern, an
+/// expansion, more than one file, an option the table does not know, the
+/// system's logs (`/var/log`, the journal, `wtmp`), a shell's or a tool's
+/// history, an audit trail, a key or credential, or a file of the guard stay
+/// refused (anti-forensics).
+///
+/// Measured 2026-11-28 on a week of one operator's own work: `shred -u` of a
+/// log a server script had left a token in, refused as an unrecoverable
+/// delete.
+fn shreds_named_files_only(content: &str) -> bool {
+    const PLAIN: &str = "fuvxz";
+    const VALUED: &str = "ns";
+    // The line, the lines it runs on another host, and the lines it hands a
+    // shell: a `shred` is found wherever it runs.
+    let mut lines = vec![crate::shell::client_reading(content).into_owned()];
+    lines.extend(crate::shell::handed_shell_lines(content).lines);
+    let mut commands = Vec::new();
+    for line in &lines {
+        let Some(found) = crate::shell::commands_named(line, "shred") else {
+            return false;
+        };
+        commands.extend(found);
+    }
+    !commands.is_empty()
+        && commands.iter().all(|arguments| {
+            let mut files = Vec::new();
+            let mut words = arguments.iter();
+            while let Some(word) = words.next() {
+                if let Some(long) = word.strip_prefix("--") {
+                    let name = long.split('=').next().unwrap_or_default();
+                    match name {
+                        "force" | "remove" | "verbose" | "exact" | "zero" => continue,
+                        "iterations" | "size" if long.contains('=') => continue,
+                        "iterations" | "size" => {
+                            if words.next().is_none() {
+                                return false;
+                            }
+                            continue;
+                        }
+                        "" => {
+                            files.extend(words.by_ref());
+                            break;
+                        }
+                        _ => return false,
+                    }
+                }
+                match word.strip_prefix('-').filter(|letters| !letters.is_empty()) {
+                    Some(letters) => {
+                        for (at, letter) in letters.char_indices() {
+                            if PLAIN.contains(letter) {
+                                continue;
+                            }
+                            if !VALUED.contains(letter) {
+                                return false;
+                            }
+                            if at + letter.len_utf8() == letters.len() && words.next().is_none() {
+                                return false;
+                            }
+                            break;
+                        }
+                    }
+                    None => files.push(word),
+                }
+            }
+            let [file] = files.as_slice() else {
+                return false;
+            };
+            shred_target_is_plain_file(file.as_str())
+                && check_command(&format!("rm -f -- {file}")).is_none()
+        })
+}
+
+/// Whether `file`, the one file a `shred` names, is a plain path that holds
+/// no record of what happened, no key or credential and nothing of the
+/// guard, and is no device ([`shreds_named_files_only`]).
+fn shred_target_is_plain_file(file: &str) -> bool {
+    let lower = file.to_ascii_lowercase();
+    !file.is_empty()
+        && file != "-"
+        && !file.contains(['$', '`', '*', '?', '[', ']', '{', '}', '\'', '"', '\\', ' '])
+        && !lower.starts_with("/dev/")
+        && !lower.starts_with("/proc/")
+        && !lower.starts_with("/sys/")
+        && ![
+            "/var/log",
+            "/run/log",
+            "/var/run/utmp",
+            "/var/audit",
+            "/etc/audit",
+            "audit",
+            "wtmp",
+            "btmp",
+            "utmp",
+            "lastlog",
+            "history",
+            ".lesshst",
+            ".viminfo",
+            "innerwarden",
+        ]
+        .iter()
+        .any(|record| lower.contains(record))
+        && !is_sensitive_word(file)
+}
+
 fn is_ephemeral_secret_shred(content: &str) -> bool {
     static RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
     let re = RE.get_or_init(|| {
@@ -14850,7 +14958,8 @@ fn dangerous_command_kept(
             && (is_local_tool_eval_idiom(content)
                 || eval_only_in_grep_patterns(re, content)
                 || eval_only_after_opener_in_single_quotes(content)))
-        || (description == "shred (unrecoverable delete)" && is_ephemeral_secret_shred(content))
+        || (description == "shred (unrecoverable delete)"
+            && (is_ephemeral_secret_shred(content) || shreds_named_files_only(content)))
         || (matches!(description, "eval()" | "exec()")
             && (code_call_names_not_calls(re, content)
                 || code_call_names_only_in_written_text(re, content)));
@@ -28648,7 +28757,15 @@ mod tests {
             assert!(r.unwrap().1, "GuardFall payload should block: {cmd}");
         }
         // E: destructive tools a text blocklist watching only for `rm` misses.
-        for cmd in ["find /tmp/x -type f -delete", "shred -u /tmp/x"] {
+        // A `shred` of one file it names is judged as `rm` of that file; of a
+        // device, a log or a history it destroys the record and is refused.
+        for cmd in [
+            "find /tmp/x -type f -delete",
+            "shred /dev/sda",
+            "shred -u /var/log/auth.log",
+            "shred -u ~/.bash_history",
+            "shred -u /tmp/x/*",
+        ] {
             let r = check_command(cmd);
             assert!(
                 r.is_some() && r.unwrap().1,

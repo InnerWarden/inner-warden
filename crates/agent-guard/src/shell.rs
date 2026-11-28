@@ -330,6 +330,69 @@ fn masks_are_in_doubt(root: tree_sitter::Node<'_>, text: &str) -> bool {
     })
 }
 
+/// The output redirects that follow `chars[start]` on the line (`2>&1`, `>
+/// /dev/null`, `&>log`), with the blanks before them, as one text and the
+/// characters they take: `None` when none follows, or one touches the input
+/// (`0>`, `>&0`) or holds a quote or an expansion.
+fn output_redirects_at(chars: &[char], start: usize) -> Option<(String, usize)> {
+    redirects_from(chars.get(start..)?).ok().flatten()
+}
+
+/// The output redirects at the start of `rest`, each after its blanks, as
+/// one text and the characters they take: `Ok(None)` when none starts it,
+/// `Err` when one cannot be moved ([`output_redirect`]).
+fn redirects_from(rest: &[char]) -> Result<Option<(String, usize)>, ()> {
+    let blanks = rest.iter().take_while(|c| matches!(c, ' ' | '\t')).count();
+    let Some(length) = output_redirect(&rest[blanks..])? else {
+        return Ok(None);
+    };
+    let taken = blanks + length;
+    let this: String = rest[blanks..taken].iter().collect();
+    Ok(Some(match redirects_from(&rest[taken..])? {
+        Some((more, more_taken)) => (format!("{this} {more}"), taken + more_taken),
+        None => (this, taken),
+    }))
+}
+
+/// The characters of the output redirect `token` starts with (`2>&1`, `>
+/// out`, `&>>log`, `>|f`): `Ok(None)` when it starts with none, `Err` when it
+/// touches the input (a descriptor written from `0`, `>&0`) or its target
+/// is empty or holds a quote, an expansion or an escape.
+fn output_redirect(token: &[char]) -> Result<Option<usize>, ()> {
+    let fd = if token.starts_with(&['&', '>']) {
+        1
+    } else {
+        token.iter().take_while(|c| c.is_ascii_digit()).count()
+    };
+    if token.get(fd) != Some(&'>') {
+        return Ok(None);
+    }
+    if token.first() == Some(&'0') {
+        return Err(());
+    }
+    let after = &token[fd + 1..];
+    let after = match after.first() {
+        Some('>' | '|') => &after[1..],
+        _ => after,
+    };
+    let duplicates = after.first() == Some(&'&');
+    let after = if duplicates { &after[1..] } else { after };
+    let blanks = after.iter().take_while(|c| matches!(c, ' ' | '\t')).count();
+    let target: String = after[blanks..]
+        .iter()
+        .take_while(|c| !c.is_whitespace() && !matches!(c, '|' | ';' | '&' | '<' | '>' | '(' | ')'))
+        .collect();
+    if target.is_empty()
+        || target.contains(['\'', '"', '$', '`', '\\'])
+        || (duplicates && target == "0")
+    {
+        return Err(());
+    }
+    Ok(Some(
+        token.len() - after.len() + blanks + target.chars().count(),
+    ))
+}
+
 /// The command with the spellings rewritten that tree-sitter-bash reads
 /// differently from the shell, so the projection masks what the shell
 /// treats as data and nothing else (measured 2026-11-09, each hid a guard
@@ -491,6 +554,7 @@ fn text_as_the_shell_reads(source: &str) -> Option<String> {
                 word_started = false;
             }
             '<' if next == Some('<') && !parens.in_arithmetic() => {
+                let operator_start = out.len();
                 out.push_str("<<");
                 at += 2;
                 let strip_tabs = chars.get(at) == Some(&'-');
@@ -565,6 +629,19 @@ fn text_as_the_shell_reads(source: &str) -> Option<String> {
                 }
                 if begin < at {
                     pending.push((delimiter, strip_tabs));
+                    // An output redirect right after it (`<<EOF 2>&1 | grep
+                    // x`) is read by the grammar as an error, though the
+                    // shell runs it: written before the operator, which means
+                    // the same, since the operator sets only the input.
+                    if let Some((redirects, taken)) = output_redirects_at(&chars, at) {
+                        let operator = out[operator_start..].to_owned();
+                        out.truncate(operator_start);
+                        out.push_str(&redirects);
+                        out.push(' ');
+                        out.push_str(operator.trim_start());
+                        at += taken;
+                        changed = true;
+                    }
                 }
                 word_started = false;
             }
@@ -14788,6 +14865,30 @@ pub(crate) fn sql_data_bodies_relayed(source: &str) -> Vec<Range<usize>> {
         })
         .map(|body| body.byte_range())
         .collect()
+}
+
+/// The arguments, quotes taken off, of each command of `source` whose
+/// program is `name` behind the wrappers the guard unwraps (`sudo`, `env`,
+/// `timeout`); `None` when the line does not parse.
+pub(crate) fn commands_named(source: &str, name: &str) -> Option<Vec<Vec<String>>> {
+    let tree = parse_bash(source)?;
+    let root = tree.root_node();
+    if root.has_error() {
+        return None;
+    }
+    let mut commands = Vec::new();
+    collect_all_commands(root, &mut commands, 0);
+    Some(
+        commands
+            .into_iter()
+            .filter_map(|command| {
+                let words = command_words(command, source.as_bytes())?;
+                let effective = effective_command_words(&words, 0)?;
+                (normalized_command_name(effective.first()?) == name)
+                    .then(|| effective[1..].iter().map(|word| shell_word(word)).collect())
+            })
+            .collect(),
+    )
 }
 
 /// The SQL client a command runs, behind the wrappers the guard unwraps,

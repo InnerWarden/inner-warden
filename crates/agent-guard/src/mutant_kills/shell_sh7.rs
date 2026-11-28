@@ -45,3 +45,87 @@ fn a_body_not_only_relayed_as_data_is_not_found() {
         assert!(relayed(&line).is_empty(), "{line}");
     }
 }
+
+// Family 4: an output redirect after a here-document's operator.
+
+#[test]
+fn an_output_redirect_is_read_to_its_end() {
+    let chars = |text: &str| text.chars().collect::<Vec<char>>();
+    for (token, length) in [
+        ("2>&1 | g", Some(4)),
+        ("> out |", Some(5)),
+        ("2> /dev/null x", Some(12)),
+        ("&>>log x", Some(6)),
+        (">|f", Some(3)),
+        (">&-", Some(3)),
+        ("12>f", Some(4)),
+        ("x>f", None),
+        ("| g", None),
+        ("", None),
+    ] {
+        assert_eq!(output_redirect(&chars(token)), Ok(length), "{token:?}");
+    }
+    for token in ["0>f", ">&0", "2>", "2>'x'", "2>$f", "2>a\\b", "2>`x`"] {
+        assert_eq!(output_redirect(&chars(token)), Err(()), "{token:?}");
+    }
+    for (rest, found) in [
+        (" 2>&1 >f | x", Some(("2>&1 >f".to_owned(), 8))),
+        ("  >a", Some((">a".to_owned(), 4))),
+        (" | x", None),
+        (" 2>&1 0>f", None),
+    ] {
+        assert_eq!(output_redirects_at(&chars(rest), 0), found, "{rest:?}");
+    }
+    assert_eq!(output_redirects_at(&chars("ab"), 5), None);
+}
+
+#[test]
+fn a_here_document_followed_by_an_output_redirect_is_written_redirect_first() {
+    for (line, read) in [
+        (
+            "cat <<EOF 2>&1 | grep x\nb\nEOF",
+            "cat 2>&1 <<EOF | grep x\nb\nEOF",
+        ),
+        (
+            "cat <<'EOF' > out.txt | grep x\nb\nEOF",
+            "cat > out.txt <<'EOF' | grep x\nb\nEOF",
+        ),
+        (
+            "cat <<EOF >> log 2>&1 | grep x\nb\nEOF",
+            "cat >> log 2>&1 <<EOF | grep x\nb\nEOF",
+        ),
+        (
+            "cat <<EOF &>log | grep x\nb\nEOF",
+            "cat &>log <<EOF | grep x\nb\nEOF",
+        ),
+        (
+            "cat <<-EOF 2>&1 | grep x\n\tb\n\tEOF",
+            "cat 2>&1 <<-EOF | grep x\n\tb\n\tEOF",
+        ),
+    ] {
+        assert_eq!(
+            text_as_the_shell_reads(line).as_deref(),
+            Some(read),
+            "{line:?}"
+        );
+    }
+    for line in [
+        "cat <<EOF | grep x\nb\nEOF",
+        "cat <<EOF 0>f | grep x\nb\nEOF",
+        "cat <<EOF >&0 | grep x\nb\nEOF",
+        "cat <<EOF >\"$f\" | grep x\nb\nEOF",
+        "cat <<EOF <f | grep x\nb\nEOF",
+    ] {
+        assert_eq!(text_as_the_shell_reads(line), None, "{line:?}");
+    }
+}
+
+#[test]
+fn shred_is_found_with_its_words_wherever_it_runs() {
+    assert_eq!(
+        commands_named("sudo shred -u /srv/a.log; echo shred", "shred"),
+        Some(vec![vec!["-u".to_owned(), "/srv/a.log".to_owned()]])
+    );
+    assert_eq!(commands_named("echo shred", "shred"), Some(Vec::new()));
+    assert_eq!(commands_named("shred (", "shred"), None);
+}

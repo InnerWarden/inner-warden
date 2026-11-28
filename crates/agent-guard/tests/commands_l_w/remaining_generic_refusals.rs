@@ -154,3 +154,46 @@ fn a_cloud_delete_run_stays_refused() {
         "cat <<'EOF' | psql -d db\n\\! az group delete -n g --yes\nEOF",
     ]);
 }
+
+// Family 4: `shred` of one file it names.
+
+/// `shred -u` of one regular file the line names deletes that file, as `rm`
+/// would: no longer held as an unrecoverable delete of a disk.
+#[test]
+fn a_shred_of_one_named_file_is_that_files_delete() {
+    for command in [
+        "shred -u /srv/app/reset.log",
+        "ssh u@h1 'cd /opt/s && shred -u /root/reset.log && echo done'",
+    ] {
+        assert!(
+            !explanation(command).contains("unrecoverable delete"),
+            "{command}: {}",
+            explanation(command)
+        );
+        assert!(
+            !refused_in(Posture::Default, command),
+            "{command}: {}",
+            explanation(command)
+        );
+    }
+}
+
+/// A device, a system log, a shell's history, a pattern: still refused in
+/// the strict posture and never allowed outright.
+#[test]
+fn a_shred_of_a_record_or_a_device_stays_held() {
+    for command in [
+        "shred /dev/sda",
+        "shred -u ~/.bash_history",
+        "shred /var/log/auth.log",
+        "shred -u /srv/app/*.log",
+        "shred -u $F",
+    ] {
+        assert!(
+            refused_in(Posture::Strict, command)
+                && analyze_command(command, None).recommendation != "allow",
+            "{command}: {}",
+            explanation(command)
+        );
+    }
+}
