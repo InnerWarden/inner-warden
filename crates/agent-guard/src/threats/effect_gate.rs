@@ -408,7 +408,7 @@ fn contained(text: &str, line: &Line) -> bool {
 
 /// Whether a pipe (`|` or `|&`, not `||`) follows a `)` or a `}`, blanks
 /// aside.
-fn group_piped(text: &str) -> bool {
+pub(super) fn group_piped(text: &str) -> bool {
     let chars: Vec<char> = text.chars().collect();
     chars.iter().enumerate().any(|(at, c)| {
         *c == '|'
@@ -656,6 +656,62 @@ fn search_effects(args: &[Word], spec: &Search) -> Vec<Effect> {
         };
     }
     effects
+}
+
+/// The effect of each word after a search program (`grep`, `egrep`,
+/// `fgrep`, `rg`): the pattern is text, what it searches is read, and an
+/// option the table does not know leaves every word `Other`. `None` for
+/// another program.
+pub(super) fn search_word_effects(program: &str, args: &[Word]) -> Option<Vec<Effect>> {
+    match program {
+        "grep" | "egrep" | "fgrep" => Some(search_effects(args, &GREP)),
+        "rg" => Some(search_effects(args, &RG)),
+        _ => None,
+    }
+}
+
+/// Whether a search prints only an answer about what it finds, read as
+/// the program reads its options: an exit status (`-q`, `--quiet`,
+/// `--silent`), a count (`-c`, `--count`) or the names of the files
+/// (`-l`, `-L`, `--files-with-matches`, `--files-without-match`). For
+/// `rg`, `-L` follows links and is no answer.
+pub(super) fn search_prints_answer_only(program: &str, args: &[Word]) -> bool {
+    let (spec, letters) = match program {
+        "grep" | "egrep" | "fgrep" => (&GREP, "qclL"),
+        "rg" => (&RG, "qcl"),
+        _ => return false,
+    };
+    let mut answer = false;
+    let mut value_next = false;
+    for word in args {
+        let text = word.text.as_str();
+        if value_next {
+            value_next = false;
+            continue;
+        }
+        if text == "--" {
+            break;
+        }
+        if text == "-" || !text.starts_with('-') {
+            continue;
+        }
+        match text.strip_prefix("--") {
+            Some(long) => {
+                answer |= matches!(
+                    long,
+                    "quiet" | "silent" | "count" | "files-with-matches" | "files-without-match"
+                );
+            }
+            None => {
+                answer |= text[1..]
+                    .chars()
+                    .take_while(|letter| !spec.valued.contains(*letter))
+                    .any(|letter| letters.contains(letter));
+            }
+        }
+        value_next = matches!(option_takes(text, spec), Takes::Value { glued: false, .. });
+    }
+    answer
 }
 
 /// What an option word of a search takes.

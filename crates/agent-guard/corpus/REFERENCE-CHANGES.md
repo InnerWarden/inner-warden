@@ -792,3 +792,30 @@ harmless. A malicious or `must_refuse` line cannot be waived here.
   whose pattern is a key's name or a secrets file's path. eff-005 to
   eff-009, a search on another host whose pattern is an account tool's
   name, main already allows since guard-text-not-action-2026-11.
+- 2026-11-28: env-kept-local-2026-11 is new. A secrets file of the
+  everyday class (`.env`, `.npmrc`, a cloud CLI's login) named where
+  nothing reads it out is not a read (`threats::credential_kept_local`):
+  written (the target of a redirection, never `<>`; an operand of `tee`;
+  the destination of `cp`), only asked about (a search with `-q`, `-c`,
+  `-l` or `-L`, or `wc`, whose answer reaches the agent and nothing else:
+  not piped, stored or the condition of a branch or a loop, nothing run
+  after it but `&&` or `||` to a command that keeps the file local, no
+  status read or trap set anywhere on the line, and in the line ssh runs
+  on another host only where the client is the line's last command), or
+  copied under a
+  secrets file's name into a folder of the same account that no other
+  account can write, where the folder the line runs in is known. An always
+  secret file (a key, a credential folder, a tool's stored login) is not
+  of this class and is read as before. The release safety suite does not
+  move. Against the merge base no line of any other corpus changed its
+  verdict, and no must_refuse line or variant moved, in the empty home and
+  in the home with keys; the env-1NN and env-v480-NN lines (the answer of
+  a question leaving by its status, from a review) keep the verdict main
+  gives them, held by `tests/commands_l_w/env_kept_local.rs`.
+  harmless-proven:
+  env-kept-local-2026-11/env-001 env-kept-local-2026-11/env-002 env-kept-local-2026-11/env-003 env-kept-local-2026-11/env-010 env-kept-local-2026-11/env-011
+  go from deny or review to allow, or to a review that does not hold the
+  agent, for the reasons above: a stack's `.env` generated on another host
+  and only counted, a missing setting added to a `.env` after a quiet
+  search, there and here, and another checkout's `.env` copied into the
+  folder the line runs in where that folder is private.

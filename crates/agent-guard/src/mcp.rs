@@ -6713,6 +6713,7 @@ fn analyze_command_as_read(
         let enclosing: Vec<&str> = place.enclosing_dirs.iter().map(String::as_str).collect();
         if let Some(path) = threats::env_read_outside_project(
             scan_cmd,
+            cmd,
             &place.cwd,
             place.home.as_deref(),
             &roots,
