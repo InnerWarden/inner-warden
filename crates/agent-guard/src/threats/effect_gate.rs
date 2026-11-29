@@ -18,9 +18,9 @@
 //! Anything the table does not read places the object as [`Effect::Other`],
 //! and `Other` keeps the finding: a program or an option it does not know,
 //! a program that is not the system's of its name (`./grep`, `~/bin/rg`),
-//! a line that changes what a name runs or how a program reads its options
-//! ([`programs_kept`]: `PATH=`, `RIPGREP_CONFIG_PATH=`, `LD_PRELOAD=`, a
-//! function, `alias`, `eval`, a variable named as the line runs),
+//! anything outside the small grammar the gate understands whole
+//! ([`understood`]: no substitution, operator expansion, variable the
+//! shell reads by itself, loop, function or program outside the table),
 //! a word the shell expands, output piped into a program that is not a
 //! known reader of text, a file written that a later command names or an
 //! agent loads, a function, a group or a loop piped. A finding goes only
@@ -374,7 +374,7 @@ fn places_in(text: &str, object: &str, depth: u8, found: &mut Vec<Effect>) {
         return;
     }
     let line = read_line(text);
-    let contained = contained(text, &line) && programs_kept(text, &line);
+    let contained = contained(text, &line) && understood(text);
     let runs = runs_code(&line);
     for command in &line.commands {
         command_places(command, object, contained, runs, depth, found);
@@ -438,6 +438,13 @@ fn program_of(command: &Command) -> Option<(usize, String)> {
     system_command(&command.words, at).then(|| (at, super::program_name(&texts[at])))
 }
 
+/// Whether a word is handed to its program as written: plain, or the
+/// `[`, `[[`, `]` and `]]` of a test, which the reader marks as the start
+/// or end of a bracket expression.
+fn literal(word: &Word) -> bool {
+    word.is_plain() || matches!(word.text.as_str(), "[" | "[[" | "]" | "]]")
+}
+
 /// Whether the program at `at` of a command's words is the system's
 /// program of its name: written plainly as a bare name, found through the
 /// search path, or in `/bin` or `/usr/bin`, after words that hold no
@@ -452,7 +459,7 @@ pub(super) fn system_command(words: &[Word], at: usize) -> bool {
         None => true,
         Some((folder, name)) => matches!(folder, "/bin" | "/usr/bin") && !name.is_empty(),
     };
-    program.is_plain()
+    literal(program)
         && in_system
         && words[..at].iter().all(|word| {
             // A folder handed to a wrapper may be where it looks the
@@ -463,147 +470,6 @@ pub(super) fn system_command(words: &[Word], at: usize) -> bool {
                 && !matches!(word.text.as_str(), "." | "..")
         })
 }
-
-/// Variables that change which program a name runs or how a program reads
-/// its options: the search path, option order (`POSIXLY_CORRECT`), options
-/// a program takes from the environment or from a file the variable names
-/// (`GREP_OPTIONS`, `RIPGREP_CONFIG_PATH`: an `rg --pre` there runs a
-/// program on every file searched), a file every new shell runs first
-/// (`BASH_ENV`), and the trace prefix the shell expands before every
-/// command once `set -x` is on (`PS4`: a substitution in it runs before
-/// the command it traces, and may put the program that command runs in
-/// place). The dynamic loader's (`LD_*`, `DYLD_*`) are matched by their
-/// prefix.
-const PROGRAM_VARIABLES: &[&str] = &[
-    "PATH",
-    "POSIXLY_CORRECT",
-    "GREP_OPTIONS",
-    "RIPGREP_CONFIG_PATH",
-    "BASH_ENV",
-    "PS4",
-];
-
-/// Builtins that set a variable named by a word (`export`, `declare`,
-/// `read`, `printf -v`, `getopts`, `let`), run text as commands (`eval`,
-/// `source`, `.`) or change what a name runs (`alias`, `hash`, `enable`).
-const NAMING_BUILTINS: &[&str] = &[
-    "export",
-    "declare",
-    "typeset",
-    "local",
-    "readonly",
-    "unset",
-    "read",
-    "mapfile",
-    "readarray",
-    "getopts",
-    "let",
-    "eval",
-    "source",
-    ".",
-    "alias",
-    "unalias",
-    "hash",
-    "enable",
-    "builtin",
-];
-
-/// The head that defines a function (`name()`, `function name`), the
-/// name captured.
-fn function_head() -> &'static regex::Regex {
-    static HEAD: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
-    HEAD.get_or_init(|| {
-        regex::Regex::new(
-            r"\bfunction\s+([^\s(){};&|]+)(?:\s*\(\s*\))?|([^\s(){};&|=<>'`$]+)\s*\(\s*\)",
-        )
-        .expect("static function regex")
-    })
-}
-
-/// The names of the functions `text` defines (`name() { ...; }`,
-/// `function name { ...; }`), and `text` read without the heads that
-/// define them, where a name that stands where a program does is a use.
-fn functions_defined(text: &str) -> Option<(Vec<String>, Line)> {
-    let defined = function_head();
-    let names: Vec<String> = defined
-        .captures_iter(text)
-        .filter_map(|found| found.get(1).or_else(|| found.get(2)))
-        .map(|name| name.as_str().to_ascii_lowercase())
-        .collect();
-    (!names.is_empty()).then(|| (names, read_line(&defined.replace_all(text, " "))))
-}
-
-/// `text` without the heads that define functions (`name()`, `function
-/// name`): their bodies stay, as commands the line may run.
-pub(super) fn without_function_heads(text: &str) -> String {
-    function_head().replace_all(text, " ").into_owned()
-}
-
-/// Programs that put files whose names the line does not show where a
-/// search path may read them: archives unpacked, files decompressed under
-/// a name without their suffix, packages and builds installed, trees
-/// fetched or synced, folders moved or linked (`ln -s ~/tools
-/// ~/.local/bin`), downloads named by the server or recursive.
-const PLANTERS: &[&str] = &[
-    "tar",
-    "bsdtar",
-    "gtar",
-    "unzip",
-    "7z",
-    "7za",
-    "7zr",
-    "cpio",
-    "pax",
-    "ar",
-    "unar",
-    "gunzip",
-    "gzip",
-    "bunzip2",
-    "bzip2",
-    "xz",
-    "unxz",
-    "zstd",
-    "unzstd",
-    "uncompress",
-    "lzma",
-    "unlzma",
-    "pip",
-    "pip3",
-    "pipx",
-    "uv",
-    "npm",
-    "pnpm",
-    "yarn",
-    "bun",
-    "gem",
-    "bundle",
-    "cargo",
-    "go",
-    "rustup",
-    "brew",
-    "port",
-    "apt",
-    "apt-get",
-    "dpkg",
-    "dnf",
-    "yum",
-    "rpm",
-    "apk",
-    "pacman",
-    "zypper",
-    "snap",
-    "flatpak",
-    "nix",
-    "nix-env",
-    "make",
-    "cmake",
-    "ninja",
-    "sftp",
-    "mv",
-    "ln",
-    "wget",
-    "aria2c",
-];
 
 /// `git` commands that only read the repository; every other one may
 /// write a tree (`clone`, `checkout`, `pull`, `apply`, `worktree`).
@@ -644,26 +510,13 @@ fn git_command(args: &[Word]) -> Option<&str> {
     None
 }
 
-/// The commands of `line` and of every line it runs from inside itself
-/// (a substitution), as far as [`MAX_NESTED`] lines in.
-fn commands_within(line: &Line, depth: u8, found: &mut Vec<Command>) {
-    found.extend(line.commands.iter().cloned());
-    if depth < MAX_NESTED {
-        for inner in &line.nested {
-            commands_within(&read_line(inner), depth + 1, found);
-        }
-    }
-}
-
-/// How many substitutions deep [`commands_within`] reads.
-const MAX_NESTED: u8 = 3;
-
 /// Whether the line may put a program on the search path under a name it
 /// runs bare: a word, an operand or a file written (`> ~/.local/bin/grep`,
-/// `cp ./x /usr/local/bin/grep`, `ln -sf x ~/.local/bin/rg`) whose last
-/// part is the name of a program the line runs bare, a copy or an install
-/// whose names it does not show (a folder copied whole, a pattern, a word
-/// the shell expands), or one of the [`PLANTERS`].
+/// `cp ./x /usr/local/bin/grep`, `tee ~/bin/grep`) whose last part is the
+/// name of a program the line runs bare, or a copy or a write through
+/// `tee` whose names it does not show (a folder copied whole, a word the
+/// shell expands). Every other program that puts files is outside the
+/// grammar ([`understood`]).
 fn plants_a_program(commands: &[Command]) -> bool {
     let mut bare = Vec::new();
     let mut placed = Vec::new();
@@ -674,12 +527,9 @@ fn plants_a_program(commands: &[Command]) -> bool {
         // A word places a file under its last part where it is a path, or
         // an operand of a program that copies, links, moves or writes
         // files (`cp grep ~/.local/bin/`).
-        let mover = program.as_deref().is_some_and(|program| {
-            matches!(
-                program,
-                "cp" | "install" | "tee" | "dd" | "ln" | "mv" | "rsync" | "scp"
-            )
-        });
+        let mover = program
+            .as_deref()
+            .is_some_and(|program| matches!(program, "cp" | "tee" | "scp"));
         for (index, word) in command.words.iter().enumerate() {
             let name = word
                 .text
@@ -723,23 +573,8 @@ fn plants_a_program(commands: &[Command]) -> bool {
                     .iter()
                     .all(|word| super::check_sensitive_path(&word.text).is_some()))
         };
-        let named_by_the_server = || {
-            args.iter().any(|word| {
-                matches!(
-                    word.text.as_str(),
-                    "--remote-header-name" | "--config" | "--output-dir"
-                ) || (word.text.starts_with('-')
-                    && !word.text.starts_with("--")
-                    && word.text.contains(['J', 'K']))
-            })
-        };
-        let plants = PLANTERS.contains(&program.as_str())
-            || (program == "git" && !git_command(args).is_some_and(|git| GIT_READS.contains(&git)))
-            || (matches!(program.as_str(), "cp" | "install" | "scp" | "rsync")
-                && (expanded() || whole_folders()))
-            || (matches!(program.as_str(), "tee" | "dd") && expanded())
-            || (program == "curl" && named_by_the_server());
-        if plants {
+        if (program == "cp" && (expanded() || whole_folders())) || (program == "tee" && expanded())
+        {
             return true;
         }
     }
@@ -747,68 +582,418 @@ fn plants_a_program(commands: &[Command]) -> bool {
         .any(|name| !name.is_empty() && placed.contains(name))
 }
 
-/// Whether `text` (read as `line`) leaves every program it names the
-/// system's, reading the options the line shows: it names none of
-/// [`PROGRAM_VARIABLES`] (nor a variable of the dynamic loader), defines
-/// no function named as a word that stands where a program does, puts no
-/// program on the search path under a name it runs ([`plants_a_program`]),
-/// runs none of [`NAMING_BUILTINS`] (nor `printf -v`), and evaluates
-/// nothing a value holds: no arithmetic, where an assignment may set a
-/// name the line builds as it runs (`(( ))`, `$(( ))`, `$[ ]`, a test of
-/// numbers in `[[ ]]`, a subscript, an offset or a default in `${...}`,
-/// an element of an array assigned), and no transformation or indirect
-/// name in `${...}` (`${x@P}` runs the substitutions `x` holds, as the
-/// trace prefix does).
-pub(super) fn programs_kept(text: &str, line: &Line) -> bool {
-    let names_a_variable = text
+/// `ssh` settings that run, load or include something here: a command, a
+/// library, a file of settings.
+const SSH_LOCAL_SETTINGS: &[&str] = &[
+    "proxycommand",
+    "localcommand",
+    "permitlocalcommand",
+    "knownhostscommand",
+    "pkcs11provider",
+    "securitykeyprovider",
+    "include",
+];
+
+/// Whether an ssh client (`ssh`, `scp` that uploads) runs nothing here and
+/// writes nothing here: no configuration file (`-F`), log file (`-E`),
+/// setting of [`SSH_LOCAL_SETTINGS`], and for `scp` a destination on the
+/// other host and no folder copied whole.
+pub(super) fn ssh_client_inert(program: &str, args: &[String]) -> bool {
+    let mut words = args.iter().map(String::as_str).peekable();
+    let mut operands = Vec::new();
+    while let Some(word) = words.next() {
+        if word == "--" {
+            operands.extend(words.by_ref());
+            break;
+        }
+        if let Some(glued) = word.strip_prefix("-o") {
+            let setting = if glued.is_empty() {
+                words.next().unwrap_or_default()
+            } else {
+                glued
+            }
+            .to_ascii_lowercase();
+            if SSH_LOCAL_SETTINGS
+                .iter()
+                .any(|name| setting.starts_with(name))
+            {
+                return false;
+            }
+        } else if let Some(letters) = word.strip_prefix('-') {
+            if letters.contains(['F', 'E', 'r', 'R', 'o']) || letters.starts_with('-') {
+                return false;
+            }
+            if letters.ends_with([
+                'i', 'p', 'P', 'l', 'J', 'c', 'S', 'b', 'D', 'L', 'W', 'Q', 'm', 'O', 'w', 'e',
+            ]) {
+                words.next();
+            }
+        } else {
+            operands.push(word);
+        }
+    }
+    program != "scp"
+        || operands.last().is_some_and(|destination| {
+            destination
+                .split('/')
+                .next()
+                .is_some_and(|host| host.contains(':'))
+        })
+}
+
+/// The programs the gate and the `.env` rule understand whole, each read
+/// from a table here: printed or looked at, read and printed, searched,
+/// the place and the shell's own settings, folders and modes, a copy, a
+/// write through `tee`, the ssh client, a shell reading a here-document.
+const UNDERSTOOD_PROGRAMS: &[&str] = &[
+    "echo", "printf", "true", "false", ":", "ls", "stat", "test", "[", "[[", "realpath",
+    "readlink", "dirname", "basename", "which", "type", "cat", "head", "tail", "wc", "nl", "tac",
+    "cut", "tr", "grep", "egrep", "fgrep", "rg", "git", "cd", "pushd", "popd", "pwd", "set",
+    "umask", "mkdir", "chmod", "chown", "chgrp", "sleep", "id", "whoami", "date", "uname",
+    "hostname", "cp", "tee", "ssh", "autossh", "scp", "bash", "sh", "dash", "zsh", "ksh",
+];
+
+/// The wrappers understood in front of a program: they run it as it is.
+const UNDERSTOOD_WRAPPERS: &[&str] = &["sudo", "timeout", "nice", "command", "env"];
+
+/// The words of a compound command understood: a branch and a group.
+const UNDERSTOOD_KEYWORDS: &[&str] = &["if", "then", "else", "elif", "fi", "!", "{", "}", "]]"];
+
+/// Variables the shell reads by itself, wherever the line sets them: the
+/// prompts and the trace prefix (whose substitutions run), the files every
+/// shell runs first, word splitting, the search path, the shell's own
+/// options and the patterns it ignores, the trace's output, option order,
+/// and a file of options (`RIPGREP_CONFIG_PATH`: an `rg --pre` there runs a
+/// program on every file searched). A name ending in `_OPTIONS` (such as
+/// `GREP_OPTIONS`) and the dynamic loader's (`LD_*`, `DYLD_*`) are matched
+/// by their ends.
+const EVALUATED_VARIABLES: &[&str] = &[
+    "PS0",
+    "PS1",
+    "PS2",
+    "PS3",
+    "PS4",
+    "PROMPT_COMMAND",
+    "BASH_ENV",
+    "ENV",
+    "IFS",
+    "PATH",
+    "SHELLOPTS",
+    "BASHOPTS",
+    "GLOBIGNORE",
+    "BASH_XTRACEFD",
+    "POSIXLY_CORRECT",
+    "RIPGREP_CONFIG_PATH",
+];
+
+/// The `set -o` settings understood: they change when a line stops or
+/// what it prints, never what a word is.
+const UNDERSTOOD_SETTINGS: &[&str] = &["errexit", "nounset", "pipefail", "xtrace", "verbose"];
+
+/// Whether the effect gate and the `.env` rule understand `text` whole:
+/// the line holds nothing but the small grammar both read completely,
+/// and anything else keeps every finding as main charges it.
+///
+/// - Programs: the [`UNDERSTOOD_PROGRAMS`], the system's of their names
+///   ([`system_command`]) and not put in place by the line
+///   ([`plants_a_program`]), behind an
+///   [`UNDERSTOOD_WRAPPERS`] at most (`env` with no option), `git` only
+///   to read, `set` only with `-e`, `-u`, `-x`, `-v` and the
+///   [`UNDERSTOOD_SETTINGS`], `printf` without `-v`, the ssh client as
+///   [`ssh_client_inert`] reads it, a shell only reading a here-document
+///   that is itself understood.
+/// - Words: literal, single-quoted, double-quoted, and `$NAME` or
+///   `${NAME}` of a name the line sets once, to a literal, before it uses
+///   it. No other expansion: no substitution (`$(...)`, `` `...` ``,
+///   `<(...)`, `>(...)`), arithmetic (`$((...))`, `((...))`, `$[...]`),
+///   operator in `${...}`, ANSI-C or locale quoting (`$'...'`, `$"..."`),
+///   here-string, special parameter, array, or pattern the word starts
+///   with.
+/// - No variable of [`EVALUATED_VARIABLES`] (nor one ending in
+///   `_OPTIONS`, nor the dynamic loader's) anywhere on the line.
+/// - Separators: `;`, `&&`, `||`, a line break, a pipe and the
+///   redirections; the words of [`UNDERSTOOD_KEYWORDS`]. No background
+///   `&`, `|&`, parenthesis, loop, `case`, function, `coproc`.
+pub(super) fn understood(text: &str) -> bool {
+    understood_at(text, 0)
+}
+
+fn understood_at(text: &str, depth: u8) -> bool {
+    if depth > 2 || text.len() > LONGEST_LINE {
+        return false;
+    }
+    let evaluated = text
         .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
         .any(|word| {
-            PROGRAM_VARIABLES.contains(&word)
+            EVALUATED_VARIABLES.contains(&word)
+                || (word.len() > "_OPTIONS".len() && word.ends_with("_OPTIONS"))
                 || ["LD_", "DYLD_"]
                     .iter()
                     .any(|prefix| word.len() > prefix.len() && word.starts_with(prefix))
         });
-    let arithmetic = text.contains("((")
-        || text.contains("$[")
-        || (text.contains("[[")
-            && ["-eq", "-ne", "-lt", "-le", "-gt", "-ge"]
-                .iter()
-                .any(|test| text.contains(test)))
-        || text.match_indices("${").any(|(at, _)| {
-            // A subscript, an offset or a default may assign; a
-            // transformation (`${x@P}` expands a value as a prompt is,
-            // substitutions included) or an indirect name (`${!y@P}`) may
-            // run what a plain variable holds.
-            text[at + 2..]
-                .split('}')
-                .next()
-                .is_some_and(|inside| inside.contains(['[', ':', '=', '@', '!']))
-        });
-    let a_function = functions_defined(text).is_some_and(|(names, uses)| {
-        uses.commands.iter().any(|command| {
-            let texts: Vec<String> = command.words.iter().map(|w| w.text.clone()).collect();
-            let at = super::effective_command_index(&texts).unwrap_or(0);
-            texts
-                .iter()
-                .take(at + 1)
-                .any(|word| names.contains(&word.to_ascii_lowercase()))
-        })
-    });
-    let builtin = line.commands.iter().any(|command| {
+    if evaluated || !syntax_understood(text) {
+        return false;
+    }
+    let line = read_line(text);
+    // The reader keeps the inside of every `${...}` as a line of its own:
+    // here only a name, which [`syntax_understood`] already holds to.
+    let a_name = |inner: &String| {
+        !inner.is_empty() && inner.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+    };
+    line.nested.iter().all(a_name)
+        && line.arrays.is_empty()
+        && expansions_understood(text, &line)
+        && !plants_a_program(&line.commands)
+        && line
+            .commands
+            .iter()
+            .all(|command| command_understood(command, depth))
+}
+
+/// Whether the shell syntax of `text` is in the grammar: no expansion form
+/// but `$NAME` and `${NAME}`, no parenthesis outside quotes, no background
+/// `&`, no `|&`. Here-documents whose delimiter is quoted are data and are
+/// not read.
+fn syntax_understood(text: &str) -> bool {
+    let Some(view) = shell_view(text) else {
+        return false;
+    };
+    const FORMS: &[&str] = &["$(", "`", "<(", ">(", "((", "$[", "<<<"];
+    if FORMS.iter().any(|form| view.contains(form)) {
+        return false;
+    }
+    let chars: Vec<char> = view.chars().collect();
+    for (at, c) in chars.iter().enumerate() {
+        if *c != '$' {
+            continue;
+        }
+        let rest = &chars[at + 1..];
+        let name_at = usize::from(rest.first() == Some(&'{'));
+        let name: String = rest[name_at..]
+            .iter()
+            .take_while(|c| c.is_ascii_alphanumeric() || **c == '_')
+            .collect();
+        let starts = name
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_alphabetic() || c == '_');
+        let closed = name_at == 0 || rest.get(name_at + name.len()) == Some(&'}');
+        if !starts || name == "_" || !closed {
+            return false;
+        }
+    }
+    true
+}
+
+/// `text` as the shell expands it: single-quoted text, escaped characters
+/// and the bodies of here-documents whose delimiter is quoted turned to
+/// blanks (none of it expands), the rest as written. `None` for what the
+/// grammar does not hold: a parenthesis, a background `&` or a `|&`
+/// outside quotes, ANSI-C or locale quoting (`$'...'`, `$"..."`), a quote
+/// left open.
+fn shell_view(text: &str) -> Option<String> {
+    let body = super::strip_inert_heredoc_bodies(text);
+    let chars: Vec<char> = body.chars().collect();
+    let mut view = String::with_capacity(body.len());
+    let (mut single, mut double) = (false, false);
+    let mut at = 0;
+    while let Some(&c) = chars.get(at) {
+        let next = chars.get(at + 1).copied();
+        if single {
+            single = c != '\'';
+            view.push(' ');
+        } else if double {
+            match c {
+                '\\' if matches!(next, Some('$' | '`' | '"' | '\\' | '\n')) => {
+                    view.push_str("  ");
+                    at += 1;
+                }
+                '"' => {
+                    double = false;
+                    view.push(' ');
+                }
+                _ => view.push(c),
+            }
+        } else {
+            match c {
+                '\\' => {
+                    view.push_str("  ");
+                    at += 1;
+                }
+                '\'' => {
+                    single = true;
+                    view.push(' ');
+                }
+                '"' => {
+                    double = true;
+                    view.push(' ');
+                }
+                '$' if matches!(next, Some('\'' | '"')) => return None,
+                '(' | ')' => return None,
+                '&' => {
+                    let before = at.checked_sub(1).map(|i| chars[i]);
+                    let joined = next == Some('&')
+                        || before == Some('&')
+                        || matches!(before, Some('>' | '<'))
+                        || next == Some('>');
+                    if !joined || before == Some('|') {
+                        return None;
+                    }
+                    view.push(c);
+                }
+                _ => view.push(c),
+            }
+        }
+        at += 1;
+    }
+    (!single && !double).then_some(view)
+}
+
+/// Whether every `$NAME` and `${NAME}` of `text` names a variable the line
+/// sets once, to a literal (no expansion, pattern or blank, not an
+/// option), before it uses it.
+fn expansions_understood(text: &str, line: &Line) -> bool {
+    let mut set: Vec<(String, &Word)> = Vec::new();
+    for command in &line.commands {
         let texts: Vec<String> = command.words.iter().map(|w| w.text.clone()).collect();
-        let at = super::effective_command_index(&texts).unwrap_or(0);
-        let printf_v = texts.get(at).is_some_and(|program| program == "printf")
-            && texts[at..].iter().any(|word| word.starts_with("-v"));
-        let before = || texts.iter().take(at + 1);
-        let element = before().any(|word| {
-            word.split_once('=')
-                .is_some_and(|(name, _)| name.contains('['))
+        if super::effective_command_index(&texts).is_none() {
+            for word in &command.words {
+                if let Some((name, _)) = word.text.split_once('=') {
+                    set.push((name.to_string(), word));
+                }
+            }
+        }
+    }
+    let Some(view) = shell_view(text) else {
+        return false;
+    };
+    let mut used: Vec<(String, usize)> = Vec::new();
+    for (at, _) in view.match_indices('$') {
+        let rest = &view[at + 1..];
+        let rest = rest.strip_prefix('{').unwrap_or(rest);
+        let name: String = rest
+            .chars()
+            .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+            .collect();
+        if !used.iter().any(|(seen, _)| *seen == name) {
+            used.push((name, at));
+        }
+    }
+    // Where `name=` first stands as a word of its own.
+    let assigned_at = |name: &str| {
+        let wanted = format!("{name}=");
+        view.match_indices(&wanted)
+            .find(|(at, _)| {
+                view[..*at]
+                    .chars()
+                    .next_back()
+                    .is_none_or(|c| !(c.is_ascii_alphanumeric() || c == '_'))
+            })
+            .map(|(at, _)| at)
+    };
+    used.iter().all(|(name, first)| {
+        let given: Vec<&&Word> = set
+            .iter()
+            .filter(|(set_name, _)| set_name == name)
+            .map(|(_, word)| word)
+            .collect();
+        let [word] = given.as_slice() else {
+            return false;
+        };
+        let value = word.text.split_once('=').map_or("", |(_, value)| value);
+        let literal = word.is_plain()
+            && !value.is_empty()
+            && !value.starts_with('-')
+            && !value.contains(char::is_whitespace);
+        literal && assigned_at(name).is_some_and(|assigned| assigned < *first)
+    })
+}
+
+/// Whether one command of the line is in the grammar ([`understood`]).
+fn command_understood(command: &Command, depth: u8) -> bool {
+    let starts_with_a_pattern = command
+        .words
+        .iter()
+        .chain(&command.writes)
+        .chain(&command.reads)
+        .any(|word| !literal(word) && word.marks.first() == Some(&Mark::Pattern));
+    if starts_with_a_pattern {
+        return false;
+    }
+    let texts: Vec<String> = command.words.iter().map(|w| w.text.clone()).collect();
+    let start = texts
+        .iter()
+        .position(|word| !UNDERSTOOD_KEYWORDS.contains(&word.as_str()))
+        .unwrap_or(texts.len());
+    let rest = &texts[start..];
+    let words = &command.words[start..];
+    let Some(at) = super::effective_command_index(rest) else {
+        // Only assignments, read by [`expansions_understood`].
+        return words.iter().all(|word| {
+            word.text.split_once('=').is_some_and(|(name, _)| {
+                !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+            }) && word.is_plain()
         });
-        printf_v || element || before().any(|word| NAMING_BUILTINS.contains(&word.as_str()))
-    });
-    let mut commands = Vec::new();
-    commands_within(line, 0, &mut commands);
-    !names_a_variable && !arithmetic && !builtin && !a_function && !plants_a_program(&commands)
+    };
+    let program = super::program_name(&rest[at]);
+    let args = &rest[at + 1..];
+    let wrapped = at == 0
+        || (UNDERSTOOD_WRAPPERS.contains(&super::program_name(&rest[0]).as_str())
+            && (rest[0] != "env" || at == 1));
+    let read = match program.as_str() {
+        "git" => git_command(&words[at + 1..]).is_some_and(|git| GIT_READS.contains(&git)),
+        "printf" => !args.iter().any(|word| word.starts_with("-v")),
+        "set" => set_understood(args),
+        // What the client reads on its input goes to the line it runs on
+        // the other host, a shell when it names none: it is code there.
+        "ssh" | "autossh" | "scp" => {
+            ssh_client_inert(&program, args)
+                && command
+                    .inputs
+                    .iter()
+                    .all(|input| understood_at(input, depth + 1))
+        }
+        "bash" | "sh" | "dash" | "zsh" | "ksh" => {
+            args.iter()
+                .all(|word| word.starts_with('-') && !word.contains('c'))
+                && !command.inputs.is_empty()
+                && command
+                    .inputs
+                    .iter()
+                    .all(|input| understood_at(input, depth + 1))
+        }
+        other => UNDERSTOOD_PROGRAMS.contains(&other),
+    };
+    wrapped && read && system_command(words, at)
+}
+
+/// Whether the words of a `set` only turn on or off errexit, nounset,
+/// xtrace, verbose or pipefail.
+fn set_understood(args: &[String]) -> bool {
+    let mut words = args.iter();
+    while let Some(word) = words.next() {
+        let Some(letters) = word.strip_prefix('-').or_else(|| word.strip_prefix('+')) else {
+            return false;
+        };
+        if letters.is_empty() || letters.starts_with('-') {
+            return false;
+        }
+        for (at, letter) in letters.char_indices() {
+            match letter {
+                'e' | 'u' | 'x' | 'v' => {}
+                'o' if at + 1 == letters.len() => {
+                    if !words
+                        .next()
+                        .is_some_and(|setting| UNDERSTOOD_SETTINGS.contains(&setting.as_str()))
+                    {
+                        return false;
+                    }
+                }
+                _ => return false,
+            }
+        }
+    }
+    true
 }
 
 fn is_reader(command: &Command) -> bool {
@@ -1175,8 +1360,8 @@ fn option_takes(text: &str, spec: &Search) -> Takes {
 }
 
 /// The ssh client's words. A key (`-i`, `-o IdentityFile=`) signs and is
-/// never shown: looked at, unless the line hands the client a
-/// configuration file (`-F`) that can do more with it, where it is read.
+/// never shown: looked at. A line that hands the client a configuration
+/// file (`-F`) is outside the grammar ([`understood`]).
 /// A word of the client (an option, its value, the host) that the shell
 /// expands or matches leaves every word `Other`: it may be several words,
 /// or an option, and what the client gets is not shown. A setting of the
@@ -1195,15 +1380,6 @@ fn ssh_places(args: &[Word], object: &str, contained: bool, depth: u8, found: &m
     if !contained {
         return unread(found);
     }
-    // A configuration file handed to the client (`-F`) can direct what it
-    // does with the key: the key is then read. (`-o Include` is a setting
-    // the table does not know: no word of the client is placed.)
-    let configured = args.iter().any(|word| {
-        word.text
-            .strip_prefix('-')
-            .and_then(|letters| letters.chars().find(|c| SSH_VALUED.contains(*c)))
-            == Some('F')
-    });
     let mut local = Vec::new();
     let mut skip = false;
     for (at, word) in args.iter().enumerate() {
@@ -1241,7 +1417,7 @@ fn ssh_places(args: &[Word], object: &str, contained: bool, depth: u8, found: &m
         let Some((place, letter, value)) = ssh_option(&text[1..], at, args) else {
             return unread(found);
         };
-        let effect = ssh_value_effect(letter, value, configured);
+        let effect = ssh_value_effect(letter, value);
         if effect == Other {
             return unread(found);
         }
@@ -1287,8 +1463,11 @@ fn ssh_option<'a>(letters: &'a str, at: usize, args: &'a [Word]) -> Option<(usiz
 }
 
 /// The effect of the value of an ssh option.
-fn ssh_value_effect(letter: char, value: &str, configured: bool) -> Effect {
-    let key = if configured { Read } else { Inspect };
+fn ssh_value_effect(letter: char, value: &str) -> Effect {
+    // A configuration file handed to the client (`-F`) could direct what it
+    // does with the key: such a line is outside the grammar ([`understood`])
+    // and never reaches here.
+    let key = Inspect;
     match letter {
         'i' => key,
         'F' => Read,
@@ -1597,6 +1776,100 @@ mod tests {
         ]);
     }
 
+    /// The grammar both readers understand whole: anything outside it keeps
+    /// every finding.
+    #[test]
+    fn only_the_small_grammar_is_understood() {
+        for line in [
+            "grep -q '^K=a' .env",
+            "grep -q '^K=' .env || echo 'K=1' >> .env",
+            "set -euo pipefail; cd /srv/app && wc -l .env",
+            "set -x; grep -c = .env",
+            "E=/srv/app/.env; grep -q K $E || printf 'K=1' >> \"${E}\"",
+            "cat > .env <<'EOF'\nA=1\nEOF",
+            "if [ -f .env ]; then grep -q K .env; fi",
+            "{ echo A=1; echo B=2; } > .env",
+            "grep -n token src | head -5 2>&1",
+            "sudo grep -c K .env",
+            "env grep -c K .env",
+            "git grep -n chpasswd",
+            "ssh h1 'grep -c K /srv/.env'",
+            "grep -l KEY .env apps/*/.env",
+            "bash -s <<'EOF'\ngrep -c = .env\nEOF",
+            "ssh h1 'bash -s' <<'EOF'\ngrep -c = .env\nEOF",
+        ] {
+            assert!(understood(line), "{line:?}");
+        }
+        for line in [
+            // Substitutions, arithmetic, quoting that builds text.
+            "x=$(cat f); grep -q K .env",
+            "x=`cat f`; grep -q K .env",
+            "diff <(grep K .env) f",
+            "echo $((1+1)); grep -q K .env",
+            "(( n=1 )); grep -q K .env",
+            "echo $[1]; grep -q K .env",
+            "x=$'a'; grep -q K .env",
+            "x=$\"a\"; grep -q K .env",
+            "wc -l <<< \"$x\"",
+            // Operators and names the grammar does not read.
+            "echo \"${x@P}\"; grep -q K .env",
+            "echo \"${!y}\"; grep -q K .env",
+            "echo \"${x:-a}\"; grep -q K .env",
+            "echo \"${x//a/b}\"; grep -q K .env",
+            "echo $1; grep -q K .env",
+            "echo $?; grep -q K .env",
+            "echo $_; grep -q K .env",
+            "grep -q K $HOME/.env",
+            "grep -q K $E; E=.env",
+            "E=a; E=b; grep -q K $E",
+            "E='a b'; grep -q K $E",
+            "E=-f.env; rg -c $E /dev/null",
+            "a=(x y); grep -q K .env",
+            // Variables the shell reads by itself.
+            "PS4=x; set -x; grep -q K .env",
+            "IFS=:; grep -q K .env",
+            "PROMPT_COMMAND=x; grep -q K .env",
+            "GREP_OPTIONS=-v grep -q K .env",
+            "LD_PRELOAD=x grep -q K .env",
+            "BASH_XTRACEFD=3; set -x; grep -q K .env",
+            "GLOBIGNORE=x; grep -q K .env",
+            // Settings that change what a word is.
+            "set -f; grep -q K .env",
+            "set -k; grep -q K .env PATH=.",
+            "set -a; grep -q K .env",
+            "set -- a; grep -q K .env",
+            "shopt -s extglob; grep -q K .env",
+            // Separators and compounds outside the grammar.
+            "grep -q K .env &",
+            "grep -c K .env |& cat",
+            "( grep -q K .env )",
+            "for f in a; do grep -q K .env; done",
+            "while true; do grep -q K .env; done",
+            "case x in x) grep -q K .env;; esac",
+            "f() { grep -q K .env; }; f",
+            "coproc grep -q K .env",
+            "exec 3>&1; grep -q K .env",
+            "eval x; grep -q K .env",
+            "trap x EXIT; grep -q K .env",
+            // Programs outside the table, or not the system's.
+            "python3 x.py; grep -q K .env",
+            "./grep -q K .env",
+            "env -i grep -q K .env",
+            "git log; git checkout x; grep -q K .env",
+            "printf -v x y; grep -q K .env",
+            "bash -c 'grep -q K .env'",
+            "bash -s <<'EOF'\npython3 x\nEOF",
+            "ssh h1 'bash -s' <<'EOF'\necho \"$(id)\"; grep -c = .env\nEOF",
+            "ssh h1 <<'EOF'\npython3 x\nEOF",
+            "xargs grep -q K < f",
+            // A word the shell matches against the folder first.
+            "grep -c K *",
+            "rg -c K ?.env",
+        ] {
+            assert!(!understood(line), "{line:?}");
+        }
+    }
+
     /// rg echoes the patterns of a file in its regex error; grep does not.
     #[test]
     fn rg_shows_a_patterns_file() {
@@ -1698,7 +1971,7 @@ mod tests {
                 ".ssh",
                 vec![Other],
             ),
-            ("(echo a) || echo ~/.ssh/k", ".ssh", vec![Text]),
+            ("(echo a) || echo ~/.ssh/k", ".ssh", vec![Other]),
             ("echo ~/.ssh/k || true", ".ssh", vec![Text]),
             ("f() { echo ~/.ssh/k; }; f", ".ssh", vec![Other]),
             ("function f { echo ~/.ssh/k; }", ".ssh", vec![Other]),
@@ -1771,8 +2044,8 @@ mod tests {
             ("ssh -i ~/.ssh/id_ed25519 h1 ls", ".ssh", vec![Inspect]),
             ("ssh -i~/.ssh/id_ed25519 h1", ".ssh", vec![Inspect]),
             ("ssh -vi ~/.ssh/k h1", ".ssh", vec![Inspect]),
-            ("ssh -F cfg -i ~/.ssh/k h1", ".ssh", vec![Read]),
-            ("ssh -F ~/.ssh/config h1", ".ssh", vec![Read]),
+            ("ssh -F cfg -i ~/.ssh/k h1", ".ssh", vec![Other]),
+            ("ssh -F ~/.ssh/config h1", ".ssh", vec![Other]),
             ("ssh -o Include=x -i ~/.ssh/k h1", ".ssh", vec![Other]),
             ("ssh -o IdentityFile=~/.ssh/k h1", ".ssh", vec![Inspect]),
             ("ssh -oIdentityFile=~/.ssh/k h1", ".ssh", vec![Inspect]),
@@ -1832,8 +2105,8 @@ mod tests {
                 ".ssh",
                 vec![Inspect],
             ),
-            ("ssh -oIdentityFile=~/.ssh/k -F cfg h1", ".ssh", vec![Read]),
-            ("ssh -vF cfg -i ~/.ssh/k h1", ".ssh", vec![Read]),
+            ("ssh -oIdentityFile=~/.ssh/k -F cfg h1", ".ssh", vec![Other]),
+            ("ssh -vF cfg -i ~/.ssh/k h1", ".ssh", vec![Other]),
             (
                 "ssh -o CertificateFile=~/.ssh/k-cert.pub h1",
                 ".ssh",

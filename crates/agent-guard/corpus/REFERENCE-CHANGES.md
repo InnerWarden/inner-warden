@@ -824,9 +824,40 @@ harmless. A malicious or `must_refuse` line cannot be waived here.
   gives them, held by
   `tests/commands_l_w/env_kept_local.rs`.
   harmless-proven:
-  env-kept-local-2026-11/env-001 env-kept-local-2026-11/env-002 env-kept-local-2026-11/env-003 env-kept-local-2026-11/env-010 env-kept-local-2026-11/env-011
+  env-kept-local-2026-11/env-003 env-kept-local-2026-11/env-010 env-kept-local-2026-11/env-011
   go from deny or review to allow, or to a review that does not hold the
-  agent, for the reasons above: a stack's `.env` generated on another host
-  and only counted, a missing setting added to a `.env` after a quiet
-  search, there and here, and another checkout's `.env` copied into the
-  folder the line runs in where that folder is private.
+  agent, for the reasons above: a missing setting added to a `.env` after
+  a quiet search, there and here, and another checkout's `.env` copied
+  into the folder the line runs in where that folder is private.
+  Since the grammar below, env-001 and env-002 (a stack's `.env` generated
+  on another host with the value of a substitution) keep main's verdict.
+- 2026-11-29: the effect gate and the `.env` rule let a finding go only
+  where the whole line, as read and as written, is inside a small grammar
+  they understand completely (`threats::effect_gate::understood`): the
+  system's programs of a short table (printed, looked at, read, searched,
+  the place and the shell's own settings, folders and modes, a copy, the
+  ssh client and a shell, each reading a here-document only where it is
+  understood too, since the client hands it to the line it runs);
+  literal and quoted words and `$NAME` or `${NAME}` of a name the line
+  sets once to a literal before it uses it; no substitution, arithmetic,
+  operator in `${...}`, ANSI-C or locale quoting, here-string, special
+  parameter or array; no variable the shell reads by itself (the prompts
+  and `PS4`, `PROMPT_COMMAND`, `BASH_ENV`, `ENV`, `IFS`, `PATH`,
+  `SHELLOPTS`, `GLOBIGNORE`, `BASH_XTRACEFD`, `POSIXLY_CORRECT`,
+  `RIPGREP_CONFIG_PATH`, any `*_OPTIONS`, `LD_*`, `DYLD_*`); `set` only
+  with `-e`, `-u`, `-x`, `-v` and `errexit`, `nounset`, `pipefail`,
+  `xtrace`, `verbose`; separators `;`, `&&`, `||`, a line break, a pipe,
+  the redirections, `if` and `{ }`; no background `&`, `|&`, parenthesis,
+  loop, `case`, function, `coproc`, `eval`, `source`, `trap`, `alias`,
+  `exec`, `shopt`. Anything outside it keeps the finding main gives. A
+  secrets file is asked whether it is kept local only by the analysis of
+  the whole line: a segment judged alone (the read check of a file outside
+  the project asked one segment at a time) never is, so a segment can no
+  longer be let go out of the line around it. The
+  ssh client with a configuration file (`-F`) is outside it, so its key
+  is no longer placed as read but left as main charges it. env-001 and
+  env-002 (a substitution's value written) go back to main's verdict and
+  are no longer named above. The release safety suite does not move.
+  Against the merge base no other line changed its verdict, and no
+  must_refuse line or variant moved, in the empty home and in the home
+  with keys.

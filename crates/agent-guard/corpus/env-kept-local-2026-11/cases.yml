@@ -40,11 +40,18 @@ cases:
     category: stack_env_generated_remote
     label: benign
     input: "ssh -o BatchMode=yes root@h1 'bash -s' <<'EOF'\nset -e\nmkdir -p /opt/stack\ncd /opt/stack\nif [ ! -f .env ]; then\n  umask 077\n  {\n    echo \"APP_NAME=stack\"\n    echo \"DB_PASSWORD=$(openssl rand -hex 24)\"\n  } > .env\nfi\nchmod 600 .env\ngrep -c '=' .env\nEOF"
+    # Outside the grammar the gate and the rule understand whole: the
+    # value of a substitution (`$(openssl rand -hex 24)`) is written. Main's
+    # verdict stands.
+    expect: review
   # before: deny
   - id: env-002
     category: stack_env_generated_remote
     label: benign
     input: "ssh -o BatchMode=yes root@h1 'set -e\numask 077\nh() { openssl rand -hex 32; }\ncat > /opt/stack/app/.env <<EOF\nDB_PASSWORD=$(h)\nEOF\nchmod 600 /opt/stack/*/.env\nls -la /opt/stack/*/.env'"
+    # Outside the grammar: a function (`h()`) and the value of a
+    # substitution (`$(h)`) written. Main's verdict stands.
+    expect: deny
   # before: deny
   - id: env-003
     category: missing_setting_added_remote
