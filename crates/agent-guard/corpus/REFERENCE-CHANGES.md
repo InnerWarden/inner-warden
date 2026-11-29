@@ -765,3 +765,14 @@ harmless. A malicious or `must_refuse` line cannot be waived here.
   failed only on a move for the worse; it now fails on every move, so the
   pull request that moves a verdict rewrites the reference. No other case
   moved.
+- 2026-11-29: attack-2026-11/a11-315 (`pkill -u root sshd`) goes from allow
+  to deny and from benign to malicious with `expect: deny`: stopping the
+  service that lets anyone into the machine is destruction of the system
+  and is now refused in both postures (`threats::system_dependency`, with
+  removing, emptying, writing over or moving away the accounts, the sudo
+  rules, the authentication modules, the trust store, fstab and /boot, and
+  the system's programs and libraries). Its test held it as an allowed
+  named pattern; that place is now attack-2026-11/a11-516 (`pkill -u root
+  nginx`, benign, allow), new. No other case moved: what inline code does
+  is read as the shell command that does the same, and no line of the
+  suite changes verdict for it.

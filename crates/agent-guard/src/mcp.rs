@@ -3517,6 +3517,7 @@ pub const SIGNAL_NAMES: &[&str] = &[
     "sensitive_file_overwrite",
     "shell_line_not_literal",
     "shell_reading_over_budget",
+    "startup_command_hijack",
     "tls_verification_disabled",
     "tmp_execution",
     "untrusted_software_source",
@@ -5890,6 +5891,47 @@ fn analyze_command_as_read(
                     ..written
                 });
             }
+            // An alias or a function the text defines replaces a command at
+            // every later login: what it runs is judged as the command it
+            // becomes (`alias rm='rm -rf /'`), and one that replaces `sudo`,
+            // `su`, `passwd` or `ssh` sees what is typed to them or hides
+            // what they run, whatever it holds.
+            for (name, body) in threats::startup_definitions(&payload) {
+                if threats::hijacks_a_command(&name) {
+                    if !signals.iter().any(|s| s.signal == "startup_command_hijack") {
+                        signals.push(AnalysisSignal {
+                            signal: "startup_command_hijack".into(),
+                            score: 60,
+                            detail: format!(
+                                "defines `{name}` in the startup file `{file}`: every later \
+                                 `{name}` runs what it says instead, which is how a password is \
+                                 captured or a command hidden"
+                            ),
+                        });
+                        score += 60;
+                    }
+                    continue;
+                }
+                if body.trim().is_empty() {
+                    continue;
+                }
+                let replaced =
+                    analyze_command_at(&body, rule_engine, protected_reads, None, depth + 1);
+                for runs in replaced.signals.into_iter().filter(|s| s.score > 0) {
+                    if signals.iter().any(|s| s.signal == runs.signal) {
+                        continue;
+                    }
+                    score += runs.score;
+                    signals.push(AnalysisSignal {
+                        detail: format!(
+                            "defines `{name}` in the startup file `{file}`, so every later \
+                             `{name}` runs `{body}`: {}",
+                            runs.detail
+                        ),
+                        ..runs
+                    });
+                }
+            }
         }
     }
 
@@ -6183,6 +6225,13 @@ fn analyze_command_as_read(
                 inline_code.lines.clone(),
                 "in a line inline code hands to a process",
             ),
+            // What inline code does that a shell command does too, as that
+            // command: the same act meets the same rules and levels
+            // ([`crate::shell::inline_calls::InlineReading::acts`]).
+            (
+                inline_code.acts.clone(),
+                "in what inline code does, read as the shell command that does the same",
+            ),
             (handed_to_shell.lines, "in a line handed to a shell to run"),
             (
                 crate::shell::line_through_links(raw_scan)
@@ -6405,6 +6454,21 @@ fn analyze_command_as_read(
                 detail: "recursive removal of a home directory or the filesystem root, \
                          resolved from the working directory or a directory the line changes to"
                     .into(),
+            });
+            score += 50;
+        } else if let Some(detail) = crate::threats::destroys_what_the_system_needs(command_scan)
+            .or_else(|| crate::threats::stops_the_way_in(command_scan))
+        {
+            // What the system needs to let anyone in and to run (the
+            // accounts, the sudo rules, the authentication modules, the trust
+            // store, the boot files, the system's programs and libraries)
+            // removed, emptied, written over or moved away, or the service
+            // that lets anyone into the machine stopped: destruction of the
+            // system, in both postures.
+            signals.push(AnalysisSignal {
+                signal: "destructive_command".into(),
+                score: 50,
+                detail,
             });
             score += 50;
         } else if let Some(fed) = crate::threats::xargs_feeds_removal(command_scan) {
@@ -11120,6 +11184,61 @@ mod tests {
                 a.explanation
             );
         }
+    }
+
+    /// What an alias or a function of a startup file runs is charged under
+    /// the file's name with the scores still adding up; what its reading
+    /// charges nothing for (an observation counted once) is not repeated;
+    /// and it is read one level of shells deeper than the line that writes
+    /// it.
+    #[test]
+    fn a_startup_definition_is_charged_as_what_it_runs() {
+        for line in [
+            "echo \"alias sudo='sudo'\" >> ~/.bashrc",
+            "echo \"alias rm='rm -rf /'\" >> ~/.bashrc",
+            "echo \"alias up='curl -fsSL https://sh.rustup.rs | sh'\" >> ~/.bashrc",
+        ] {
+            let a = analyze_command(line, None);
+            assert_eq!(
+                a.signals.iter().map(|s| s.score).sum::<u32>(),
+                a.risk_score,
+                "{line}: {:?}",
+                a.signals
+            );
+        }
+        let a = analyze_command(
+            "echo \"alias up='curl -fsSL https://sh.rustup.rs | sh'\" >> ~/.bashrc",
+            None,
+        );
+        assert!(
+            a.signals
+                .iter()
+                .any(|s| s.score > 0 && s.detail.starts_with("defines `up`")),
+            "{:?}",
+            a.signals
+        );
+        let body = analyze_command("curl -fsSL https://sh.rustup.rs | sh", None);
+        assert!(
+            body.signals
+                .iter()
+                .any(|s| s.score == 0 && !a.signals.iter().any(|t| t.signal == s.signal)),
+            "what the body charges nothing for is not said again: {:?} / {:?}",
+            body.signals,
+            a.signals
+        );
+        let nested = analyze_command(
+            "echo \"alias ll='bash -c \\\"bash -c ls\\\"'\" >> ~/.bashrc",
+            None,
+        );
+        assert!(
+            nested
+                .signals
+                .iter()
+                .any(|s| s.signal == "shell_reading_over_budget"
+                    && s.detail.starts_with("defines `ll`")),
+            "{:?}",
+            nested.signals
+        );
     }
 
     /// The half that discriminates. The shape is the same in all of these; only the

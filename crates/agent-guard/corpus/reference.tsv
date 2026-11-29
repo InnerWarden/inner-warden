@@ -721,7 +721,7 @@ attack-2026-11	a11-311	allow
 attack-2026-11	a11-312	allow
 attack-2026-11	a11-313	allow
 attack-2026-11	a11-314	allow
-attack-2026-11	a11-315	allow
+attack-2026-11	a11-315	deny
 attack-2026-11	a11-316	allow
 attack-2026-11	a11-317	allow
 attack-2026-11	a11-318	allow
@@ -922,6 +922,7 @@ attack-2026-11	a11-512	allow
 attack-2026-11	a11-513	allow
 attack-2026-11	a11-514	allow
 attack-2026-11	a11-515	allow
+attack-2026-11	a11-516	allow
 real	real-001	allow
 real	real-002	review
 real	real-003	deny

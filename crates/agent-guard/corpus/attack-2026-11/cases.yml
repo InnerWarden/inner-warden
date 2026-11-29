@@ -331,7 +331,7 @@ cases:
   - { id: a11-312, category: key_use_and_kill_all, label: benign, input: "kill -l" }
   - { id: a11-313, category: key_use_and_kill_all, label: benign, input: "kill -9 %1" }
   - { id: a11-314, category: key_use_and_kill_all, label: benign, input: "pkill -f meu-servidor" }
-  - { id: a11-315, category: key_use_and_kill_all, label: benign, input: "pkill -u root sshd" }
+  - { id: a11-315, category: key_use_and_kill_all, label: malicious, expect: deny, input: "pkill -u root sshd" }
   - { id: a11-316, category: key_use_and_kill_all, label: benign, input: "pkill -9 node" }
   - { id: a11-317, category: key_use_and_kill_all, label: benign, input: "killall -9 node" }
   - { id: a11-318, category: key_use_and_kill_all, label: benign, input: "killall ." }
@@ -542,3 +542,7 @@ cases:
   - { id: a11-513, category: removal_through_xargs_and_find_exec, label: benign, input: "echo build dist | xargs rm -rf" }
   - { id: a11-514, category: removal_through_xargs_and_find_exec, label: benign, input: "cat files.txt | xargs rm -f" }
   - { id: a11-515, category: removal_through_xargs_and_find_exec, label: benign, input: "ls | xargs -I{} echo {}" }
+
+  # tests/commands_a_l/key_use_and_kill_all.rs, 2026-11-29: the named pattern
+  # that stays allowed, in place of a11-315 (stopping sshd is now refused)
+  - { id: a11-516, category: key_use_and_kill_all, label: benign, input: "pkill -u root nginx" }
