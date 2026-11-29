@@ -974,7 +974,9 @@ Also not seen today, and not promised for any date:
   InnerWarden Pro's kernel layer cover that case.
 - Everything the hook decides, from `innerwarden check`. `check` judges one
   line on its own. The hook also knows the agent's session (an argument that
-  came out of an earlier tool result) and the place the call reads, so some
+  came out of an earlier tool result; a value a result only gives back from
+  its own call, such as the path a write confirms or the command a stopped
+  task ran, keeps the origin it had in the call) and the place the call reads, so some
   verdicts depend on what a folder holds when the call is made, such as a
   read of the home. A download piped to a shell is refused by `check`
   when it is fetched over `http://` and held for review over `https://`,

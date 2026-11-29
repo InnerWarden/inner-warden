@@ -1402,6 +1402,10 @@ pub(crate) struct TooLongCall {
     /// value, in the order read, the same key twice included: a file tool
     /// past the cap is judged on each ([`large_file_write`]).
     pub(crate) paths: Vec<(String, String)>,
+    /// Every string member of `tool_input` whose value is whole in the
+    /// head: the call's own text, which its result past the cap may give
+    /// back (a large file written whole comes back whole).
+    pub(crate) strings: Vec<String>,
 }
 
 impl TooLongCall {
@@ -1418,14 +1422,17 @@ impl TooLongCall {
                 ("cwd", json_head::Value::Str(s)) => call.cwd = Some(s),
                 ("tool_input" | "toolInput", json_head::Value::Object) => {
                     let mut paths = Vec::new();
+                    let mut strings = Vec::new();
                     json_head::object(head, at, &mut |key, value, _, _| {
-                        if let ("file_path" | "notebook_path" | "path", json_head::Value::Str(s)) =
-                            (key.as_str(), value)
-                        {
-                            paths.push((key.to_string(), s));
+                        if let json_head::Value::Str(s) = value {
+                            if matches!(key.as_str(), "file_path" | "notebook_path" | "path") {
+                                paths.push((key.to_string(), s.clone()));
+                            }
+                            strings.push(s);
                         }
                         true
                     });
+                    call.strings.extend(strings);
                     if let Some((_, first)) = paths.first() {
                         call.path = Some(first.clone());
                     }
@@ -1654,7 +1661,12 @@ fn hook_too_long(head: &[u8], rest: &[String], monitor: bool) -> std::process::E
         .unwrap_or_default();
     let identity = hook_identity::current(agent_flag(rest).as_deref(), call.session.as_deref());
     let key = hook_identity::behaviour_key(identity.as_ref(), call.session.as_deref());
-    session_store::record_tool_result(key.as_deref(), tool, &String::from_utf8_lossy(head));
+    session_store::record_call_result(
+        key.as_deref(),
+        tool,
+        &call.strings,
+        &String::from_utf8_lossy(head),
+    );
     eprintln!(
         "InnerWarden hook: the result of {tool}{on} is longer than the 1 MiB the hook reads; \
          it already ran, so it was not refused, and only its first 1 MiB was recorded (not \
@@ -2272,8 +2284,11 @@ const RESULT_EVENT: &str = "PostToolUse";
 /// command and nothing else, so a value that arrived inside a file the agent
 /// read is indistinguishable from one the operator typed. Returning
 /// `(tool_name, result_text)` is what lets the next command be judged on where
-/// its arguments came from.
-fn hook_tool_result(payload: &str) -> Option<(String, String)> {
+/// its arguments came from. The third member is the call's own text, every
+/// string of its `tool_input`: a value the result holds because the call put
+/// it there keeps the provenance it had in the call
+/// ([`innerwarden_agent_guard::session::PersistedSession::record_call_result`]).
+fn hook_tool_result(payload: &str) -> Option<(String, String, Vec<String>)> {
     let v: serde_json::Value = serde_json::from_str(payload).ok()?;
     // Only the event of a call that already ran carries a result. A call
     // about to run (PreToolUse, BeforeTool, an event of no name) that also
@@ -2301,7 +2316,24 @@ fn hook_tool_result(payload: &str) -> Option<(String, String)> {
     if text.trim().is_empty() {
         return None;
     }
-    Some((tool, text))
+    let mut call = Vec::new();
+    if let Some(input) = input {
+        strings_of(input, &mut call);
+    }
+    Some((tool, text, call))
+}
+
+/// Every string in `value`, at any depth, pushed onto `out`. Names of
+/// members are not: they are the tool's, not what the call wrote.
+fn strings_of(value: &serde_json::Value, out: &mut Vec<String>) {
+    match value {
+        serde_json::Value::String(s) => out.push(s.clone()),
+        serde_json::Value::Array(items) => items.iter().for_each(|item| strings_of(item, out)),
+        serde_json::Value::Object(members) => {
+            members.values().for_each(|member| strings_of(member, out))
+        }
+        _ => {}
+    }
 }
 
 /// Whether `tool` is Claude Code's tool that runs a script the agent wrote
@@ -2889,7 +2921,7 @@ fn cmd_hook_screen(rest: &[String]) -> std::process::ExitCode {
     // command extraction matters: a PostToolUse payload also carries the
     // `tool_input` that produced it, and screening that again would record the
     // same command twice.
-    if let Some((tool, result)) = hook_tool_result(&buf) {
+    if let Some((tool, result, call)) = hook_tool_result(&buf) {
         // Every way through here ends with 0: so does the deadline now.
         hook_net::already_ran(result_unread_to_agent(rest));
         #[cfg(debug_assertions)]
@@ -2898,7 +2930,7 @@ fn cmd_hook_screen(rest: &[String]) -> std::process::ExitCode {
         let identity =
             hook_identity::current(agent_flag(rest).as_deref(), payload_session.as_deref());
         let key = hook_identity::behaviour_key(identity.as_ref(), payload_session.as_deref());
-        session_store::record_tool_result(key.as_deref(), &tool, &result);
+        session_store::record_call_result(key.as_deref(), &tool, &call, &result);
         return std::process::ExitCode::SUCCESS;
     }
 
