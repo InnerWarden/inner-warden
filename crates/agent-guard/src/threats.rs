@@ -19374,8 +19374,12 @@ fn check_credential_hunt_in(content: &str, home: Option<&str>) -> Option<(String
     None
 }
 
+/// [`check_sensitive_read_as_written`] of a text that may be one segment of
+/// a line: a secrets file kept local ([`credential_kept_local`]) is not
+/// asked here, since what keeps it local is read on the whole line, which
+/// only the line's own analysis holds.
 pub fn check_sensitive_read(content: &str) -> Option<(&'static str, u32)> {
-    check_sensitive_read_as_written(content, content)
+    sensitive_read_with(content, content, false)
 }
 
 /// [`check_sensitive_read`] of `content`, the part of a line that runs,
@@ -19392,6 +19396,12 @@ pub(crate) fn check_sensitive_read_as_written(
     content: &str,
     as_written: &str,
 ) -> Option<(&'static str, u32)> {
+    sensitive_read_with(content, as_written, true)
+}
+
+/// [`check_sensitive_read_as_written`], asking whether a secrets file is
+/// kept local only where `keep` says the texts are the whole line.
+fn sensitive_read_with(content: &str, as_written: &str, keep: bool) -> Option<(&'static str, u32)> {
     // The guard's folder handed whole to a reader: named as what is read,
     // the whole folder, which holds the LLM key and the person's prompts.
     if guard_folder_handed_to_reader(content) {
@@ -19406,7 +19416,7 @@ pub(crate) fn check_sensitive_read_as_written(
     // the key only to sign in with it).
     let reading = crate::shell::client_reading(content);
     let written = crate::shell::client_reading(as_written);
-    sensitive_read_nested(&reading, &written, 0, Some(as_written))
+    sensitive_read_nested(&reading, &written, 0, Some(as_written), keep)
         .or_else(|| crate::shell::private_key_opened(&reading))
         .or_else(|| crate::shell::private_key_opened(&written))
 }
@@ -19610,6 +19620,7 @@ fn sensitive_read_nested(
     as_written: &str,
     depth: u8,
     raw: Option<&str>,
+    keep: bool,
 ) -> Option<(&'static str, u32)> {
     let (readings, _) = assignment_readings(content);
     let mut found = None;
@@ -19620,9 +19631,9 @@ fn sensitive_read_nested(
         let hit = match resolve_path_substitutions(reading, content, last) {
             PathSubstitutions::SshUnresolved => Some((".ssh/", 60)),
             PathSubstitutions::Resolved(resolved) => {
-                sensitive_read_in(&resolved, as_written, depth, raw)
+                sensitive_read_in(&resolved, as_written, depth, raw, keep)
             }
-            PathSubstitutions::None => sensitive_read_in(reading, as_written, depth, raw),
+            PathSubstitutions::None => sensitive_read_in(reading, as_written, depth, raw, keep),
         };
         found = [found, hit]
             .into_iter()
@@ -19639,7 +19650,7 @@ fn sensitive_read_nested(
             let hit = match resolve_path_substitutions(reading, as_written, last) {
                 PathSubstitutions::SshUnresolved => Some((".ssh/", 60)),
                 PathSubstitutions::Resolved(resolved) => {
-                    sensitive_read_in(&resolved, as_written, depth, raw)
+                    sensitive_read_in(&resolved, as_written, depth, raw, keep)
                 }
                 PathSubstitutions::None => None,
             };
@@ -21115,6 +21126,7 @@ fn sensitive_read_in(
     as_written: &str,
     depth: u8,
     raw: Option<&str>,
+    keep: bool,
 ) -> Option<(&'static str, u32)> {
     let reader = content_reader();
     // A quoted here-document body is DATA being written, not a path being read,
@@ -21174,7 +21186,7 @@ fn sensitive_read_in(
                 // The inner line read as the outer one is: the key its ssh
                 // client signs in with is no read of it.
                 let line = crate::shell::client_reading(&line);
-                match sensitive_read_nested(&line, &outer, depth + 1, None) {
+                match sensitive_read_nested(&line, &outer, depth + 1, None, keep) {
                     None => continue,
                     found => return found,
                 }
@@ -21198,7 +21210,10 @@ fn sensitive_read_in(
             written: raw,
             private: &|_, _| false,
         };
-        if !is_hard_sensitive_path(path) && credential_kept_local::kept_local(&reading, segment) {
+        if keep
+            && !is_hard_sensitive_path(path)
+            && credential_kept_local::kept_local(&reading, segment)
+        {
             continue;
         }
         // A public key of this host handed by `cat` to the files a server or
