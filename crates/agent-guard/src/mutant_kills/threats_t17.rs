@@ -162,9 +162,11 @@ fn a_kernel_finding_with_no_kernel_word_is_a_reading_cut_short() {
     assert!(words_say_kernel("cat <<EOF\nKernel\nEOF"));
     assert!(!words_say_kernel("# kernel\necho hi"));
     assert!(!words_say_kernel("a=b; c=$(d)"));
-    // Past the levels read, the text is taken to say it.
-    assert!(words_say_kernel_at("echo hi", KERNEL_TEXT_DEPTH + 1));
-    assert!(!words_say_kernel_at("echo hi", KERNEL_TEXT_DEPTH));
+    // Past the levels read, any `kernel` in the text counts, a comment's
+    // too; at the last level read, a comment is still no word.
+    assert!(words_say_kernel_at("# kernel", KERNEL_TEXT_DEPTH + 1));
+    assert!(!words_say_kernel_at("echo hi", KERNEL_TEXT_DEPTH + 1));
+    assert!(!words_say_kernel_at("# kernel", KERNEL_TEXT_DEPTH));
 }
 
 #[cfg(unix)]

@@ -4558,7 +4558,7 @@ impl Looks {
 /// `kernel` (in any case): the verb that changes the kernel protection
 /// must be written for a reading to have read it. The text a substitution,
 /// an array or an input of a command holds is read too, a few levels deep;
-/// past them, the text is taken to say it.
+/// past them, any `kernel` in the text counts, a comment's too.
 fn words_say_kernel(content: &str) -> bool {
     words_say_kernel_at(content, 0)
 }
@@ -4566,7 +4566,7 @@ fn words_say_kernel(content: &str) -> bool {
 /// [`words_say_kernel`], `depth` texts in.
 fn words_say_kernel_at(content: &str, depth: u8) -> bool {
     if depth > KERNEL_TEXT_DEPTH {
-        return true;
+        return content.to_ascii_lowercase().contains("kernel");
     }
     let line = crate::shell_words::read_line(content);
     let holds = |text: &str| text.to_ascii_lowercase().contains("kernel");
