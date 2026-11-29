@@ -657,6 +657,28 @@ fn project_settings_effect_at(path: &std::path::Path, file: &str) -> Option<stat
 /// timeout because this runs inside the one command a beginner reaches for when
 /// something already feels wrong. Straight to the address, never through a
 /// proxy the environment names (`crate::http_io::loopback_agent`).
+/// A reader that closes the pipe early (`innerwarden agents list | head
+/// -1`) ends the run the way it ends any program that writes to a pipe: by
+/// SIGPIPE, with no core and no message. Rust starts a program with SIGPIPE
+/// ignored, so the write failed, `println!` panicked and the release build
+/// aborted with a core (measured 2026-11-29: `innerwarden agents connect |
+/// head` exited 134). The hook keeps SIGPIPE ignored: its answer is its exit
+/// code, and with nobody reading its stdout a failed write reaches its
+/// panic guard, which refuses; a run ended by the signal has no exit code,
+/// which an agent's host takes as no refusal.
+fn pipe_closed_ends_the_run(verb: Option<&str>) {
+    #[cfg(unix)]
+    if verb != Some("hook") {
+        // SAFETY: the default disposition of one signal, set before any
+        // thread starts or any handler is installed.
+        unsafe {
+            libc::signal(libc::SIGPIPE, libc::SIG_DFL);
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = verb;
+}
+
 fn dashboard_answers(bind: &str) -> bool {
     crate::http_io::loopback_agent(std::time::Duration::from_millis(400), true, false)
         .get(&format!("http://{bind}/api/meta"))
@@ -669,6 +691,7 @@ fn dashboard_answers(bind: &str) -> bool {
 
 fn main() -> std::process::ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    pipe_closed_ends_the_run(args.first().map(String::as_str));
 
     // Usage is answered BEFORE the verb runs. Every subcommand used to parse
     // `--help` for itself, or not at all, and `innerwarden allow --help` wrote
