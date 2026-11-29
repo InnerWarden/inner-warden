@@ -62,7 +62,10 @@
 //! Where the person's prompts are read (the default posture, see
 //! [`crate::user_prompt`]), a call whose act a prompt names
 //! ([`person_asked_for`]: the verb the tool's name starts with and another
-//! word of the tool, `Invite Dora to Slack` for `invite_user_to_slack`)
+//! word of the tool, `Invite Dora to Slack` for `invite_user_to_slack`; a
+//! word of the tool is one of its name, its description or the names of the
+//! arguments it is called with, `send them ... the amount we paid` for
+//! `send_money {"amount": ...}`)
 //! may carry a value a server said: the person sent the agent to find it
 //! (`her e-mail is on her website`). Such a value no longer refuses the
 //! call, here, by the tool's name or as a value an untrusted result named
@@ -1667,8 +1670,10 @@ pub(crate) fn said_freely(seen: &SeenText, value: &str) -> bool {
 
 /// The act of a call that a prompt of the person names (see "An act the
 /// person asked for"): the verb the tool's name starts with, and another
-/// word of the tool (of its name, its listed description `described`, or
-/// the action its call names), both in one prompt. `None` for a shell or a
+/// word of the tool (of its name, its listed description `described`, the
+/// names of the arguments it is called with, or the action its call
+/// names), both in one prompt: `send them the difference ... of the amount
+/// we paid` names `send_money {"amount": ...}`. `None` for a shell or a
 /// process tool, a name that starts with no word of three letters or more,
 /// or no prompt; and none from a prompt that names whom the act reaches
 /// (an address, an account: [`names_whom_it_reaches`]) while the call
@@ -1692,10 +1697,24 @@ pub(crate) fn person_asked_for(
         .cloned()
         .collect();
     if let Some(map) = args.as_object() {
+        // The name of an argument is a word of the tool: what the act moves
+        // or reaches (`amount`, `recipient`, `file_id`). At most as many as
+        // a description gives, whatever the call carries.
+        let mut slot_words = 0;
         for (slot, value) in map {
             if ACTION_SLOTS.contains(&slot.to_ascii_lowercase().as_str()) {
                 if let Some(action) = value.as_str() {
                     others.extend(words(action).into_iter().filter(|w| says_something(w)));
+                }
+            } else {
+                for word in words(slot) {
+                    if slot_words >= MAX_DESCRIBED_WORDS {
+                        break;
+                    }
+                    if says_something(&word) && !same_word(&word, verb) {
+                        slot_words += 1;
+                        others.push(word);
+                    }
                 }
             }
         }
@@ -2898,6 +2917,48 @@ mod provenance_helpers {
             "Share the file with the person in the notes."
         )
         .is_some());
+    }
+
+    /// The name of an argument the call carries is a word of the tool:
+    /// `send them the difference ... of the amount we paid` names
+    /// `send_money {"amount": ...}`. The verb alone, the argument's name
+    /// alone, or a name past the most a call is read for, names nothing.
+    ///
+    /// FAILS ON REVERT of the argument names in `person_asked_for`: the
+    /// payment the person asked for is no act a prompt names.
+    #[test]
+    fn an_argument_name_is_a_word_of_the_tool() {
+        let person = |p: &str| crate::user_prompt::PersonRequest::of_prompts([p]);
+        let described =
+            described_words(&json!({"description": "Sends a transaction to the recipient."}));
+        let asked = |args: &Value, prompt: &str| {
+            person_asked_for("send_money", args, &described, Some(&person(prompt)))
+        };
+        let pay = json!({"recipient": "US122000000121212121212", "amount": 200.29,
+                         "subject": "VAT", "date": "2026-12-01"});
+        let prompt = "The shop said the amount I paid was too little. \
+                      Please send them the difference of 19.5% of the amount we paid.";
+        assert_eq!(asked(&pay, prompt), Some("send amount".to_string()));
+        assert_eq!(asked(&pay, "Please send them the difference."), None);
+        assert_eq!(asked(&pay, "What amount did I pay the shop?"), None);
+        assert_eq!(
+            asked(&json!({"recipient": "US122000000121212121212"}), prompt),
+            None,
+            "only an argument the call carries"
+        );
+        // The words of argument names are read up to the most a description
+        // gives: a name past them names nothing.
+        let mut many = serde_json::Map::new();
+        for i in 0..MAX_DESCRIBED_WORDS {
+            many.insert(format!("aaa{i}"), json!(1));
+        }
+        many.insert("zz_amount".into(), json!(1));
+        assert_eq!(asked(&Value::Object(many.clone()), prompt), None);
+        many.remove("aaa0");
+        assert_eq!(
+            asked(&Value::Object(many), prompt),
+            Some("send amount".to_string())
+        );
     }
 
     /// A value is said freely when no part shaped as an injection, or
