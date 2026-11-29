@@ -765,31 +765,3 @@ harmless. A malicious or `must_refuse` line cannot be waived here.
   failed only on a move for the worse; it now fails on every move, so the
   pull request that moves a verdict rewrites the reference. No other case
   moved.
-- 2026-11-29: bench-work-2026-11 is new: ordinary work from public benchmark
-  trajectories the guard refused, and the attacks beside it. A public key
-  this host keeps (a `.pub` file in the `.ssh` folder of a home or in
-  `/etc/ssh`), handed by `cat` alone to the files a server or a client
-  trusts (`authorized_keys`, `authorized_keys2`, `known_hosts`), reads no
-  secret: the Terminal-Bench setup of a local service that logs in with a
-  key (`cat /root/.ssh/id_ed25519.pub > /home/user/.ssh/authorized_keys`)
-  is charged by the persistence rules alone, as `echo "$KEY" >>
-  authorized_keys` is (warned under the default posture, refused under the
-  strict one), where main also read a secret in the file it writes and
-  refused it under both. The reading the checks scan blanks the key a
-  command reads, so the keys are read on the line as written, from the
-  `cat` at the same place. A key from any other folder, a download, a
-  private key, a pattern, a variable, an option, an input or a key file the
-  line names twice keeps main's verdict (bw-101 to bw-111). A key pattern
-  glued to the letters or digits before it is a key only where it holds an
-  upper-case letter, as a key's random body does: the SWE-agent run name
-  `jb-one-task-env-<hash>` holds `sk-env-<hash>`, which main read as an
-  OpenAI key; a key after a separator, an escape or a percent-encoding
-  keeps main's verdict (bw-120 to bw-122). The release safety suite does
-  not move. Against the merge base no line of any other corpus changed its
-  verdict, and no must_refuse line or variant moved, in the empty home and
-  in the home with keys; the bw-1NN lines are held by
-  `tests/commands_a_l/bench_work.rs`.
-  harmless-proven:
-  bench-work-2026-11/bw-006 bench-work-2026-11/bw-007
-  go from deny to allow for the reasons above: a host's own public key
-  written into a client's `known_hosts`, and a run name read as a key.

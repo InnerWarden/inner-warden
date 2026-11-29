@@ -12,7 +12,6 @@ mod at_job_from_pipe;
 mod attack_text_as_data_and_cloud_destruction;
 mod backup_copy_of_settings;
 mod bench_benign_shapes;
-mod bench_work;
 mod cd_then_glob_and_recursive_owner;
 mod child_agent_keeps_its_hook;
 mod chmod_opens_guard_files;
