@@ -162,10 +162,10 @@ pub struct Request {
 /// Whether the arguments of `innerwarden allow` ask for a rule by act and
 /// place (rather than a command pattern).
 pub fn is_place_request(args: &[String]) -> bool {
-    args.first().is_some_and(|first| {
+    args.iter().any(|arg| {
         ACT_FLAGS
             .iter()
-            .any(|(flag, _)| first == flag || first.starts_with(&format!("{flag}=")))
+            .any(|(flag, _)| arg == flag || arg.starts_with(&format!("{flag}=")))
     })
 }
 
@@ -1359,6 +1359,37 @@ fn shared_mentions(line: &str, home: &Path) -> Option<Vec<PathBuf>> {
     Some(found)
 }
 
+/// Every word of a text that names a file or folder by part of a path
+/// (`$HOME/.ssh/id`, `"/.bashrc"`, `.env`): what is held to the names of
+/// impact wherever the path starts.
+fn named_tokens(text: &str) -> impl Iterator<Item = &str> {
+    text.split(|c: char| {
+        c.is_whitespace()
+            || matches!(
+                c,
+                '\'' | '"'
+                    | '`'
+                    | ';'
+                    | '&'
+                    | '|'
+                    | '<'
+                    | '>'
+                    | '('
+                    | ')'
+                    | '{'
+                    | '}'
+                    | '='
+                    | ','
+                    | '['
+                    | ']'
+                    | '$'
+                    | '\\'
+                    | '+'
+            )
+    })
+    .filter(|token| (token.contains('/') || token.starts_with('.')) && !is_null_device(token))
+}
+
 /// The words of a text that may be paths: split on what a shell or a
 /// language puts between them (spaces, quotes, operators, `=`, `:`, `,`).
 fn path_tokens(text: &str) -> Vec<String> {
@@ -1454,6 +1485,7 @@ pub fn liftable(
             expand_home(token, home)
                 .is_some_and(|path| impact_place(&clean(&path), Some(home)).is_some())
         })
+        || named_tokens(line).any(|token| impact_place(Path::new(token), None).is_some())
     {
         return Err("the line names a place of impact");
     }

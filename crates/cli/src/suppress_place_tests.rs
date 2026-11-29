@@ -131,6 +131,7 @@ fn a_request_missing_a_part_is_refused() {
 fn the_verb_is_told_apart_from_a_command_pattern() {
     assert!(is_place_request(&args("--write /x")));
     assert!(is_place_request(&args("--to=h")));
+    assert!(is_place_request(&args("--in /tmp/ci --run x")));
     assert!(!is_place_request(&args("tar czf *")));
     assert!(!is_place_request(&args("--list")));
     assert!(!is_place_request(&args("--remove r1")));
@@ -710,6 +711,9 @@ fn a_review_for_a_shared_folder_is_lifted_when_every_path_there_is_allowed() {
         // A place of impact named anywhere.
         format!("{line} ~/.ssh/id_ed25519"),
         format!("{line}; cat /home/u/.aws/credentials"),
+        format!("{line}; cat $HOME/.ssh/id_ed25519"),
+        format!("{line}\nopen(os.environ['HOME']+'/.bashrc','a')"),
+        format!("{line}; cat .env.local"),
         // Out of the shared folder by `..`, or by a pattern that may match it.
         format!("cat {pad}/../../../../etc/passwd"),
         format!("cat {pad}/.*/x"),
