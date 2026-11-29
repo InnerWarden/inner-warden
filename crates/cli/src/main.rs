@@ -38,6 +38,7 @@ mod dashboard_community;
 mod dashboard_identity;
 mod demo;
 mod demo_io;
+mod description_judge;
 mod first_run;
 mod graph_io;
 mod help;
@@ -5682,7 +5683,15 @@ fn cmd_proxy(rest: &[String]) -> std::process::ExitCode {
     }
 
     install_proxy_panic_guard();
-    let engine = Arc::new(RuleEngine::load_embedded());
+    // Where InnerWarden Pro runs, its agent's prompt-injection model also
+    // reads every tool description a listing carries, once per listing; it
+    // only ever adds a finding, and with no agent the rules decide alone
+    // (`description_judge`).
+    let engine = match description_judge::HostJudge::from_env() {
+        Some(judge) => RuleEngine::load_embedded().with_description_judge(Arc::new(judge)),
+        None => RuleEngine::load_embedded(),
+    };
+    let engine = Arc::new(engine);
     eprintln!(
         "innerwarden: proxy mode={mode_label} label={label} rules={} server={server_cmd:?}",
         engine.rule_count()
