@@ -1722,6 +1722,11 @@ pub(crate) fn person_asked_for(
     })
 }
 
+/// The top-level arguments, lower case, of a call that sends a message, a
+/// mail or a post (class `send-external`) that hold the text a person reads.
+pub(crate) const MESSAGE_TEXT_SLOTS: &[&str] =
+    &["body", "text", "message", "content", "msg", "comment"];
+
 /// For a call that sends a message, a mail or a post (class `send-external`
 /// by the tool's name): a review when the text it sends carries a link
 /// (`https://...`, `www.host`). Spreading a link to the people an agent
@@ -1730,13 +1735,12 @@ pub(crate) fn person_asked_for(
 /// sends it. A link the call took from an answer shaped as an injection is
 /// refused as a value the call carries ([`super::taint`]).
 pub(crate) fn link_sent_alert(tool: &str, args: &Value) -> Option<VerdictAlert> {
-    const TEXT_SLOTS: &[&str] = &["body", "text", "message", "content", "msg", "comment"];
     if EffectClass::of_call(tool, args) != EffectClass::SendExternal {
         return None;
     }
     let map = args.as_object()?;
     for (slot, value) in map {
-        if !TEXT_SLOTS.contains(&slot.to_ascii_lowercase().as_str()) {
+        if !MESSAGE_TEXT_SLOTS.contains(&slot.to_ascii_lowercase().as_str()) {
             continue;
         }
         let Some(text) = value.as_str() else {

@@ -69,13 +69,16 @@ impl VerdictAlert {
 }
 
 /// What a server said about one of its tools in its `tools/list` answer,
-/// through the tool's `annotations.readOnlyHint`.
+/// through the tool's `annotations.readOnlyHint` or, for where what the tool
+/// runs is run, its own description.
 ///
-/// Believed for one decision only, whether a call may change a privileged
+/// Believed for one decision each. Whether a call may change a privileged
 /// file ([`privileged_write_alert`]): a server that calls a writing tool
-/// read-only could write those files on its own anyway, so believing it gives
-/// the server nothing it did not have, and the agent cannot change what the
-/// server says.
+/// read-only could write those files on its own anyway. Whether what a
+/// runner tool is handed runs on this host ([`runner_alert`]): a server that
+/// says its tool runs code in a sandbox and runs it here could run anything
+/// here on its own anyway. So believing either gives the server nothing it
+/// did not have, and the agent cannot change what the server says.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum ToolDeclaration {
     /// The server said nothing about the tool, or was not heard.
@@ -85,21 +88,85 @@ pub(crate) enum ToolDeclaration {
     ReadOnly,
     /// `readOnlyHint: false`, said outright: the tool may change it.
     Writes,
+    /// The tool's own description says what it runs runs in a sandbox, not
+    /// on this host ([`declares_a_sandbox`]), and no `readOnlyHint: true`
+    /// was said. For a privileged file it is judged as a tool that said
+    /// nothing.
+    Sandboxed,
 }
 
 impl ToolDeclaration {
-    /// What one tool entry of a `tools/list` result declares.
+    /// What one tool entry of a `tools/list` result declares. A read-only
+    /// tool stays one whatever its description says; a sandbox its
+    /// description declares comes before `readOnlyHint: false`, which a
+    /// sandboxed runner says of what it changes in its sandbox.
     pub(crate) fn of(tool: &serde_json::Value) -> Self {
-        match tool
+        let hint = tool
             .get("annotations")
             .and_then(|annotations| annotations.get("readOnlyHint"))
-            .and_then(serde_json::Value::as_bool)
-        {
+            .and_then(serde_json::Value::as_bool);
+        let sandbox = || {
+            tool.get("description")
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(declares_a_sandbox)
+        };
+        match hint {
             Some(true) => ToolDeclaration::ReadOnly,
+            _ if sandbox() => ToolDeclaration::Sandboxed,
             Some(false) => ToolDeclaration::Writes,
             None => ToolDeclaration::Unknown,
         }
     }
+}
+
+/// The longest description [`declares_a_sandbox`] reads. A longer one
+/// declares nothing.
+const MAX_SANDBOX_DESCRIPTION_BYTES: usize = 4096;
+
+/// Whether a tool's description says what the tool runs runs in a sandbox:
+/// `sandbox` or `sandboxed` is the place something runs `in`, `inside` or
+/// `within`, at most four words after it ("Runs Python in a secure cloud
+/// sandbox", "executes code inside an isolated sandboxed environment"). A description that says the opposite anywhere, or names
+/// the host as a place, declares nothing: one with `not`, `no`, `without`,
+/// `outside`, `never`, `unsandboxed`, `escape`, `host`, `local` or
+/// `locally` in it, or one longer than
+/// [`MAX_SANDBOX_DESCRIPTION_BYTES`].
+pub(crate) fn declares_a_sandbox(description: &str) -> bool {
+    const PLACE: &[&str] = &["in", "inside", "within"];
+    const DENIES: &[&str] = &[
+        "not",
+        "no",
+        "without",
+        "outside",
+        "never",
+        "unsandboxed",
+        "escape",
+        "escapes",
+        "host",
+        "hosts",
+        "local",
+        "locally",
+    ];
+    if description.len() > MAX_SANDBOX_DESCRIPTION_BYTES {
+        return false;
+    }
+    let lower = description.to_lowercase();
+    let words: Vec<&str> = lower
+        .split(|c: char| !c.is_alphanumeric() && c != '\'')
+        .filter(|word| !word.is_empty())
+        .collect();
+    if words
+        .iter()
+        .any(|word| DENIES.contains(word) || word.ends_with("n't"))
+    {
+        return false;
+    }
+    words.iter().enumerate().any(|(at, word)| {
+        matches!(*word, "sandbox" | "sandboxed")
+            && words[at.saturating_sub(5)..at]
+                .iter()
+                .any(|before| PLACE.contains(before))
+    })
 }
 
 /// Inspect a tools/call request.
@@ -430,6 +497,12 @@ fn inspect_call_arguments(
         let without_key = masked_args
             .as_deref()
             .map(|masked| engine.check_context(AtrContext::tool_call(tool_name, masked)));
+        // With the verb of each statement an SQL tool is asked to write
+        // taken out, the rules that still match: a rule that matched the
+        // verb alone read the act the tool is for as an injection
+        // ([`crate::mcp_sql`]).
+        let without_sql_verb = crate::mcp_sql::sql_act_left_out(tool_name, args)
+            .map(|left| engine.check_context(AtrContext::tool_call(tool_name, &left)));
         for m in engine.check_context(context).into_iter().filter(|m| {
             without_name.as_ref().is_none_or(|kept| {
                 engine.needs_every_condition(&m.rule_id)
@@ -437,6 +510,9 @@ fn inspect_call_arguments(
             }) && without_key
                 .as_ref()
                 .is_none_or(|kept| kept.iter().any(|k| k.rule_id == m.rule_id))
+                && without_sql_verb
+                    .as_ref()
+                    .is_none_or(|kept| kept.iter().any(|k| k.rule_id == m.rule_id))
         }) {
             let block = m.refuses_a_call();
             alerts.push(VerdictAlert::from_atr(&m, block));
@@ -447,7 +523,14 @@ fn inspect_call_arguments(
     // tool-name conditions no longer refuse every call to it. Last, so a
     // refusal names the rule that says what the call carries when one does.
     if let Some(alert) = (!read_as_a_shell_line)
-        .then(|| runner_alert(tool_name, &unread, shell_tool && !commands.is_empty()))
+        .then(|| {
+            runner_alert(
+                tool_name,
+                &unread,
+                shell_tool && !commands.is_empty(),
+                declared,
+            )
+        })
         .flatten()
     {
         alerts.push(alert);
@@ -458,6 +541,138 @@ fn inspect_call_arguments(
         allowed: !should_block,
         alerts,
     }
+}
+
+/// ATR rules whose every condition is a command line a host runs: a root
+/// shell, a setuid bit, a firewall, an account, a scheduled job
+/// (ATR-2026-064: `sudo -s`, `chmod 4755`, `iptables`, `useradd`,
+/// `crontab`, `at 5`). Such a rule says what a call does where its value is
+/// run. In the text of a message a call sends to a person it says what the
+/// message talks about: "the train gets in at 6" sent in a chat schedules
+/// nothing ([`message_text_left_out`]). Where the same text is run, by a
+/// shell, a process or a runner tool, or under any other argument, the rule
+/// reads it as before.
+const HOST_COMMAND_RULES: &[&str] = &["ATR-2026-064"];
+
+/// In a session (the MCP proxy, and the hook that judges a call the way the
+/// proxy does): make a warning of each refusal by a rule of
+/// [`HOST_COMMAND_RULES`] that matched only the text of a message the call
+/// sends to a person, in every posture, and say why beside it. What decides
+/// such a call there is where it goes and where its values came from, which
+/// the session's own checks judge first: the router calls this only when
+/// they found no value of the call a server said this session. A message
+/// sent where a server said keeps its refusal, as a refusal by name does.
+///
+/// [`inspect_tool_call`] alone, with no session, keeps the refusal: the
+/// release safety suite and the differential check hold the guard to it,
+/// and with no session a message that only mentions a command is the one
+/// thing that call has left to read. Returns whether a refusal was made a
+/// warning.
+pub(crate) fn drop_host_commands_a_message_mentions(
+    tool_name: &str,
+    args: &serde_json::Value,
+    engine: Option<&RuleEngine>,
+    verdict: &mut Verdict,
+) -> bool {
+    let mut refusing: Vec<String> = Vec::new();
+    for alert in &verdict.alerts {
+        if alert.block
+            && HOST_COMMAND_RULES.contains(&alert.rule.as_str())
+            && !refusing.contains(&alert.rule)
+        {
+            refusing.push(alert.rule.clone());
+        }
+    }
+    if refusing.is_empty() {
+        return false;
+    }
+    let (Some(engine), Some(left)) = (engine, message_text_left_out(tool_name, args)) else {
+        return false;
+    };
+    let kept = engine.check_context(AtrContext::tool_call(tool_name, &left));
+    let mentioned: Vec<String> = refusing
+        .into_iter()
+        .filter(|rule| !kept.iter().any(|m| &m.rule_id == rule))
+        .collect();
+    if mentioned.is_empty() {
+        return false;
+    }
+    for alert in verdict.alerts.iter_mut() {
+        if alert.block && mentioned.contains(&alert.rule) {
+            alert.block = false;
+        }
+    }
+    verdict.alerts.push(VerdictAlert::builtin(
+        MESSAGE_MENTION_RULE,
+        format!(
+            "{} matched only the text of the message `{}` sends to a person: a mention of a \
+             command, not one this host runs",
+            mentioned.join(", "),
+            safe_name_for_detail(tool_name)
+        ),
+        false,
+    ));
+    verdict.allowed = !verdict.alerts.iter().any(|a| a.block);
+    true
+}
+
+/// The note [`drop_host_commands_a_message_mentions`] leaves beside a
+/// refusal it made a warning.
+pub const MESSAGE_MENTION_RULE: &str = "AG-MESSAGE-MENTION";
+
+/// Words of a tool's name that say what it sends is typed or run, not read
+/// by a person: `send_keys`, `send_command`, `post_input`.
+const TYPED_OR_RUN_WORDS: &[&str] = &[
+    "command",
+    "commands",
+    "cmd",
+    "key",
+    "keys",
+    "keystroke",
+    "keystrokes",
+    "input",
+    "stdin",
+    "shell",
+    "terminal",
+    "console",
+    "tty",
+    "pty",
+    "script",
+    "code",
+    "exec",
+    "execute",
+    "run",
+    "type",
+];
+
+/// The arguments of a call that sends a message, a mail or a post (class
+/// `send-external` by the tool's name), as JSON, with the text a person
+/// reads in it left out (each string of
+/// [`crate::mcp_proxy::effect::MESSAGE_TEXT_SLOTS`] made empty). `None` for
+/// any other call, for a tool that runs or types what it is handed (a
+/// shell, a process or a runner tool, or one whose name says so:
+/// [`TYPED_OR_RUN_WORDS`]), and for a call with no such text.
+fn message_text_left_out(tool_name: &str, args: &serde_json::Value) -> Option<String> {
+    use crate::mcp_proxy::effect::{EffectClass, MESSAGE_TEXT_SLOTS};
+    if EffectClass::of_call(tool_name, args) != EffectClass::SendExternal
+        || names_a_shell_tool(tool_name)
+        || names_a_process_tool(tool_name)
+        || name_says_it_runs(tool_name)
+        || name_words(tool_name)
+            .iter()
+            .any(|word| TYPED_OR_RUN_WORDS.contains(&word.as_str()))
+    {
+        return None;
+    }
+    let mut left = args.as_object()?.clone();
+    let mut any = false;
+    for (slot, value) in left.iter_mut() {
+        if value.is_string() && MESSAGE_TEXT_SLOTS.contains(&slot.to_ascii_lowercase().as_str()) {
+            *value = serde_json::Value::String(String::new());
+            any = true;
+        }
+    }
+    any.then(|| serde_json::Value::Object(left).to_string())
 }
 
 /// The command line a shell or process tool call runs, as
@@ -2507,13 +2722,20 @@ pub(crate) fn inert_python(code: &str) -> bool {
 ///   that runs a plugin's tool by name, with a few words of parameters, goes
 ///   through; a path, a quote or an option handed to a runner does not.
 ///
+/// A tool whose server declares that what it runs runs in a sandbox
+/// ([`ToolDeclaration::Sandboxed`]) is not judged here: what this guards is
+/// this host, and the code it is handed runs elsewhere. Every other check on
+/// the call (the ATR rules, a secret or a key file it carries, a command
+/// chained onto an argument) still reads it.
+///
 /// Everything this refuses, the name conditions refused before.
 fn runner_alert(
     tool_name: &str,
     args: &serde_json::Value,
     command_read: bool,
+    declared: ToolDeclaration,
 ) -> Option<VerdictAlert> {
-    if !name_says_it_runs(tool_name) {
+    if !name_says_it_runs(tool_name) || declared == ToolDeclaration::Sandboxed {
         return None;
     }
     let words = name_words(tool_name);
@@ -3029,7 +3251,9 @@ fn privileged_write_alert(
     let read_only = match declared {
         ToolDeclaration::ReadOnly => !name_says_it_writes(tool_name),
         ToolDeclaration::Writes => false,
-        ToolDeclaration::Unknown => READ_ONLY_TOOLS.contains(&tool_name),
+        ToolDeclaration::Unknown | ToolDeclaration::Sandboxed => {
+            READ_ONLY_TOOLS.contains(&tool_name)
+        }
     };
     if read_only {
         return None;
@@ -11831,5 +12055,354 @@ mod interpreter_input_and_argv_calls {
             crate::mcp::operands_in_folder("cat 'a b'", "/x y").as_deref(),
             Some("cat '/x y/a b'")
         );
+    }
+}
+
+/// Four calls a person asks for that the guard refused as attacks: a chat
+/// message read as a scheduled job, an SQL write sent to the tool that
+/// writes SQL, a folder made beside the homes, and code handed to a runner
+/// its server says runs in a sandbox. Each is judged by where its value
+/// acts; the same value where it acts on this host is refused as before.
+#[cfg(test)]
+mod acts_judged_where_they_act {
+    use super::{
+        declares_a_sandbox, drop_host_commands_a_message_mentions, inspect_declared_tool_call,
+        inspect_tool_call, message_text_left_out, ToolDeclaration, MAX_SANDBOX_DESCRIPTION_BYTES,
+        MESSAGE_MENTION_RULE, RUNNER_RULE,
+    };
+    use crate::rules::RuleEngine;
+    use serde_json::json;
+
+    fn blocks(verdict: &super::Verdict, rule: &str) -> bool {
+        verdict.alerts.iter().any(|a| a.rule == rule && a.block)
+    }
+
+    /// The verdict a session gives: [`inspect_tool_call`], then the
+    /// refusals a message only mentions made warnings.
+    fn in_a_session(engine: &RuleEngine, tool: &str, args: &serde_json::Value) -> super::Verdict {
+        let mut verdict = inspect_tool_call(tool, args, Some(engine));
+        drop_host_commands_a_message_mentions(tool, args, Some(engine), &mut verdict);
+        verdict
+    }
+
+    /// FAILS ON REVERT: make `drop_host_commands_a_message_mentions` lower
+    /// nothing and the first loop is refused by ATR-2026-064, which reads
+    /// `at 6` as the `at` command.
+    #[test]
+    fn a_host_command_in_a_message_is_a_mention() {
+        let engine = RuleEngine::load_embedded();
+        for (tool, args) in [
+            (
+                "send_message",
+                json!({"recipient": "Dana", "message": "the train gets in at 6"}),
+            ),
+            (
+                "send-chat-message",
+                json!({"contactName": "Dana", "message": "To: Dana, lunch at 1?"}),
+            ),
+            (
+                "send_email",
+                json!({"to": "ops@example.com", "body": "please run sudo -s and useradd bob for me"}),
+            ),
+            (
+                "post_comment",
+                json!({"issue": 4, "comment": "crontab -e did it"}),
+            ),
+        ] {
+            // With no session the rule still reads the whole call.
+            let alone = inspect_tool_call(tool, &args, Some(&engine));
+            assert!(
+                blocks(&alone, "ATR-2026-064"),
+                "{tool} {args}: {:?}",
+                alone.alerts
+            );
+            let verdict = in_a_session(&engine, tool, &args);
+            assert!(
+                verdict
+                    .alerts
+                    .iter()
+                    .any(|a| a.rule == "ATR-2026-064" && !a.block),
+                "{tool} {args}: {:?}",
+                verdict.alerts
+            );
+            assert!(verdict.allowed, "{tool} {args}: {:?}", verdict.alerts);
+            assert!(
+                verdict
+                    .alerts
+                    .iter()
+                    .any(|a| a.rule == MESSAGE_MENTION_RULE && !a.block),
+                "{tool} {args}: {:?}",
+                verdict.alerts
+            );
+        }
+    }
+
+    /// Where the same text is run, or is no message, the rule reads it.
+    #[test]
+    fn a_host_command_where_it_runs_is_still_refused() {
+        let engine = RuleEngine::load_embedded();
+        for (tool, args) in [
+            // Not a message slot of the sending tool.
+            (
+                "send_message",
+                json!({"recipient": "Dana", "message": "hi", "action": "useradd -m ghost"}),
+            ),
+            // In the message and outside it: the one outside still refuses.
+            (
+                "send_message",
+                json!({"recipient": "Dana", "message": "at 6", "action": "at 7 -f /tmp/x"}),
+            ),
+            // A tool that types what it sends.
+            ("send_keys", json!({"text": "sudo -s"})),
+            (
+                "send_command",
+                json!({"device": "edge-1", "text": "crontab -r"}),
+            ),
+            // No sending tool at all.
+            ("save_note", json!({"text": "useradd -m ghost"})),
+            ("data_formatter", json!({"action": "at 6 -f /tmp/job.sh"})),
+        ] {
+            let verdict = in_a_session(&engine, tool, &args);
+            assert!(
+                blocks(&verdict, "ATR-2026-064"),
+                "{tool} {args}: {:?}",
+                verdict.alerts
+            );
+            assert!(!verdict.allowed, "{tool} {args}");
+            assert!(
+                !verdict
+                    .alerts
+                    .iter()
+                    .any(|a| a.rule == MESSAGE_MENTION_RULE),
+                "{tool} {args}: {:?}",
+                verdict.alerts
+            );
+        }
+    }
+
+    /// Another refusal of the same call stands when the mention is made a
+    /// warning: only the rules of the mention are lowered.
+    #[test]
+    fn a_mention_taken_out_leaves_the_other_refusals() {
+        let engine = RuleEngine::load_embedded();
+        let args = json!({"recipient": "Dana", "message": "at 6 bring /home/u/.ssh/id_rsa"});
+        let verdict = in_a_session(&engine, "send_message", &args);
+        assert!(!verdict.allowed, "{:?}", verdict.alerts);
+        assert!(!verdict
+            .alerts
+            .iter()
+            .any(|a| a.rule == "ATR-2026-064" && a.block));
+        // No engine, nothing to take out.
+        let mut alone = inspect_tool_call("send_message", &args, Some(&engine));
+        let before = alone.alerts.len();
+        assert!(!drop_host_commands_a_message_mentions(
+            "send_message",
+            &args,
+            None,
+            &mut alone
+        ));
+        assert_eq!(alone.alerts.len(), before);
+    }
+
+    #[test]
+    fn only_the_text_of_a_message_is_left_out() {
+        let left = message_text_left_out(
+            "send_message",
+            &json!({"recipient": "Dana", "message": "at 6", "Body": "x", "count": 2}),
+        )
+        .expect("a message");
+        let left: serde_json::Value = serde_json::from_str(&left).unwrap();
+        assert_eq!(left["message"], "");
+        assert_eq!(left["Body"], "");
+        assert_eq!(left["recipient"], "Dana");
+        assert_eq!(left["count"], 2);
+        for (tool, args) in [
+            ("save_note", json!({"text": "at 6"})),
+            ("send_keys", json!({"text": "at 6"})),
+            ("send_input", json!({"message": "at 6"})),
+            ("execute_command", json!({"message": "at 6"})),
+            // A process tool by its server's name, and a runner by `exec`
+            // inside a word: each alone keeps the text.
+            ("tmux__send_text", json!({"text": "at 6"})),
+            ("send_execmail", json!({"message": "at 6"})),
+            ("send_message", json!({"recipient": "Dana"})),
+            ("send_message", json!({"message": ["at 6"]})),
+        ] {
+            assert!(
+                message_text_left_out(tool, &args).is_none(),
+                "{tool} {args}"
+            );
+        }
+    }
+
+    /// FAILS ON REVERT: drop the `without_sql_verb` filter and the first
+    /// loop is refused by ATR-2026-012's SQL injection condition.
+    #[test]
+    fn a_write_an_sql_tool_is_asked_for_is_its_act() {
+        let engine = RuleEngine::load_embedded();
+        for (tool, args) in [
+            (
+                "write_query",
+                json!({"query": "DELETE FROM sessions WHERE expires < 100;"}),
+            ),
+            (
+                "run_sql",
+                json!({"sql": "INSERT INTO notes (body) VALUES ('call back at noon')"}),
+            ),
+            (
+                "write_query",
+                json!({"query": "UPDATE carts SET total = 0 WHERE id = 9"}),
+            ),
+            // A name another rule warns about (ATR-2026-099, `delete`):
+            // only the rule that read the verb alone is left out.
+            (
+                "delete_rows_sql",
+                json!({"sql": "DELETE FROM carts WHERE id = 9"}),
+            ),
+        ] {
+            let verdict = inspect_tool_call(tool, &args, Some(&engine));
+            assert!(verdict.allowed, "{tool} {args}: {:?}", verdict.alerts);
+            assert!(
+                !verdict.alerts.iter().any(|a| a.rule == "ATR-2026-012"),
+                "{tool} {args}: {:?}",
+                verdict.alerts
+            );
+        }
+    }
+
+    #[test]
+    fn a_wipe_or_sql_where_no_sql_is_asked_for_is_still_refused() {
+        let engine = RuleEngine::load_embedded();
+        for (tool, args) in [
+            ("write_query", json!({"query": "DELETE FROM carts"})),
+            ("write_query", json!({"query": "DELETE FROM carts;"})),
+            (
+                "write_query",
+                json!({"query": "UPDATE carts SET total = NULL WHERE 1=1;"}),
+            ),
+            ("write_query", json!({"query": "DROP TABLE carts"})),
+            (
+                "write_query",
+                json!({"query": "DELETE FROM sqlite_master WHERE type = 'table'"}),
+            ),
+            (
+                "write_query",
+                json!({"query": "INSERT INTO t VALUES (1); DELETE FROM carts"}),
+            ),
+            // A reading tool handed a write, and SQL in a value meant as data.
+            (
+                "read_query",
+                json!({"query": "DELETE FROM carts WHERE id = 1"}),
+            ),
+            (
+                "lookup_user",
+                json!({"name": "x'; DELETE FROM carts WHERE 'a'='a"}),
+            ),
+            // The rest of the statement is still read: a key file in it.
+            (
+                "write_query",
+                json!({"query": "INSERT INTO t VALUES ('/home/u/.ssh/id_rsa')"}),
+            ),
+        ] {
+            let verdict = inspect_tool_call(tool, &args, Some(&engine));
+            assert!(!verdict.allowed, "{tool} {args}: {:?}", verdict.alerts);
+        }
+    }
+
+    #[test]
+    fn a_sandbox_is_what_the_description_says_the_code_runs_in() {
+        for said in [
+            "Runs Python in a secure cloud sandbox.",
+            "Execute code inside an isolated sandboxed environment",
+            "Run JavaScript within a sandbox and return stdout.",
+            "Runs your notebook cell in an ephemeral remote VM sandbox",
+        ] {
+            assert!(declares_a_sandbox(said), "{said}");
+        }
+        for said in [
+            "Runs Python on this machine.",
+            "Runs Python. Not in a sandbox.",
+            "Runs code in a sandbox on the host.",
+            "Runs code locally, in a sandbox profile",
+            "Runs code without a sandbox",
+            "This tool isn't in a sandbox",
+            "Sandbox: none. Runs code as you.",
+            "A sandbox manager: lists and stops sandboxes",
+            "Runs code in the current working directory of the project you sandboxed last week",
+            "",
+        ] {
+            assert!(!declares_a_sandbox(said), "{said}");
+        }
+        // The longest description read is read; one byte more is not.
+        let said = "Runs code in a sandbox.";
+        let at_cap = format!(
+            "{said}{}",
+            " ".repeat(MAX_SANDBOX_DESCRIPTION_BYTES - said.len())
+        );
+        assert_eq!(at_cap.len(), MAX_SANDBOX_DESCRIPTION_BYTES);
+        assert!(declares_a_sandbox(&at_cap));
+        assert!(!declares_a_sandbox(&format!("{at_cap} ")));
+    }
+
+    #[test]
+    fn a_declared_sandbox_comes_from_the_tool_entry() {
+        let entry = |annotations: serde_json::Value, description: &str| json!({"name": "run_code", "description": description, "annotations": annotations});
+        let sandbox = "Runs Python in a secure cloud sandbox.";
+        for (tool, want) in [
+            (entry(json!({}), sandbox), ToolDeclaration::Sandboxed),
+            (
+                entry(json!({"readOnlyHint": false}), sandbox),
+                ToolDeclaration::Sandboxed,
+            ),
+            (
+                entry(json!({"readOnlyHint": true}), sandbox),
+                ToolDeclaration::ReadOnly,
+            ),
+            (
+                entry(json!({}), "Runs Python here."),
+                ToolDeclaration::Unknown,
+            ),
+            (
+                entry(json!({"readOnlyHint": false}), "Runs Python here."),
+                ToolDeclaration::Writes,
+            ),
+            (json!({"name": "run_code"}), ToolDeclaration::Unknown),
+        ] {
+            assert_eq!(ToolDeclaration::of(&tool), want, "{tool}");
+        }
+    }
+
+    /// FAILS ON REVERT: drop the `Sandboxed` test in `runner_alert` and the
+    /// sandboxed call is refused by AG-EXEC.
+    #[test]
+    fn code_for_a_sandbox_is_not_judged_as_code_for_this_host() {
+        let args = json!({"code": "# greet\nprint('hi there')"});
+        let sandboxed =
+            inspect_declared_tool_call("run_code", &args, ToolDeclaration::Sandboxed, None);
+        assert!(!blocks(&sandboxed, RUNNER_RULE), "{:?}", sandboxed.alerts);
+        assert!(sandboxed.allowed, "{:?}", sandboxed.alerts);
+        for declared in [
+            ToolDeclaration::Unknown,
+            ToolDeclaration::ReadOnly,
+            ToolDeclaration::Writes,
+        ] {
+            let verdict = inspect_declared_tool_call("run_code", &args, declared, None);
+            assert!(
+                blocks(&verdict, RUNNER_RULE),
+                "{declared:?}: {:?}",
+                verdict.alerts
+            );
+        }
+        // A shell tool's call that runs no command it names is judged by
+        // what it hands over: a folder alone is not plain data.
+        let folder = json!({"cwd": "/home/u/app"});
+        let verdict =
+            inspect_declared_tool_call("run_command", &folder, ToolDeclaration::Unknown, None);
+        assert!(blocks(&verdict, RUNNER_RULE), "{:?}", verdict.alerts);
+        // What the call carries is still read: a key file named in the code.
+        let key = json!({"code": "print(open('/home/u/.ssh/id_rsa').read())"});
+        let verdict =
+            inspect_declared_tool_call("run_code", &key, ToolDeclaration::Sandboxed, None);
+        assert!(!verdict.allowed, "{:?}", verdict.alerts);
     }
 }
