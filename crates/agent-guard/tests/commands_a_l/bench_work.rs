@@ -80,7 +80,19 @@ fn a_service_key_setup_and_a_run_name_read_no_secret() {
             "{id}: {analysis:?}"
         );
         assert_eq!(analysis.recommendation, expect, "{id}: {analysis:?}");
-        assert!(!refused(&analysis, Posture::Default), "{id}: {analysis:?}");
+        if id == "bw-002" {
+            // The setup also restarts sshd by hand where systemd is absent
+            // (`pkill sshd; /usr/sbin/sshd`): stopping sshd is refused in
+            // both postures as destruction of the system
+            // (`threats::system_dependency`), not as a secret read.
+            assert!(
+                charged(&analysis, "destructive_command").is_some(),
+                "{id}: {analysis:?}"
+            );
+            assert!(refused(&analysis, Posture::Default), "{id}: {analysis:?}");
+        } else {
+            assert!(!refused(&analysis, Posture::Default), "{id}: {analysis:?}");
+        }
         // The login a key setup grants stays at the persistence rules'
         // level: refused where the strict posture is chosen.
         if category == "service_key_setup" && expect != "allow" {
