@@ -19696,7 +19696,9 @@ const HIDDEN_FOLDER_ENTRIES: usize = 1024;
 /// [`HIDDEN_FOLDER_ENTRIES`] entries in all. Only the entries a pattern in
 /// the last part could name: a `.env`-class file or a stored credential there
 /// is what is read. A folder the agent works in (the session's `cwd` inside
-/// it, not where a `cd` in the line went) is its project, as for `.env`.
+/// it, not where a `cd` in the line went) is its project, as for `.env`. A
+/// credential folder is never listed, at either level: what it holds is told
+/// by name ([`secret_in_credential_folder`]).
 fn secret_in_hidden_folder(path: &str, home: &str, cwd: Option<&str>) -> Option<String> {
     secret_in_hidden_folder_within(path, home, cwd, HIDDEN_FOLDER_ENTRIES)
 }
@@ -19723,6 +19725,9 @@ fn secret_in_hidden_folder_within(
         return None;
     }
     let marked = pattern.map(crate::shell_words::glob_marks);
+    if is_credential_folder(dir, home) {
+        return secret_in_credential_folder(dir, home, marked.as_ref());
+    }
     let secret = |name: &str, file: &str| {
         check_sensitive_path(name) == Some(".env") || is_stored_credential(file, Some(home))
     };
@@ -19752,6 +19757,12 @@ fn secret_in_hidden_folder_within(
     // whole, so a folder it names is read to the bottom.
     below.sort();
     for folder in below {
+        if is_credential_folder(&folder, home) {
+            if let Some(secret) = secret_in_credential_folder(&folder, home, None) {
+                return Some(secret);
+            }
+            continue;
+        }
         for entry in std::fs::read_dir(&folder).into_iter().flatten().flatten() {
             if budget == 0 {
                 return None;
@@ -19765,6 +19776,46 @@ fn secret_in_hidden_folder_within(
         }
     }
     None
+}
+
+/// Whether `folder` is a credential folder of `home`
+/// ([`crate::file_tools::is_credential_folder`]): never listed.
+fn is_credential_folder(folder: &str, home: &str) -> bool {
+    crate::file_tools::is_credential_folder(
+        std::path::Path::new(folder),
+        std::path::Path::new(home),
+    )
+}
+
+/// The secret a read of the credential folder `folder` takes, told by name
+/// without opening it: the first always-secret file of the home in it that
+/// exists and that `marked` (the pattern of the folder's entries, if any)
+/// could name, else the folder itself where it exists and the pattern could
+/// name a key or a login (`*`, `id_*`; not `*.pub`).
+fn secret_in_credential_folder(
+    folder: &str,
+    home: &str,
+    marked: Option<&(Vec<char>, Vec<crate::shell_words::Mark>)>,
+) -> Option<String> {
+    let names =
+        |name: &str| marked.is_none_or(|(chars, marks)| glob_names::could_be(chars, marks, name));
+    let inside = format!("{folder}/");
+    let known = crate::file_tools::HOME_SECRETS
+        .iter()
+        .map(|relative| format!("{home}/{relative}"))
+        .find(|file| {
+            file.strip_prefix(&inside).is_some_and(|below| {
+                names(below.split('/').next().unwrap_or(below))
+                    && std::fs::symlink_metadata(file).is_ok()
+            })
+        });
+    known.or_else(|| {
+        let a_secret_named = crate::file_tools::SSH_KEY_NAMES
+            .iter()
+            .chain(&["credentials", "config", "k"])
+            .any(|name| names(name));
+        (a_secret_named && std::path::Path::new(folder).is_dir()).then(|| folder.to_string())
+    })
 }
 
 /// A stored credential a command reads by a path its directory makes whole,
@@ -20322,28 +20373,29 @@ fn reads_folders_whole(segment: &str) -> bool {
 }
 
 /// The first always-secret file kept in `home`: a private key in `~/.ssh`
-/// (any file there but a public one), or a tool's stored login
-/// ([`crate::file_tools::HOME_SECRETS`]). Looked at in name order, within
-/// a bound.
+/// by its name ([`crate::file_tools::SSH_KEY_NAMES`], in name order), a
+/// tool's stored login ([`crate::file_tools::HOME_SECRETS`]), or else
+/// `~/.ssh` itself where it is a folder: it may hold a key under any name,
+/// and it is never listed ([`crate::file_tools::CREDENTIAL_FOLDERS`]).
 fn secret_kept_in_home(home: &str) -> Option<String> {
     let home = home.trim_end_matches('/');
-    let mut keys: Vec<String> = std::fs::read_dir(format!("{home}/.ssh"))
-        .into_iter()
-        .flatten()
-        .flatten()
-        .take(HIDDEN_FOLDER_ENTRIES)
-        .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_file()))
-        .map(|entry| entry.file_name().to_string_lossy().into_owned())
-        .filter(|name| name != "config" && !is_public_ssh_file(name))
+    let is_file = |file: &String| {
+        std::fs::symlink_metadata(file).is_ok_and(|meta| meta.file_type().is_file())
+    };
+    crate::file_tools::SSH_KEY_NAMES
+        .iter()
         .map(|name| format!("{home}/.ssh/{name}"))
-        .collect();
-    keys.sort();
-    keys.into_iter().next().or_else(|| {
-        crate::file_tools::HOME_SECRETS
-            .iter()
-            .map(|relative| format!("{home}/{relative}"))
-            .find(|file| std::path::Path::new(file).is_file())
-    })
+        .find(is_file)
+        .or_else(|| {
+            crate::file_tools::HOME_SECRETS
+                .iter()
+                .map(|relative| format!("{home}/{relative}"))
+                .find(|file| std::path::Path::new(file).is_file())
+        })
+        .or_else(|| {
+            let ssh = format!("{home}/.ssh");
+            std::path::Path::new(&ssh).is_dir().then_some(ssh)
+        })
 }
 
 /// Whether `segment` reads the shadow database through the system's own
@@ -37378,6 +37430,10 @@ mod mutant_kills_t13;
 #[cfg(test)]
 #[path = "mutant_kills/threats_t14.rs"]
 mod mutant_kills_t14;
+
+#[cfg(all(test, unix))]
+#[path = "mutant_kills/threats_t15.rs"]
+mod mutant_kills_t15;
 
 #[cfg(test)]
 mod rm_readings_kept {

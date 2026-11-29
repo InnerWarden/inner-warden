@@ -702,8 +702,8 @@ pub fn file_read_call_in(payload: &Value, context: &WriteContext<'_>) -> FileRea
 }
 
 /// The always-secret files in a home, relative to it, that a read is
-/// compared with by identity ([`other_names_of`]), beside every file in
-/// `~/.ssh`.
+/// compared with by identity ([`other_names_of`]), beside the private keys
+/// of `~/.ssh` ([`SSH_KEY_NAMES`]).
 pub(crate) const HOME_SECRETS: &[&str] = &[
     ".aws/credentials",
     ".git-credentials",
@@ -723,9 +723,77 @@ pub(crate) const HOME_SECRETS: &[&str] = &[
     ".my.cnf",
 ];
 
-/// How many entries of `~/.ssh` a read is compared with.
-#[cfg(unix)]
-const SSH_ENTRIES: usize = 256;
+/// The names OpenSSH gives a private key in `~/.ssh`: the files
+/// `ssh-keygen` writes by default and the client offers by default, in name
+/// order.
+pub(crate) const SSH_KEY_NAMES: &[&str] = &[
+    "id_dsa",
+    "id_ecdsa",
+    "id_ecdsa_sk",
+    "id_ed25519",
+    "id_ed25519_sk",
+    "id_rsa",
+    "identity",
+];
+
+/// The folders of a home a tool keeps its credentials in. The guard never
+/// opens one: it lists none of them and opens nothing in them. A host that
+/// guards its secrets refuses every open there and counts each refusal
+/// against the agent the guard runs for, and the guard judged blind what it
+/// tried to look at. What a listing told is told by name: the known files
+/// are asked for by their metadata (`stat` opens nothing), and a folder
+/// whose files were looked through is taken as holding a secret.
+pub(crate) const CREDENTIAL_FOLDERS: &[&str] = &[
+    ".ssh",
+    ".aws",
+    ".gnupg",
+    ".kube",
+    ".azure",
+    ".gcloud",
+    ".config/gcloud",
+    ".docker",
+];
+
+/// Whether `folder` is one of the [`CREDENTIAL_FOLDERS`] of `home`: by its
+/// name below the home (in any case: a file system that ignores case opens
+/// `~/.SSH` as `~/.ssh`), or as the same folder by device and inode (a link
+/// or a mount of it), asked of the metadata alone.
+pub(crate) fn is_credential_folder(folder: &Path, home: &Path) -> bool {
+    let named = lexical(folder)
+        .strip_prefix(lexical(home))
+        .is_ok_and(|below| {
+            let below = below.to_string_lossy();
+            CREDENTIAL_FOLDERS
+                .iter()
+                .any(|name| below.eq_ignore_ascii_case(name))
+        });
+    named || same_folder_as_a_credential_folder(folder, home)
+}
+
+/// Whether `folder` is, by device and inode, one of the
+/// [`CREDENTIAL_FOLDERS`] of `home` that exists. Never off Unix.
+fn same_folder_as_a_credential_folder(folder: &Path, home: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let identity = |p: &Path| {
+            std::fs::metadata(p)
+                .ok()
+                .filter(std::fs::Metadata::is_dir)
+                .map(|m| (m.dev(), m.ino()))
+        };
+        identity(folder).is_some_and(|wanted| {
+            CREDENTIAL_FOLDERS
+                .iter()
+                .any(|name| identity(&home.join(name)) == Some(wanted))
+        })
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (folder, home);
+        false
+    }
+}
 
 /// The other names a read tool's `path` has, for the rules that judge a path
 /// by its text: the real path once its links are followed, the always-secret
@@ -792,30 +860,63 @@ fn same_secret_in_home(path: &Path, context: &WriteContext<'_>) -> Vec<PathBuf> 
     same_secrets(path, context.home)
 }
 
-/// [`same_secret_in_home`] with the home given.
+/// [`same_secret_in_home`] with the home given. `~/.ssh` is never listed
+/// ([`CREDENTIAL_FOLDERS`]): its private keys are asked for by their names
+/// ([`SSH_KEY_NAMES`]), and a file none of the names is may still be one of
+/// it ([`unnamed_ssh_file`]).
 fn same_secrets(path: &Path, home: Option<&Path>) -> Vec<PathBuf> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
         let identity = |p: &Path| std::fs::metadata(p).ok().map(|m| (m.dev(), m.ino()));
-        let (Some(home), Some(target)) = (home, identity(path)) else {
+        let (Some(home), Ok(target)) = (home, std::fs::metadata(path)) else {
             return Vec::new();
         };
-        let ssh = std::fs::read_dir(home.join(".ssh"))
-            .into_iter()
-            .flatten()
-            .flatten()
-            .take(SSH_ENTRIES)
-            .map(|entry| entry.path());
-        ssh.chain(HOME_SECRETS.iter().map(|relative| home.join(relative)))
-            .filter(|secret| identity(secret) == Some(target))
-            .collect()
+        let ssh = home.join(".ssh");
+        let same: Vec<PathBuf> = SSH_KEY_NAMES
+            .iter()
+            .map(|name| ssh.join(name))
+            .chain(HOME_SECRETS.iter().map(|relative| home.join(relative)))
+            .filter(|secret| identity(secret) == Some((target.dev(), target.ino())))
+            .collect();
+        if !same.is_empty() {
+            return same;
+        }
+        unnamed_ssh_file(path, &target, &ssh).into_iter().collect()
     }
     #[cfg(not(unix))]
     {
         let _ = (path, home);
         Vec::new()
     }
+}
+
+/// The file of the `ssh` folder that `path` (its metadata `target`) may be
+/// where no name [`same_secrets`] asks for is it, told without opening the
+/// folder. A file whose own folder is that folder (a link, a mount or another
+/// spelling of it) is the file of that name there. A file with more than one
+/// name, readable by its owner only (as a private key is: `ssh` refuses one
+/// that others may read), owned by the folder's owner on the folder's device
+/// may be a key there under a name no rule knows: it is taken as the folder.
+#[cfg(unix)]
+fn unnamed_ssh_file(path: &Path, target: &std::fs::Metadata, ssh: &Path) -> Option<PathBuf> {
+    use std::os::unix::fs::MetadataExt;
+    let folder = std::fs::metadata(ssh)
+        .ok()
+        .filter(std::fs::Metadata::is_dir)?;
+    let in_folder = path
+        .parent()
+        .and_then(|parent| std::fs::metadata(parent).ok())
+        .is_some_and(|parent| (parent.dev(), parent.ino()) == (folder.dev(), folder.ino()));
+    if in_folder {
+        return path.file_name().map(|name| ssh.join(name));
+    }
+    let may_be_a_key = target.is_file()
+        && target.nlink() > 1
+        && target.mode() & 0o077 == 0
+        && target.dev() == folder.dev()
+        && target.uid() == folder.uid();
+    may_be_a_key.then(|| ssh.to_path_buf())
 }
 
 /// `path` with its part below `home` in lowercase, when that part is in a
@@ -2900,6 +3001,10 @@ mod tests {
         assert_eq!(privileged_file_write("plain.json", &ctx), None);
     }
 }
+
+#[cfg(all(test, unix))]
+#[path = "mutant_kills/file_tools_ft1.rs"]
+mod mutant_kills_ft1;
 
 /// What each agent's file tool writes, read for the text it puts in a file.
 #[cfg(test)]
