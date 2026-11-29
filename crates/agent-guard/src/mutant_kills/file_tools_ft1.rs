@@ -22,6 +22,11 @@ fn locked_home(files: &[(&str, u32)]) -> (tempfile::TempDir, PathBuf, PathBuf) {
         std::fs::set_permissions(&file, std::fs::Permissions::from_mode(*mode)).expect("mode");
     }
     std::fs::set_permissions(&ssh, std::fs::Permissions::from_mode(0o300)).expect("lock");
+    assert!(
+        std::fs::read_dir(&ssh).is_err(),
+        "{} is still listed (as root a mode refuses nothing: run the tests as a user)",
+        ssh.display()
+    );
     let work = root_path.join("work");
     std::fs::create_dir_all(&work).expect("work");
     (root, home, work)
@@ -34,7 +39,7 @@ fn unlock(home: &Path) {
 
 #[test]
 fn a_hard_link_to_a_key_is_found_without_listing_its_folder() {
-    let (_root, home, work) = locked_home(&[
+    let (root, home, work) = locked_home(&[
         ("id_ed25519", 0o600),
         ("deploy_key", 0o600),
         ("config", 0o644),
@@ -74,11 +79,12 @@ fn a_hard_link_to_a_key_is_found_without_listing_its_folder() {
     std::fs::hard_link(&shared, work.join("shared2")).expect("second name");
     assert_eq!(same_secrets(&shared, Some(&home)), Vec::<PathBuf>::new());
     unlock(&home);
+    root.close().expect("an unlocked home comes off");
 }
 
 #[test]
 fn a_file_of_the_ssh_folder_by_another_spelling_is_that_file() {
-    let (_root, home, work) = locked_home(&[("deploy_key", 0o644)]);
+    let (root, home, work) = locked_home(&[("deploy_key", 0o644)]);
     let ssh = home.join(".ssh");
     let folder_link = work.join("s");
     std::os::unix::fs::symlink(&ssh, &folder_link).expect("folder link");
@@ -100,11 +106,12 @@ fn a_file_of_the_ssh_folder_by_another_spelling_is_that_file() {
         "{other:?}"
     );
     unlock(&home);
+    root.close().expect("an unlocked home comes off");
 }
 
 #[test]
 fn a_credential_folder_is_known_by_name_in_any_case_or_by_identity() {
-    let (_root, home, work) = locked_home(&[]);
+    let (root, home, work) = locked_home(&[]);
     let aws = home.join(".aws");
     std::fs::create_dir_all(&aws).expect("aws");
     for name in [
@@ -130,4 +137,5 @@ fn a_credential_folder_is_known_by_name_in_any_case_or_by_identity() {
         &home
     ));
     unlock(&home);
+    root.close().expect("an unlocked home comes off");
 }
