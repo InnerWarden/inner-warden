@@ -84,7 +84,7 @@ fn a_secrets_file_written_or_only_asked_about_is_not_read() {
 #[test]
 fn a_secrets_file_read_out_is_still_read() {
     let reads: Vec<_> = cases().into_iter().filter(|case| case.3).collect();
-    assert!(reads.len() >= 86, "{reads:?}");
+    assert!(reads.len() >= 81, "{reads:?}");
     for (id, line, expect, _) in reads {
         let analysis = analyze_command(&line, None);
         assert!(

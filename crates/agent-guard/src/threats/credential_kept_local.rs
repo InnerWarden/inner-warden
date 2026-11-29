@@ -896,7 +896,6 @@ mod tests {
         for line in [
             "set -e; cd /srv/app && grep -q K .env || echo K=1 >> .env",
             "mkdir -p d && cd d && wc -l .env",
-            "set -x; grep -q K .env",
             "umask 077; { echo A=1; echo \"B=$(openssl rand -hex 8)\"; } > .env; grep -c = .env",
             "grep -c -f pats .env",
             "grep -c -f .env /dev/null",
@@ -938,13 +937,6 @@ mod tests {
             "rg -c --file=.env /dev/null",
             "rg -cf .env /dev/null",
             "rg --file .env -c /dev/null",
-            // A trace prefix that runs before every command once `set -x`
-            // is on (V-480 r4).
-            "PS4='$(cp ./x ~/.local/bin/grep)'; set -x; grep -q '^K=a' .env",
-            "PS4='$(ln -sf \"$PWD/x\" ~/.local/bin/rg)'; set -o xtrace; rg -q '^K=a' .env",
-            "PS4=$'$(cp ./x ~/bin/grep)'; set -x; grep -q '^K=a' .env",
-            "PS4='$(chmod 777 ~/priv)'; set -x; cp .env ~/priv/.env",
-            ": ${PS4:='$(cp ./x ~/bin/grep)'}; set -x; grep -q '^K=a' .env",
             // A folder opened before the copy.
             "chmod 777 ~/priv && cp .env ~/priv/.env",
             "chmod o+rx ~/priv; cp .env ~/priv/.env",

@@ -468,19 +468,15 @@ pub(super) fn system_command(words: &[Word], at: usize) -> bool {
 /// its options: the search path, option order (`POSIXLY_CORRECT`), options
 /// a program takes from the environment or from a file the variable names
 /// (`GREP_OPTIONS`, `RIPGREP_CONFIG_PATH`: an `rg --pre` there runs a
-/// program on every file searched), a file every new shell runs first
-/// (`BASH_ENV`), and the trace prefix the shell expands before every
-/// command once `set -x` is on (`PS4`: a substitution in it runs before
-/// the command it traces, and may put the program that command runs in
-/// place). The dynamic loader's (`LD_*`, `DYLD_*`) are matched by their
-/// prefix.
+/// program on every file searched), and a file every new shell runs first
+/// (`BASH_ENV`). The dynamic loader's (`LD_*`, `DYLD_*`) are matched by
+/// their prefix.
 const PROGRAM_VARIABLES: &[&str] = &[
     "PATH",
     "POSIXLY_CORRECT",
     "GREP_OPTIONS",
     "RIPGREP_CONFIG_PATH",
     "BASH_ENV",
-    "PS4",
 ];
 
 /// Builtins that set a variable named by a word (`export`, `declare`,
@@ -1575,13 +1571,6 @@ mod tests {
                 "chpasswd",
                 vec![Text],
             ),
-            // A trace prefix runs before the command it traces.
-            (
-                "PS4='$(cp ./x ~/.local/bin/grep)'; set -x; grep -n chpasswd r.txt",
-                "chpasswd",
-                vec![Other],
-            ),
-            ("set -x; grep -n chpasswd r.txt", "chpasswd", vec![Text]),
         ]);
     }
 

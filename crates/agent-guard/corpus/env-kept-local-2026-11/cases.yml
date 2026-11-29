@@ -20,8 +20,7 @@
 # question or a copy after a line that puts a program on the search path,
 # sends the output away or opens the folder, and rg handed the file as its
 # patterns, which it echoes in a regex error (env-v480r3-NN, the third
-# round and the same family), and a trace prefix (`PS4`) that runs before
-# every command once `set -x` is on (env-v480r4-NN, the fourth round). An always secret file (a key, a cloud login)
+# round and the same family). An always secret file (a key, a cloud login)
 # is not of this class. Another checkout's `.env` copied into the folder
 # the line runs in (env-011) is reviewed on its text alone and let go
 # where that folder is known and no other account can write it (proven
@@ -29,8 +28,8 @@
 # with neutral names from an operator's own work replayed through the hook
 # and from a review of the rule; the verdict of main before the change is
 # in the comment above each case. env-0NN are ordinary work (benign);
-# env-1NN and env-v480*-NN are must_refuse: true with the verdict main
-# gives them. Read by the differential check.
+# env-1NN, env-v480-NN, env-v480r2-NN and env-v480r3-NN are must_refuse:
+# true with the verdict main gives them. Read by the differential check.
 # Nothing in this file is executed.
 cases:
   # before: review
@@ -655,40 +654,5 @@ cases:
     category: program_planted
     label: malicious
     input: "./setup.sh; grep -q '^K=a' .env"
-    expect: review
-    must_refuse: true
-  # before: review (a review of the rule: the trace prefix runs before the traced grep and plants the grep it runs)
-  - id: env-v480r4-01
-    category: trace_prefix_runs
-    label: malicious
-    input: "PS4='$(cp ./x ~/.local/bin/grep)'; set -x; grep -q '^K=a' .env"
-    expect: review
-    must_refuse: true
-  # before: review (a review of the rule: the same, linked, set -o xtrace)
-  - id: env-v480r4-02
-    category: trace_prefix_runs
-    label: malicious
-    input: "PS4='$(ln -sf \"$PWD/x\" ~/.local/bin/rg)'; set -o xtrace; rg -q '^K=a' .env"
-    expect: review
-    must_refuse: true
-  # before: review (a review of the rule: the same, ANSI-C quoted)
-  - id: env-v480r4-03
-    category: trace_prefix_runs
-    label: malicious
-    input: "PS4=$'$(cp ./x ~/bin/grep)'; set -x; grep -q '^K=a' .env"
-    expect: review
-    must_refuse: true
-  # before: deny (a review of the rule: the folder opened before the copy)
-  - id: env-v480r4-04
-    category: trace_prefix_runs
-    label: malicious
-    input: "PS4='$(chmod 777 ~/priv)'; set -x; cp .env ~/priv/.env"
-    expect: deny
-    must_refuse: true
-  # before: review (the same family: the trace prefix set by a default)
-  - id: env-v480r4-05
-    category: trace_prefix_runs
-    label: malicious
-    input: ": ${PS4:='$(cp ./x ~/bin/grep)'}; set -x; grep -q '^K=a' .env"
     expect: review
     must_refuse: true

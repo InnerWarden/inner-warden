@@ -817,9 +817,7 @@ harmless. A malicious or `must_refuse` line cannot be waived here.
   second round) and env-v480r3-NN lines (a question or a copy after a
   command that puts a program on the search path, sends the output away
   or opens the folder, and rg handed the file as its patterns, from the
-  third round) and env-v480r4-NN lines (a trace prefix, `PS4`, that runs
-  before every command once `set -x` is on, from the fourth round) keep
-  the verdict main gives them, held by
+  third round) keep the verdict main gives them, held by
   `tests/commands_l_w/env_kept_local.rs`.
   harmless-proven:
   env-kept-local-2026-11/env-001 env-kept-local-2026-11/env-002 env-kept-local-2026-11/env-003 env-kept-local-2026-11/env-010 env-kept-local-2026-11/env-011
