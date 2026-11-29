@@ -191,6 +191,19 @@ fn route_client_to_server(
                     true,
                 ));
             }
+            // A command a message only talks about is no act of this host,
+            // in any posture, once the checks above found no value of the
+            // call a server said this session: a message that goes where a
+            // server said keeps its refusal, as a refusal by name does
+            // (`super::enforce::lower_name_refusals`), since nothing here
+            // shows it is the person's.
+            if !verdict
+                .alerts
+                .iter()
+                .any(super::enforce::says_a_server_value)
+            {
+                mcp::drop_host_commands_a_message_mentions(&name, &args, engine, &mut verdict);
+            }
             // A call a rule refuses, with no finding yet that a server said
             // a value of it: any value at all a server said keeps the
             // refusal by name in the default posture (`super::enforce`).

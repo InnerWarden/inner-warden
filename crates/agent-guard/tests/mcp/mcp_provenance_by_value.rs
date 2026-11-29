@@ -726,8 +726,11 @@ fn a_link_sent_in_a_message_is_a_review() {
 
 /// A rule that matches only in the text a message carries to a person (a
 /// time read as an `at` job) is a warning in the default posture, as a
-/// match on the tool's name is; the strict posture keeps it. The same words
-/// as a command a tool runs stay refused in both.
+/// match on the tool's name is. A rule whose every condition is a command
+/// a host runs (ATR-2026-064) is a warning there in the strict posture too:
+/// a message that mentions a command runs nothing
+/// (`mcp::drop_host_commands_a_message_mentions`). The same words as a
+/// command a tool runs stay refused in both.
 ///
 /// FAILS ON REVERT of `without_message_text` in `lower_name_refusals`.
 #[test]
@@ -754,7 +757,7 @@ fn a_rule_that_matches_only_a_message_text_is_a_warning_by_default() {
             d.verdict.alerts
         );
         let (d, forwarded) = s.call_in(ProxyMode::Strict, tool_name, args);
-        assert!(!forwarded, "{tool_name}: {:?}", d.verdict.alerts);
+        assert!(forwarded, "{tool_name}: {:?}", d.verdict.alerts);
     }
     let mut s = Session::new();
     let (d, forwarded) = s.call_in(

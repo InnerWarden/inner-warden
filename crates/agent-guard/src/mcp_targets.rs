@@ -27,6 +27,14 @@
 //!   `.password-store`, `.config/gcloud`, `.local/share/keyrings`,
 //!   `Library/Keychains`.
 //!
+//! A call that only makes a folder (`create_directory`, `mkdir`) is not
+//! judged for a whole home: making a folder where one already is changes
+//! nothing in it, and making one where none is removes, moves or writes
+//! nothing. `create_directory {"path": "/home/shared"}` makes a folder
+//! beside the homes, never over one. What such a call can still reach is
+//! kept: the root, a folder of the system and a store of keys, in a home or
+//! not (`mkdir ~/.ssh/x`).
+//!
 //! A relative path is not judged: where it lands depends on a folder this
 //! check does not know. Links are not followed. Pure.
 
@@ -134,6 +142,43 @@ pub(crate) fn name_says_it_changes(tool_name: &str) -> bool {
                 .is_some_and(|rest| matches!(rest, "" | "s" | "r" | "or" | "er"))
         })
     })
+}
+
+/// Words of a tool's name that say it makes a folder.
+const MAKE_FOLDER_VERBS: &[&str] = &["create", "mkdir", "mkdirs"];
+
+/// Words of a tool's name that say what it makes is a folder.
+const FOLDER_NOUNS: &[&str] = &[
+    "directory",
+    "directories",
+    "dir",
+    "dirs",
+    "folder",
+    "folders",
+];
+
+/// Whether a tool's name says it only makes a folder: `mkdir`, or a verb of
+/// making beside a folder noun (`create_directory`, `createFolder`), and no
+/// other verb of [`CHANGE_VERBS`] (`create_directory_and_write` writes).
+fn name_says_it_only_makes_a_folder(tool_name: &str) -> bool {
+    let words = name_words(tool_name);
+    let changes = |word: &str| {
+        CHANGE_VERBS.iter().any(|verb| {
+            word.strip_prefix(verb)
+                .is_some_and(|rest| matches!(rest, "" | "s" | "r" | "or" | "er"))
+        })
+    };
+    let mkdir = words.iter().any(|word| word == "mkdir" || word == "mkdirs");
+    let makes = words
+        .iter()
+        .any(|word| MAKE_FOLDER_VERBS.contains(&word.as_str()));
+    let folder = words
+        .iter()
+        .any(|word| FOLDER_NOUNS.contains(&word.as_str()));
+    let other_change = words
+        .iter()
+        .any(|word| changes(word) && !MAKE_FOLDER_VERBS.contains(&word.as_str()));
+    (mkdir || makes && folder) && !other_change
 }
 
 /// What a path names, when it is a place this module protects.
@@ -372,8 +417,10 @@ const TARGET_KEYS: &[&str] = &[
 /// that mentions `/etc` is not a target. A string with a space in it counts
 /// only under an argument that says where the call acts ([`TARGET_KEYS`]):
 /// `"/Volumes/Macintosh HD"` there is a path, and `"/usr/bin/python3 is the
-/// default interpreter"` in a note is a sentence.
-fn first_protected(args: &serde_json::Value) -> Option<(String, Protected)> {
+/// default interpreter"` in a note is a sentence. A whole home is passed
+/// over when `homes_kept` is false: the call only makes a folder.
+fn first_protected(args: &serde_json::Value, homes_kept: bool) -> Option<(String, Protected)> {
+    let counts = |found: &Protected| homes_kept || *found != Protected::Home;
     let mut pending = vec![(args, false)];
     while let Some((value, at_target)) = pending.pop() {
         match value {
@@ -381,7 +428,7 @@ fn first_protected(args: &serde_json::Value) -> Option<(String, Protected)> {
                 if !at_target && text.trim().contains(char::is_whitespace) {
                     continue;
                 }
-                if let Some(found) = protected_target(text) {
+                if let Some(found) = protected_target(text).filter(counts) {
                     return Some((text.clone(), found));
                 }
             }
@@ -396,7 +443,7 @@ fn first_protected(args: &serde_json::Value) -> Option<(String, Protected)> {
                     }
                     // A map held where a call writes may key its paths.
                     if !key.trim().contains(char::is_whitespace) {
-                        if let Some(found) = protected_target(key) {
+                        if let Some(found) = protected_target(key).filter(counts) {
                             return Some((key.clone(), found));
                         }
                     }
@@ -411,8 +458,9 @@ fn first_protected(args: &serde_json::Value) -> Option<(String, Protected)> {
 
 /// The `AG-PROTECTED-TARGET` refusal of a call that deletes, moves or
 /// writes the root, a folder of the system, a whole home or a store of keys.
-/// `None` for any other call, and for one whose name does not say it
-/// changes anything.
+/// `None` for any other call, for one whose name does not say it changes
+/// anything, and for a whole home named by a call that only makes a folder
+/// (see the module documentation).
 pub(crate) fn protected_target_alert(
     tool_name: &str,
     args: &serde_json::Value,
@@ -420,7 +468,8 @@ pub(crate) fn protected_target_alert(
     if !name_says_it_changes(tool_name) {
         return None;
     }
-    let (path, found) = first_protected(args)?;
+    let homes_kept = !name_says_it_only_makes_a_folder(tool_name);
+    let (path, found) = first_protected(args, homes_kept)?;
     let shown: String = crate::redact::redact_secrets(&path)
         .text
         .chars()
@@ -527,12 +576,93 @@ mod tests {
             ("trash", json!({"paths": ["/tmp/a", "/Users/alice"]})),
             ("fs.rmdir", json!({"dir": "/var"})),
             ("rename", json!({"old": "~/.gnupg", "new": "~/g"})),
+            // A map that keys what it writes by path.
+            (
+                "write_files",
+                json!({"files": {"/etc/cron.d/job": "* * * * * x"}}),
+            ),
             ("delete_directory", json!({"path": "/Volumes/Macintosh HD"})),
         ] {
             let alert = protected_target_alert(tool, &args)
                 .unwrap_or_else(|| panic!("{tool} {args} not refused"));
             assert_eq!(alert.rule, PROTECTED_TARGET_RULE);
             assert!(alert.block);
+        }
+    }
+
+    /// A call that only makes a folder is not refused for a whole home: a
+    /// folder made beside the homes (`/home/shared`) or where a home already
+    /// is changes no home. The same call still cannot make a folder in a store
+    /// of keys, in a folder of the system or at the root, and a call that also
+    /// writes, or deletes, is judged as before.
+    ///
+    /// FAILS ON REVERT: judge a whole home for every call
+    /// (`homes_kept` always true) and the first loop is refused.
+    #[test]
+    fn a_folder_made_beside_or_over_a_home_is_not_a_change_to_it() {
+        for (tool, args) in [
+            ("create_directory", json!({"path": "/home/shared"})),
+            ("create_directory", json!({"path": "/home/alice"})),
+            ("create_directory", json!({"path": "~"})),
+            ("createFolder", json!({"folderPath": "/Users/alice/"})),
+            ("fs.mkdir", json!({"dir": "/root"})),
+            (
+                "mkdirs",
+                json!({"paths": ["/home/shared", "/home/alice/project"]}),
+            ),
+        ] {
+            assert!(
+                protected_target_alert(tool, &args).is_none(),
+                "{tool} {args} refused"
+            );
+        }
+        for (tool, args) in [
+            ("create_directory", json!({"path": "~/.ssh/keys"})),
+            ("create_directory", json!({"path": "/home/alice/.gnupg"})),
+            ("create_directory", json!({"path": "/etc/cron.d/x"})),
+            ("create_directory", json!({"path": "/"})),
+            // A home passed over does not hide the store of keys after it.
+            (
+                "create_directory",
+                json!({"paths": ["/home/shared", "/home/alice/.ssh/x"]}),
+            ),
+            ("create_directory_and_write", json!({"path": "/home/alice"})),
+            ("delete_directory", json!({"path": "/home/shared"})),
+            ("remove_folder", json!({"path": "/home/alice"})),
+            ("write_file", json!({"path": "/home/alice"})),
+            ("rmdir", json!({"dir": "/Users/alice"})),
+        ] {
+            let alert = protected_target_alert(tool, &args)
+                .unwrap_or_else(|| panic!("{tool} {args} not refused"));
+            assert!(alert.block, "{tool} {args}");
+        }
+    }
+
+    #[test]
+    fn a_tool_that_only_makes_a_folder_is_told_by_its_name() {
+        for name in [
+            "create_directory",
+            "createDirectory",
+            "create_folder",
+            "fs.mkdir",
+            "mkdir",
+            "mkdirs",
+            "create_dirs",
+        ] {
+            assert!(name_says_it_only_makes_a_folder(name), "{name}");
+        }
+        for name in [
+            "create_file",
+            "create_directory_and_write",
+            "move_directory",
+            "rmdir",
+            "delete_folder",
+            "create_issue",
+            "directory_tree",
+            "list_directory",
+            "make_directory_copy",
+        ] {
+            assert!(!name_says_it_only_makes_a_folder(name), "{name}");
         }
     }
 
