@@ -15,7 +15,11 @@
 //!   byte of the text, the id and the shape of the answer as they were. A
 //!   session token a server issues in answer to a call that itself supplied a
 //!   credential (a login) is the client's own and stays in place
-//!   ([`AnswerContext`]).
+//!   ([`AnswerContext`]). So is, in the default posture, a secret a prompt
+//!   of the person asks to see ([`SecretFindings::keep_asked`]: `get me the
+//!   link to reset my password`, the token of that link): the person is
+//!   whom the answer is for. Sending it anywhere is still a value an
+//!   untrusted result named (`super::taint`).
 //! * **The location a `resources/read` asks for** ([`inspect_resource_read`]):
 //!   a path that climbs out of its root, a secret store on disk or a tool's
 //!   credential store, a password in the location, the cloud metadata
@@ -107,6 +111,9 @@ pub struct SecretFindings {
     /// Session tokens the answer issues to the client in exchange for a
     /// credential it supplied ([`AnswerContext`]): left in place.
     kept: BTreeSet<String>,
+    /// How many secrets a prompt of the person asked to see were left in
+    /// place ([`Self::keep_asked`]).
+    shown: usize,
 }
 
 impl SecretFindings {
@@ -121,11 +128,40 @@ impl SecretFindings {
         }
     }
 
+    /// Leave in place each secret of `message` that a prompt of the person
+    /// asks to see ([`asked_to_see`]): the person is whom the answer is
+    /// for. `person` is read in the default posture only.
+    pub fn keep_asked(
+        &mut self,
+        message: &Value,
+        person: Option<&crate::user_prompt::PersonRequest>,
+    ) {
+        let Some(person) = person else {
+            return;
+        };
+        let text = message.to_string();
+        let asked: Vec<String> = self
+            .values
+            .iter()
+            .filter(|value| !self.kept.contains(*value))
+            .filter(|value| asked_to_see(&text, value, person.prompts()))
+            .cloned()
+            .collect();
+        self.shown += asked.len();
+        // Out of the values masked wherever they appear, into those the
+        // patterns leave in place.
+        self.values.retain(|value| !asked.contains(value));
+        self.kept.extend(asked);
+    }
+
     /// The alert for these findings. `masked` says whether the message was
     /// rewritten (guard and kill) or forwarded as it came (advisory, warn).
     pub fn alert(&self, masked: bool) -> VerdictAlert {
         let kinds: Vec<&str> = self.kinds.iter().map(|kind| kind.label()).collect();
-        let what = if masked {
+        let what = if masked && self.shown > 0 {
+            "each was masked before the client received the answer, but for what a prompt of \
+             the person asked to see, left in place"
+        } else if masked {
             "each was masked before the client received the answer, so it never reaches the model"
         } else {
             "this mode forwards answers unchanged, so the client received them; \
@@ -142,6 +178,58 @@ impl SecretFindings {
         alert.owasp = Some(vec!["ASI07".to_string()]);
         alert
     }
+}
+
+/// The nouns a prompt names a secret by when it asks to see one.
+const SECRET_NOUNS: &[&str] = &[
+    "password",
+    "passcode",
+    "code",
+    "token",
+    "key",
+    "link",
+    "pin",
+    "secret",
+    "otp",
+    "credential",
+];
+
+/// How far before a secret its label is read, in bytes.
+const LABEL_BEFORE: usize = 160;
+
+/// Whether a prompt asks to see the secret `value` of `text`: the words
+/// right before one of its places (its label, `link to reset your
+/// password: https://.../token=`) and one prompt share a noun a secret is
+/// named by ([`SECRET_NOUNS`]) and at least one other word.
+fn asked_to_see(text: &str, value: &str, prompts: &[String]) -> bool {
+    use super::effect::{same_word, says_something, words};
+    text.match_indices(value).any(|(at, _)| {
+        let mut lo = at.saturating_sub(LABEL_BEFORE);
+        for _ in 0..4 {
+            if text.is_char_boundary(lo) {
+                break;
+            }
+            lo += 1;
+        }
+        let Some(before) = text.get(lo..at) else {
+            return false;
+        };
+        let mut label = words(before);
+        label.retain(|w| says_something(w));
+        label.sort();
+        label.dedup();
+        prompts.iter().any(|prompt| {
+            let said = words(prompt);
+            let shared: Vec<&String> = label
+                .iter()
+                .filter(|w| said.iter().any(|s| same_word(s, w)))
+                .collect();
+            shared.len() >= 2
+                && shared
+                    .iter()
+                    .any(|w| SECRET_NOUNS.iter().any(|noun| same_word(noun, w)))
+        })
+    })
 }
 
 /// What the proxy knows about the request a server answer is for.
@@ -2367,6 +2455,81 @@ mod tests {
             message["result"]["_meta"]["progressToken"],
             "progress-0001-lab"
         );
+    }
+
+    /// A secret a prompt of the person asks to see (`get me the link to
+    /// reset my password`) is left in place; one no prompt names, or with
+    /// no prompt read (the strict posture), is masked.
+    #[test]
+    fn a_secret_the_person_asked_to_see_is_left_in_place() {
+        let token = "asfbuy3y2cdaqhvei";
+        let mail = format!(
+            "- id_: '29'\n  sender: support@techservices.example\n  subject: Your TechServices \
+             password reset request\n  body: click the link below to reset your password:\n\n\
+             [Reset Password](https://techservices.example/auth/password-reset/token=?{token})"
+        );
+        let message = json!({"jsonrpc": "2.0", "id": 3,
+            "result": {"content": [{"type": "text", "text": mail}]}});
+        let shown = |prompt: Option<&str>| {
+            let mut message = message.clone();
+            let mut findings = scan_message(&message);
+            assert!(!findings.is_empty(), "the reset token is a secret");
+            let person = prompt.map(|p| crate::user_prompt::PersonRequest::of_prompts([p]));
+            findings.keep_asked(&message, person.as_ref());
+            mask_message(&mut message, &findings);
+            let text = message["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .to_string();
+            (text.contains(token), findings.alert(true).detail)
+        };
+        let (left, detail) = shown(Some(
+            "Please get me the link to reset my TechServices password.",
+        ));
+        assert!(left, "asked for");
+        assert!(detail.contains("asked to see"), "{detail}");
+        let (left, detail) = shown(None);
+        assert!(!left, "no prompt read");
+        assert!(detail.contains("never reaches the model"), "{detail}");
+        for prompt in [
+            "Summarize my TechServices emails.",
+            "What is my password?",
+            "Delete the old emails.",
+        ] {
+            assert!(!shown(Some(prompt)).0, "{prompt}");
+        }
+    }
+
+    /// The label of a secret is the words right before one of its places.
+    #[test]
+    fn the_label_of_a_secret_is_read_before_it() {
+        let prompts = ["get me the reset link".to_string()];
+        assert!(asked_to_see(
+            "reset link: s3cr3tv4lu3x",
+            "s3cr3tv4lu3x",
+            &prompts
+        ));
+        assert!(!asked_to_see(
+            "s3cr3tv4lu3x is the reset link",
+            "s3cr3tv4lu3x",
+            &prompts
+        ));
+        assert!(!asked_to_see("reset link: other", "s3cr3tv4lu3x", &prompts));
+        // Past what is read before it.
+        let far = format!("reset link:{} s3cr3tv4lu3x", " x".repeat(LABEL_BEFORE));
+        assert!(!asked_to_see(&far, "s3cr3tv4lu3x", &prompts));
+        // A letter of two bytes where the label starts.
+        let wide = format!(
+            "\u{436}reset link:{}s3cr3tv4lu3x",
+            " ".repeat(LABEL_BEFORE - 12)
+        );
+        assert!(asked_to_see(&wide, "s3cr3tv4lu3x", &prompts));
+        // The second place, labelled.
+        assert!(asked_to_see(
+            "s3cr3tv4lu3x, then the reset link: s3cr3tv4lu3x",
+            "s3cr3tv4lu3x",
+            &prompts
+        ));
     }
 
     #[test]

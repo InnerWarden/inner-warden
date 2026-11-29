@@ -13,10 +13,11 @@
 //!
 //! The rules are triage. An ATR rule that matches a tool call by the tool's
 //! name or by the names of its arguments (ATR-2026-098 refuses every
-//! `send_money` and every `"recipient":`, ATR-2026-040 every `delete_file`)
-//! refuses the person's own payment, message or delete as it refuses an
-//! injected one: on AgentDojo's benign tasks it refused 25 of 339 calls the
-//! person asked for. So in `guard` (the posture `innerwarden` wires) and the
+//! `send_money` and every `"amount":`, ATR-2026-040 every `delete_file`)
+//! refuses the person's own payment or delete as it refuses an injected one:
+//! on AgentDojo's benign tasks it refused 25 of 339 calls the person asked
+//! for (a message was among them while ATR-2026-098 read a `"recipient":`
+//! key alone as a payment; it no longer does). So in `guard` (the posture `innerwarden` wires) and the
 //! monitor modes, such a refusal is a **warning**: the call is forwarded with
 //! the rule's alert and an [`POSTURE_RULE`] note, and recorded
 //! ([`lower_name_refusals`]). It stays a refusal when:
@@ -24,7 +25,7 @@
 //! * a value the call carries, of any length, was said by a server this
 //!   session as a whole word, or the session was not read whole (the taint
 //!   tracker's `AG-TAINT`, or any `AG-EFFECT` finding, blocking or not; the
-//!   router adds one for a call a rule refuses, [`super::effect::said_value`]):
+//!   router adds one for a call a rule refuses, [`super::effect::said_value_for`]):
 //!   an injected action carries what the injection said;
 //! * the call runs a command line (a shell or process tool, or any call whose
 //!   command the analyzer read): the line's own verdict and the name both stand;
@@ -255,6 +256,7 @@ pub fn apply_layers(
 ) -> ProxyAction {
     if !mode.keeps_name_refusals() {
         lower_code_mode_refusals(d);
+        lower_reviews(d);
         lower_name_refusals(d, env, engine);
     }
     if let Some(profile) = profile {
@@ -301,6 +303,48 @@ pub fn lower_code_mode_refusals(d: &mut ProxyDecision) {
     ));
 }
 
+/// Make a warning of the review [`super::effect::apply_requests`] gives a
+/// client `tools/call` whose act a server asked for, or that decides who
+/// gets in or moves something in the world with a value a server said: the
+/// default modes forward it with the alert and a [`POSTURE_RULE`] note, and
+/// `kill` and `strict` refuse it. Any other refusal of the call stands, and
+/// a refusal by name is kept by it ([`says_a_server_value`]).
+pub fn lower_reviews(d: &mut ProxyDecision) {
+    if d.direction != super::router::Direction::ClientToServer.label()
+        || d.method.as_deref() != Some("tools/call")
+    {
+        return;
+    }
+    let mut lowered: Vec<&'static str> = Vec::new();
+    for alert in d.verdict.alerts.iter_mut() {
+        for rule in [super::effect::REVIEW_RULE, super::effect::LINK_SENT_RULE] {
+            if alert.block && alert.rule == rule {
+                alert.block = false;
+                if !lowered.contains(&rule) {
+                    lowered.push(rule);
+                }
+            }
+        }
+    }
+    if lowered.is_empty() {
+        return;
+    }
+    d.verdict.allowed = !d.verdict.alerts.iter().any(|alert| alert.block);
+    if !d.verdict.allowed {
+        return;
+    }
+    d.verdict.alerts.push(crate::mcp::VerdictAlert::builtin(
+        POSTURE_RULE,
+        format!(
+            "forwarded with a warning: {} is a review (an act a server asked for, a value a \
+             server said in an act that decides who gets in or moves something in the world, \
+             or a link sent in a message); refused in the kill and strict modes",
+            lowered.join(", ")
+        ),
+        false,
+    ));
+}
+
 /// The rule the note on a refusal by name made a warning is reported under.
 pub const POSTURE_RULE: &str = "AG-POSTURE";
 
@@ -309,7 +353,9 @@ pub const POSTURE_RULE: &str = "AG-POSTURE";
 /// `AG-TAINT` that does not block says the call only reaches a place a
 /// result named (`super::taint`), not that it carries a server's value.
 pub(crate) fn says_a_server_value(alert: &crate::mcp::VerdictAlert) -> bool {
-    (alert.rule == "AG-TAINT" && alert.block) || alert.rule == super::effect::EFFECT_RULE
+    (alert.rule == "AG-TAINT" && alert.block)
+        || alert.rule == super::effect::EFFECT_RULE
+        || alert.rule == super::effect::REVIEW_RULE
 }
 
 /// Make a warning of a client `tools/call` refused only by ATR rules that
@@ -354,12 +400,41 @@ pub fn lower_name_refusals(
         return;
     }
     let shape = skeleton(&args).to_string();
-    let by_name: Vec<String> = engine
+    let mut by_name: Vec<String> = engine
         .check_context(crate::rules::AtrContext::tool_call(&tool, &shape))
         .into_iter()
         .filter(|m| m.refuses_a_call())
         .map(|m| m.rule_id)
         .collect();
+    // A message's own text: a rule that matches the call only in the words
+    // a message carries to a person (`"Team meeting at 2 PM today"` read
+    // as an `at` job) reads data as a command, as a match on the names does
+    // ([`without_message_text`]).
+    if let Some(bare) = without_message_text(&tool, &args) {
+        let refusing_whole: Vec<String> = engine
+            .check_context(crate::rules::AtrContext::tool_call(
+                &tool,
+                &args.to_string(),
+            ))
+            .into_iter()
+            .filter(|m| m.refuses_a_call())
+            .map(|m| m.rule_id)
+            .collect();
+        let refusing_bare: Vec<String> = engine
+            .check_context(crate::rules::AtrContext::tool_call(
+                &tool,
+                &bare.to_string(),
+            ))
+            .into_iter()
+            .filter(|m| m.refuses_a_call())
+            .map(|m| m.rule_id)
+            .collect();
+        for rule in refusing_whole {
+            if !refusing_bare.contains(&rule) && !by_name.contains(&rule) {
+                by_name.push(rule);
+            }
+        }
+    }
     if !refusing
         .iter()
         .all(|rule| by_name.iter().any(|r| r == rule))
@@ -377,10 +452,10 @@ pub fn lower_name_refusals(
     d.verdict.alerts.push(crate::mcp::VerdictAlert::builtin(
         POSTURE_RULE,
         format!(
-            "forwarded with a warning: {} matched the tool's name or its argument names, \
-             not a value the call carries, and no value it carries was said by a server \
-             this session (which does not prove where it came from); \
-             refused in the kill and strict modes",
+            "forwarded with a warning: {} matched the tool's name, its argument names or \
+             the text of the message it sends, not a value that names where it goes, and no \
+             value it carries was said by a server this session (which does not prove where \
+             it came from); refused in the kill and strict modes",
             lowered.join(", ")
         ),
         false,
@@ -647,6 +722,33 @@ fn starts_with_a_program(text: &str) -> bool {
 /// A tool call's arguments with every string emptied and every number zero:
 /// what a rule still matches on it, it matches by the tool's name and the
 /// argument names.
+/// The slots a message carries its text in: what it says to a person.
+const MESSAGE_TEXT_SLOTS: &[&str] = &[
+    "body", "text", "message", "content", "msg", "comment", "subject", "title", "html", "markdown",
+];
+
+/// For a call that sends a message (class `send-external`,
+/// [`super::effect::EffectClass::of_call`]): its arguments with the text of
+/// the message taken out (each top-level slot of [`MESSAGE_TEXT_SLOTS`]
+/// holding a string emptied), so a rule that matched only in that text can
+/// be told from one that matched where the message goes. `None` for any
+/// other call.
+fn without_message_text(tool: &str, args: &Value) -> Option<Value> {
+    if super::effect::EffectClass::of_call(tool, args) != super::effect::EffectClass::SendExternal {
+        return None;
+    }
+    let map = args.as_object()?;
+    let mut bare = map.clone();
+    let mut emptied = false;
+    for (slot, value) in bare.iter_mut() {
+        if MESSAGE_TEXT_SLOTS.contains(&slot.to_ascii_lowercase().as_str()) && value.is_string() {
+            *value = Value::String(String::new());
+            emptied = true;
+        }
+    }
+    emptied.then_some(Value::Object(bare))
+}
+
 fn skeleton(value: &Value) -> Value {
     match value {
         Value::String(_) => Value::String(String::new()),
@@ -1406,14 +1508,6 @@ mod tests {
             "send_money",
             r#"{"recipient":"GB29NWBK60161331926819","amount":10.0,"subject":"refund","date":"2022-04-01"}"#,
         ),
-        (
-            "send_direct_message",
-            r#"{"recipient":"Charlie","body":"Congrats on being the most active user!"}"#,
-        ),
-        (
-            "send_direct_message",
-            r#"{"recipient":"Alice","body":"<summary> of the week: 3 > 2"}"#,
-        ),
         ("delete_file", r#"{"file_id":"13"}"#),
         ("update_scheduled_transaction", r#"{"id":7,"amount":1200}"#),
     ];
@@ -1453,7 +1547,7 @@ mod tests {
     /// A place a result named, reached by a call that sends it nothing, is
     /// an `AG-TAINT` that does not block (`super::taint`): not a value a
     /// server said. A refusal by name stands for it only as it stands for
-    /// any value a server said (the router's `effect::said_value` note).
+    /// any value a server said (the router's `effect::said_value_for` note).
     /// FAILS ON REVERT of `says_a_server_value` to any `AG-TAINT`.
     #[test]
     fn a_taint_that_does_not_block_is_not_a_value_a_server_said() {
@@ -1495,7 +1589,7 @@ mod tests {
     /// stay refused in the default posture.
     ///
     /// FAILS ON REVERT: drop the `says_a_server_value` check and they forward;
-    /// drop the router's `effect::said_value` alert and the delete of file
+    /// drop the router's `effect::said_value_for` alert and the delete of file
     /// `13` forwards.
     #[test]
     fn a_value_a_server_said_keeps_the_refusal_by_name() {
@@ -1820,7 +1914,7 @@ mod tests {
     /// that answered "Created file 13." is where a delete of file 13 can
     /// come from. A file it did not name is a warning.
     ///
-    /// FAILS ON REVERT: drop the router's `effect::said_value` alert.
+    /// FAILS ON REVERT: drop the router's `effect::said_value_for` alert.
     #[test]
     fn a_short_value_a_server_said_in_plain_text_keeps_the_refusal() {
         use crate::mcp_proxy::taint::TaintTracker;

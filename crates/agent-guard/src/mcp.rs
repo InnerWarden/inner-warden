@@ -130,6 +130,10 @@ pub(crate) fn inspect_declared_tool_call(
         verdict.allowed = false;
         verdict.alerts.push(alert);
     }
+    if let Some(alert) = crate::mcp_proxy::effect::link_sent_alert(tool_name, args) {
+        verdict.allowed = false;
+        verdict.alerts.push(alert);
+    }
     verdict
 }
 

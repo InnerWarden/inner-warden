@@ -16,6 +16,7 @@ mod mcp_effect_and_provenance;
 mod mcp_pinning_follow_ups;
 mod mcp_pinning_listed_marker_and_request_cursor;
 mod mcp_pinning_paging_and_new_tool;
+mod mcp_provenance_by_value;
 mod mcp_proxy_caps;
 mod mcp_proxy_refusals;
 mod mcp_remote_servers_e2e;

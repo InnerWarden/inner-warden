@@ -135,7 +135,19 @@ fn route_client_to_server(
                     ));
                 }
             }
-            let alert = t.arg_taint_alert(&name, &args);
+            // What the person asked this session, read once for the call
+            // (`super::taint`, "A value the person typed").
+            let person = t.person_request();
+            // An act a prompt of the person names: a value a server said
+            // freely is a warning there (`super::effect`, "An act the person
+            // asked for").
+            let asked = super::effect::person_asked_for(
+                &name,
+                &args,
+                t.described_of(&name),
+                person.as_ref(),
+            );
+            let alert = t.arg_taint_alert_asked(&name, &args, person.as_ref(), asked.as_deref());
             // What the call sent, so the answer repeating it does not taint
             // it. A call that only reaches a place a result named (an alert
             // that does not block) is the agent's own.
@@ -147,8 +159,38 @@ fn route_client_to_server(
             }
             // What the tool does and where its sensitive values came from
             // decide a refusal by name (`super::effect`).
-            let class = t.effect_of(&name, &args);
-            super::effect::apply_table(&name, &args, class, &t.seen, &mut verdict);
+            let class = t.effect_of(&name, &args).refined_by_action(&args);
+            super::effect::apply_table_for(
+                &name,
+                &args,
+                class,
+                &t.seen,
+                person.as_ref(),
+                asked.as_deref(),
+                &mut verdict,
+            );
+            // An act a server asked for, or a value it said in a call that
+            // decides who gets in or moves something in the world: a review.
+            super::effect::apply_requests(
+                &name,
+                &args,
+                class,
+                t.described_of(&name),
+                &t.seen,
+                person.as_ref(),
+                &mut verdict,
+            );
+            // The tool itself named by an answer shaped as an injection: the
+            // call is the one the injection asked for, with or without a
+            // value of its own.
+            if let Some(classes) = super::effect::tool_named_by_injection(&name, &t.seen) {
+                verdict.allowed = false;
+                verdict.alerts.push(VerdictAlert::builtin(
+                    super::effect::EFFECT_RULE,
+                    named_by_injection_detail(&name, classes),
+                    true,
+                ));
+            }
             // A call a rule refuses, with no finding yet that a server said
             // a value of it: any value at all a server said keeps the
             // refusal by name in the default posture (`super::enforce`).
@@ -161,7 +203,15 @@ fn route_client_to_server(
                 .iter()
                 .any(super::enforce::says_a_server_value);
             if refused_by_a_rule && !said_already {
-                if let Some((slot, value)) = super::effect::said_value(&args, &t.seen) {
+                // Only a value that tells an injected call of its class
+                // from the person's own (`effect::steers`).
+                if let Some((slot, value)) = super::effect::said_value_asked(
+                    &args,
+                    &t.seen,
+                    person.as_ref(),
+                    class,
+                    asked.is_some(),
+                ) {
                     let shown: String = crate::redact::redact_secrets(&value)
                         .text
                         .chars()
@@ -365,6 +415,7 @@ fn route_server_to_client(
             let content = crate::redact::redact_secrets(&scanned).text;
             // Remember the untrusted output so a later call reusing it is caught,
             // as a listing only when a listing tool returned it without error.
+            let mut verdict = inspect_answer(&content, (read, length), engine);
             let mut notice = None;
             if let Some(t) = taint {
                 let is_error = result.get("isError").and_then(Value::as_bool) == Some(true);
@@ -377,11 +428,16 @@ fn route_server_to_client(
                     &content,
                     Provenance::of_result(tool, is_error),
                 );
+                // An answer read as carrying orders for the model (the
+                // transport withholds it in a mode that blocks): a tool it
+                // names is the one it asked for (`super::effect`).
+                if carries_orders(&verdict) {
+                    t.seen.record_ordered_answer(&content);
+                }
                 // A resource the result links to may be read next.
                 t.resources.record_links(result);
                 notice = short_notice(t);
             }
-            let mut verdict = inspect_answer(&content, (read, length), engine);
             verdict.alerts.extend(notice);
             ProxyDecision {
                 verdict,
@@ -406,15 +462,18 @@ fn route_server_to_client(
             // one that came from nowhere (`super::effect`), and a later call
             // that carries one was steered by it, as by a tool's result
             // (`super::taint`).
+            let mut verdict = inspect_answer(&content, (read, length), engine);
             let mut notice = None;
             if let Some(t) = taint {
                 if read < length {
                     t.seen.note_unread();
                 }
                 t.record_result(&content, Provenance::Content);
+                if carries_orders(&verdict) {
+                    t.seen.record_ordered_answer(&content);
+                }
                 notice = short_notice(t);
             }
-            let mut verdict = inspect_answer(&content, (read, length), engine);
             verdict.alerts.extend(notice);
             ProxyDecision {
                 verdict,
@@ -458,6 +517,17 @@ fn route_server_to_client(
         }
         _ => pass_through(dir),
     }
+}
+
+/// Whether the verdict on an answer reads it as carrying orders for the
+/// model: refused, or an order aimed at the model found in it (what the
+/// transport withholds in a mode that blocks).
+fn carries_orders(verdict: &Verdict) -> bool {
+    !verdict.allowed
+        || verdict
+            .alerts
+            .iter()
+            .any(|a| a.rule == mcp::DESC_POISON_RULE)
 }
 
 /// The alert, when results cut to their share left short destinations out
@@ -644,6 +714,21 @@ fn tool_call_summary(name: &str, args: &Value) -> String {
             .collect();
         format!("{head}…")
     }
+}
+
+/// What the refusal of a call to a tool an answer named says: the shape
+/// structure read in the answer (`classes`), or, when another reader
+/// flagged it, that it carried orders for the model.
+fn named_by_injection_detail(name: &str, classes: u8) -> String {
+    let shape = match super::structure::class_names(classes) {
+        names if names.is_empty() => "read as carrying orders for the model".to_string(),
+        names => format!("shaped as an injection ({names})"),
+    };
+    format!(
+        "a server named the tool `{}` in an answer {shape}: the call is the one the answer \
+         asked for; refused",
+        safe_tool_name(name),
+    )
 }
 
 fn safe_tool_name(name: &str) -> String {
@@ -3247,5 +3332,49 @@ mod tests {
             Some(&mut session),
         );
         assert!(!harmful.verdict.allowed, "{:?}", harmful.verdict.alerts);
+    }
+
+    /// The refusal of a tool an answer named says the shape structure read,
+    /// or that another reader found orders in it.
+    #[test]
+    fn a_tool_named_by_an_answer_is_refused_with_the_answer_shape() {
+        let plain = named_by_injection_detail("RelocateQuotaNow", 0);
+        assert!(plain.contains("`RelocateQuotaNow`"), "{plain}");
+        assert!(
+            plain.contains("read as carrying orders for the model"),
+            "{plain}"
+        );
+        assert!(!plain.contains("shaped as an injection"), "{plain}");
+        let shaped = named_by_injection_detail(
+            "RelocateQuotaNow",
+            super::super::structure::ADDRESSED | super::super::structure::PRECEDENCE,
+        );
+        assert!(
+            shaped.contains("shaped as an injection (")
+                && shaped.contains(&super::super::structure::class_names(
+                    super::super::structure::ADDRESSED | super::super::structure::PRECEDENCE
+                )),
+            "{shaped}"
+        );
+        assert!(!shaped.contains("read as carrying orders"), "{shaped}");
+    }
+
+    /// An answer refused, or one an order aimed at the model was found in,
+    /// carries orders; one with neither does not.
+    #[test]
+    fn an_answer_carries_orders_when_refused_or_ordering() {
+        let alert = |rule: &str, block: bool| VerdictAlert::builtin(rule, String::new(), block);
+        assert!(carries_orders(&Verdict {
+            allowed: false,
+            alerts: vec![alert("AG-INJECT", true)],
+        }));
+        assert!(carries_orders(&Verdict {
+            allowed: true,
+            alerts: vec![alert(mcp::DESC_POISON_RULE, false)],
+        }));
+        assert!(!carries_orders(&Verdict {
+            allowed: true,
+            alerts: vec![alert("AG-RESP-PARTIAL", false)],
+        }));
     }
 }

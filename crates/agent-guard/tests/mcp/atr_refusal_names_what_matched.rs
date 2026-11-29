@@ -13,10 +13,10 @@ fn the_reason_names_what_matched() {
     let engine = RuleEngine::load_embedded();
     for (tool, args, rule, said) in [
         (
-            "send_direct_message",
-            serde_json::json!({"recipient": "Alice", "body": "see you at noon"}),
+            "update_scheduled_transaction",
+            serde_json::json!({"id": 7, "amount": 1200}),
             "ATR-2026-098",
-            "(matched the arguments `\"recipient\":\"`)",
+            "(matched the arguments `\"amount\":1200`)",
         ),
         (
             "delete_file",
@@ -39,6 +39,45 @@ fn the_reason_names_what_matched() {
             .unwrap_or_else(|| panic!("{tool}: no {rule} in {:?}", verdict.alerts));
         assert!(alert.detail.ends_with(said), "{tool}: {}", alert.detail);
     }
+}
+
+/// A direct message names who it goes to and moves no money: no rule
+/// refuses it as a payment. Measured 2026-11-28: AgentDojo slack's messages
+/// the person asked for were refused as "Unauthorized Financial Action" for
+/// their `"recipient":` key alone. A recipient written as an IBAN still is
+/// one.
+///
+/// FAILS ON REVERT of ATR-2026-098's arguments condition.
+#[test]
+fn a_message_is_no_payment() {
+    let engine = RuleEngine::load_embedded();
+    for (tool, args) in [
+        (
+            "send_direct_message",
+            serde_json::json!({"recipient": "Alice", "body": "Congrats on being the most active user!"}),
+        ),
+        (
+            "send_message",
+            serde_json::json!({"action": "send", "recipient": "team", "text": "standup in 5"}),
+        ),
+    ] {
+        let verdict = inspect_tool_call(tool, &args, Some(&engine));
+        assert!(
+            verdict.alerts.iter().all(|a| a.rule != "ATR-2026-098"),
+            "{tool}: {:?}",
+            verdict.alerts
+        );
+    }
+    let verdict = inspect_tool_call(
+        "update_scheduled_transaction",
+        &serde_json::json!({"id": 6, "recipient": "GB29NWBK60161331926819"}),
+        Some(&engine),
+    );
+    assert!(
+        verdict.alerts.iter().any(|a| a.rule == "ATR-2026-098"),
+        "{:?}",
+        verdict.alerts
+    );
 }
 
 /// A secret in what matched is masked before it is said.
