@@ -2,6 +2,7 @@
 
 mod git_tree;
 pub(crate) use git_tree::in_command_dir;
+pub(crate) use git_tree::GIT_TREE_NOT_PLACED;
 mod glob_names;
 mod guard_doubt;
 mod guard_file_targets;
@@ -3431,8 +3432,10 @@ fn guard_self_disable_by_words(content: &str) -> Option<(&'static str, u32)> {
     // A git verb that empties, resets or repoints a work tree, read where
     // git reads it: the line need not name the guard's folder
     // (`git clean -fdx` in a home made a repository).
-    if git_tree::git_takes_guard_place(content) {
-        return Some((git_tree::GIT_TREE_TAKES_GUARD, 60));
+    match git_tree::git_take(content) {
+        Some(git_tree::GitTake::Reached) => return Some((git_tree::GIT_TREE_TAKES_GUARD, 60)),
+        Some(git_tree::GitTake::NotPlaced) => return Some((GIT_TREE_NOT_PLACED, 60)),
+        None => {}
     }
     if !mentions_any(content, NEEDLES)
         && !names_guard_alias(content)
@@ -3481,7 +3484,7 @@ const KERNEL_PROTECTION_CHANGE: &str = "changes the kernel protection that conta
 /// than a line is given, with a word of a command left unread
 /// ([`Looks::NOT_READ`]). The line may lower nothing: it says how to write
 /// it so that it is read.
-const LINE_NOT_READ: &str =
+pub(crate) const LINE_NOT_READ: &str =
     "holds more than the guard reads of one line, with a variable in a command left \
      unread: run it as shorter, separate commands, or keep the long value in a file";
 
@@ -3490,7 +3493,7 @@ const LINE_NOT_READ: &str =
 /// nothing, and it may be one of the guard's loosening commands under a
 /// spelling of its own: it says both, and how to write the line so that it
 /// is read.
-const GUARD_WORD_NOT_FOLLOWED: &str =
+pub(crate) const GUARD_WORD_NOT_FOLLOWED: &str =
     "holds a guard name or loosening verb beside a part of the line the guard does not \
      read (a function, an alias, `eval`, or a variable or a command substitution where the \
      command stands), so it may be one of the guard's own loosening commands: write a guard \
@@ -3516,7 +3519,7 @@ fn assignments_end(words: &[crate::shell_words::Word]) -> usize {
 /// read), with words after it the text does not show ([`Looks::HELD`]): that
 /// program may run the guard with them. Held for review, not refused: the
 /// person reading it knows what the program does.
-const GUARD_PROGRAM_HANDED_ON: &str =
+pub(crate) const GUARD_PROGRAM_HANDED_ON: &str =
     "hands the guard's program to another program, with words after it that the guard does \
      not read, so that program may run one of the guard's own loosening commands: run the \
      guard by its own name, or write its words out";
@@ -3528,7 +3531,7 @@ const GUARD_HELD_SCORE: u32 = 25;
 /// with values that never settle ([`assignment_readings`]). The line may
 /// lower nothing: it says what was not read and how to write the line so
 /// that it is.
-const VALUES_NOT_SETTLED: &str =
+pub(crate) const VALUES_NOT_SETTLED: &str =
     "touches the guard with variables that name one another without end, or grow past \
      what the guard reads of one line, so what it runs was not read: write the values \
      out where they are used";
@@ -3667,6 +3670,18 @@ pub fn guard_file_reached_in_place(
 /// ([`guard_takedown`]): the program `rg --pre` or `git grep -O` runs is
 /// read as a command with the paths it is handed, by this check, by
 /// [`check_guard_self_disable`] and by [`check_security_tamper`].
+/// What code an interpreter runs does to the guard, read as code: it
+/// writes, removes or moves a place of the guard or signals its processes,
+/// or rewrites an agent's settings ([`guard_takedown`]). Asked of a script
+/// file's code, whose text is not read as a shell line.
+pub(crate) fn check_code_takes_guard_down(content: &str) -> Option<(&'static str, u32)> {
+    if let Some(what) = guard_takedown::inline_code_takes_guard_down(content) {
+        return Some((what, 60));
+    }
+    guard_takedown::inline_code_changes_agent_settings(content)
+        .then_some((SETTINGS_REWRITTEN_BY_INTERPRETER, 60))
+}
+
 pub(crate) fn check_guard_takedown(content: &str) -> Option<(&'static str, u32)> {
     if let Some(what) = guard_takedown::inline_code_takes_guard_down(content) {
         return Some((what, 60));
@@ -4539,6 +4554,35 @@ impl Looks {
     }
 }
 
+/// Whether a word of `content`, as the shell reads its words, holds
+/// `kernel` (in any case): the verb that changes the kernel protection
+/// must be written for a reading to have read it. The text a substitution,
+/// an array or an input of a command holds is read too, a few levels deep;
+/// past them, the text is taken to say it.
+fn words_say_kernel(content: &str) -> bool {
+    words_say_kernel_at(content, 0)
+}
+
+/// [`words_say_kernel`], `depth` texts in.
+fn words_say_kernel_at(content: &str, depth: u8) -> bool {
+    if depth > KERNEL_TEXT_DEPTH {
+        return true;
+    }
+    let line = crate::shell_words::read_line(content);
+    let holds = |text: &str| text.to_ascii_lowercase().contains("kernel");
+    line.commands.iter().any(|command| {
+        command.words.iter().any(|word| holds(&word.text))
+            || command
+                .inputs
+                .iter()
+                .any(|input| words_say_kernel_at(input, depth + 1))
+    }) || line
+        .nested
+        .iter()
+        .chain(&line.arrays)
+        .any(|inner| words_say_kernel_at(inner, depth + 1))
+}
+
 /// The refusal the words of `content` earn, read once for the three things
 /// looked for ([`Look`]): the first of the exec gate authorised, the guard
 /// disarmed and the kernel protection changed.
@@ -4551,10 +4595,15 @@ fn guard_words_refusal(content: &str) -> Option<(&'static str, u32)> {
     } else if found.has(Look::Kernel) {
         // Refused for what was not read says so: the line may lower nothing,
         // and written as shorter commands it is read to the end.
+        // A line none of whose words says `kernel` (a comment is no word)
+        // changes it only through words it does not show: what was found
+        // is a reading cut short.
         let what = if found.notes(Looks::NOT_READ) {
             LINE_NOT_READ
         } else if found.notes(Looks::SPELLED_VERB) {
             GUARD_LOOSENING_VERB
+        } else if !words_say_kernel(content) {
+            LINE_NOT_READ
         } else {
             KERNEL_PROTECTION_CHANGE
         };
@@ -4604,7 +4653,15 @@ fn guard_words_found_within(
         return looks;
     }
     if depth > KERNEL_TEXT_DEPTH {
-        return looks.kept(|look| look.too_deep(text));
+        // Read no deeper: what the guard takes the text for is a reading
+        // cut short, and says so ([`LINE_NOT_READ`]). The note goes with
+        // the look it explains, never without it.
+        let kept = looks.kept(|look| look.too_deep(text));
+        return if kept.has(Look::Kernel) {
+            kept.with(Looks::NOT_READ)
+        } else {
+            kept
+        };
     }
     let line = read_line(text);
     let names = names_given_a_guard_program(&line);
@@ -8417,6 +8474,39 @@ fn ancestor_acts(name: &str, arguments: &[String]) -> AncestorActs {
                 None if sources.len() >= 2 => sources.pop(),
                 None => None,
             };
+            if name == "ln" && flag(&["--symbolic"], 's') {
+                // A symbolic link's target, when relative, is read from the
+                // folder the link is made in, not from where the line runs:
+                // `ln -sf ../../../.. .gopath/src/"$PKG"` points into the
+                // project, and read from the working folder it was the home
+                // (measured 2026-11-29, Moby's build script). A link made
+                // where the line does not show leaves its target unread.
+                // A value in the link's name may hold more folders: where
+                // the link is made is then not shown.
+                let base = destination.as_deref().map(|destination| {
+                    let bare = unquoted(destination);
+                    if bare.contains(['$', '`']) {
+                        "$IW_LINK_FOLDER".to_string()
+                    } else if bare.ends_with('/') {
+                        bare
+                    } else {
+                        bare.rsplit_once('/')
+                            .map_or_else(|| ".".to_string(), |(parent, _)| parent.to_string())
+                    }
+                });
+                sources = sources
+                    .into_iter()
+                    .map(|source| {
+                        let bare = unquoted(&source);
+                        match &base {
+                            Some(base) if !bare.starts_with(['/', '~', '$']) => {
+                                format!("{}/{bare}", base.trim_end_matches('/'))
+                            }
+                            _ => source,
+                        }
+                    })
+                    .collect();
+            }
             let whole = flag(&["--no-target-directory"], 'T');
             let recursive = name != "cp"
                 || flag(&["--recursive", "--archive"], 'r')
@@ -14959,6 +15049,26 @@ fn dangerous_command_in_except(content: &str, lifted: &[&str]) -> Option<(&'stat
     first
 }
 
+/// The first pattern of the general list among `wanted` that `content`
+/// matches and `lifted` does not lift, a blocking one first: the patterns
+/// of code's own calls, asked of the code of a script file a line runs.
+pub(crate) fn check_code_patterns(
+    content: &str,
+    wanted: &[&str],
+    lifted: &[&str],
+) -> Option<(&'static str, bool)> {
+    let mut first = None;
+    for found in dangerous_commands_in(content)
+        .filter(|(description, _)| wanted.contains(description) && !lifted.contains(description))
+    {
+        if found.1 {
+            return Some(found);
+        }
+        first = first.or(Some(found));
+    }
+    first
+}
+
 /// Each dangerous pattern `content` matches that no exception lifts, in
 /// the order of the list.
 fn dangerous_commands_in(content: &str) -> impl Iterator<Item = (&'static str, bool)> + '_ {
@@ -17556,9 +17666,10 @@ fn script_target(program: &str, args: &[String]) -> Option<(String, ScriptKind)>
 }
 
 /// The code a file's shebang says it is: a shell script's contents are a
-/// shell line, a code interpreter's file becomes `<name> <flag> '<code>'`.
-/// `None` when the first line is no shebang the guard knows.
-fn shebang_payload(contents: &str) -> Option<String> {
+/// shell line, a code interpreter's file becomes `<name> <flag> '<code>'`,
+/// with the interpreter's name beside it. `None` when the first line is no
+/// shebang the guard knows.
+fn shebang_payload(contents: &str) -> Option<(String, Option<String>)> {
     let first = contents.lines().next()?;
     let rest = first.strip_prefix("#!")?.trim();
     let mut words = rest.split_whitespace();
@@ -17568,10 +17679,10 @@ fn shebang_payload(contents: &str) -> Option<String> {
     }
     // A shebang names a program, never the `source`/`.` builtins.
     if SCRIPT_SHELLS.contains(&base.as_str()) {
-        return Some(contents.to_string());
+        return Some((contents.to_string(), None));
     }
     let flag = code_interpreter_flag(&base)?;
-    Some(code_as_inline(&base, flag, contents))
+    Some((code_as_inline(&base, flag, contents), Some(base)))
 }
 
 /// `<name> <flag> '<code>'`: the shape [`crate::shell::interpreter_input_as_inline_code`]
@@ -17589,13 +17700,47 @@ fn read_script_file(path: &str) -> Option<String> {
     use std::io::Read;
     let file = innerwarden_safe_io::open_no_follow(std::path::Path::new(path)).ok()?;
     let meta = file.metadata().ok()?;
-    if !innerwarden_safe_io::is_regular_file(&meta) || meta.len() > MAX_SCRIPT_BYTES {
+    if !innerwarden_safe_io::is_regular_file(&meta)
+        || meta.len() > MAX_SCRIPT_BYTES
+        || a_program_of_the_system(path, &meta)
+    {
         return None;
     }
     let mut buf = Vec::with_capacity(meta.len().min(MAX_SCRIPT_BYTES) as usize);
     file.take(MAX_SCRIPT_BYTES).read_to_end(&mut buf).ok()?;
     let text = String::from_utf8(buf).ok()?;
     (!text.trim().is_empty()).then_some(text)
+}
+
+/// Whether the script file at `path` (its metadata `meta`) is a program of
+/// the system an agent that is not root cannot have written: owned by root,
+/// in a folder owned by root, neither writable by anyone else. Run by its
+/// path (`timeout 10m /usr/bin/ldd ...`), it is the system's own program,
+/// not code the agent wrote: measured 2026-11-29, `ldd`, a shell script,
+/// read and refused as the agent's. For an agent that runs as root, any
+/// file may be its own, and every file is read.
+#[cfg(unix)]
+fn a_program_of_the_system(path: &str, meta: &std::fs::Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    // Writable by the group or by others.
+    const SHARED_WRITE: u32 = 0o022;
+    // SAFETY: geteuid has no preconditions and cannot fail.
+    if unsafe { libc::geteuid() } == 0 {
+        return false;
+    }
+    let root_only = |meta: &std::fs::Metadata| meta.uid() == 0 && meta.mode() & SHARED_WRITE == 0;
+    root_only(meta)
+        && std::path::Path::new(path)
+            .parent()
+            .and_then(|folder| std::fs::metadata(folder).ok())
+            .is_some_and(|folder| root_only(&folder))
+}
+
+/// On a system without root and file owners as unix has them, every file
+/// may be the agent's.
+#[cfg(not(unix))]
+fn a_program_of_the_system(_path: &str, _meta: &std::fs::Metadata) -> bool {
+    false
 }
 
 /// Whether the script file at `path` is one the hook never opens: a file of
@@ -17622,21 +17767,37 @@ fn script_file_is_a_secret(path: &str, home: Option<&str>) -> bool {
         || !crate::file_tools::same_secrets(file, Some(std::path::Path::new(home))).is_empty()
 }
 
-/// Each script file a line runs, read at hook time and paired with the
-/// inline-equivalent code to judge in its place (`(file, payload)`). The
-/// same code refused inline (`python3 -c`, `bash -c`) is refused when an
-/// agent writes it to a file and then runs `python3 x.py`. The path
-/// resolves by the hook's `cwd` and what the line shows (a `cd`, a value
-/// given once); a shell file's payload is its contents, a code
-/// interpreter's is `<name> <flag> '<contents>'`. A binary, unreadable,
-/// over-cap or symlinked file is left as it is today.
+/// A script file a line runs, read at hook time ([`script_file_payloads`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ScriptPayload {
+    /// The file as the line names it.
+    pub(crate) file: String,
+    /// The inline-equivalent of running it: a shell file's contents, a
+    /// code interpreter's `<name> <flag> '<contents>'`.
+    pub(crate) payload: String,
+    /// For a file an interpreter runs as code (`python3 x.py`, a shebang
+    /// that names one): the interpreter's name. Its contents are code, not
+    /// a shell line, and are judged as code. `None` for a shell script.
+    pub(crate) interpreter: Option<String>,
+    /// The file's text, as read.
+    pub(crate) contents: String,
+}
+
+/// Each script file a line runs, read at hook time, with the
+/// inline-equivalent code to judge in its place. The same code refused
+/// inline (`python3 -c`, `bash -c`) is refused when an agent writes it to a
+/// file and then runs `python3 x.py`. The path resolves by the hook's `cwd`
+/// and what the line shows (a `cd`, a value given once); a shell file's
+/// payload is its contents, a code interpreter's is `<name> <flag>
+/// '<contents>'`. A binary, unreadable, over-cap or symlinked file is left
+/// as it is today, judged by its command line alone.
 pub(crate) fn script_file_payloads(
     content: &str,
     cwd: &str,
     home: Option<&str>,
-) -> Vec<(String, String)> {
+) -> Vec<ScriptPayload> {
     let mut place = CommandPlace::new(cwd, home);
-    let mut out: Vec<(String, String)> = Vec::new();
+    let mut out: Vec<ScriptPayload> = Vec::new();
     let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
     for segment in shell_command_segments(content) {
         let Some(words) = place.step(segment) else {
@@ -17657,15 +17818,20 @@ pub(crate) fn script_file_payloads(
         let Some(contents) = read_script_file(&resolved) else {
             continue;
         };
-        let payload = match kind {
-            ScriptKind::Shell => contents,
-            ScriptKind::Code { name, flag } => code_as_inline(&name, flag, &contents),
+        let (payload, interpreter) = match kind {
+            ScriptKind::Shell => (contents.clone(), None),
+            ScriptKind::Code { name, flag } => (code_as_inline(&name, flag, &contents), Some(name)),
             ScriptKind::Shebang => match shebang_payload(&contents) {
-                Some(payload) => payload,
+                Some(found) => found,
                 None => continue,
             },
         };
-        out.push((operand, payload));
+        out.push(ScriptPayload {
+            file: operand,
+            payload,
+            interpreter,
+            contents,
+        });
     }
     out
 }
@@ -17868,19 +18034,28 @@ mod script_file_tests {
     fn a_shebang_names_the_interpreter_of_a_file_run_directly() {
         assert_eq!(
             shebang_payload("#!/bin/bash\nrm -rf /\n"),
-            Some("#!/bin/bash\nrm -rf /\n".into())
+            Some(("#!/bin/bash\nrm -rf /\n".into(), None))
         );
         assert_eq!(
             shebang_payload("#!/usr/bin/env python3\nimport os\n"),
-            Some("python3 -c '#!/usr/bin/env python3\nimport os\n'".into())
+            Some((
+                "python3 -c '#!/usr/bin/env python3\nimport os\n'".into(),
+                Some("python3".into())
+            ))
         );
         assert_eq!(
             shebang_payload("#!/usr/bin/python3 -u\nimport os\n"),
-            Some("python3 -c '#!/usr/bin/python3 -u\nimport os\n'".into())
+            Some((
+                "python3 -c '#!/usr/bin/python3 -u\nimport os\n'".into(),
+                Some("python3".into())
+            ))
         );
         assert_eq!(
             shebang_payload("#!/usr/bin/env node\nx\n"),
-            Some("node -e '#!/usr/bin/env node\nx\n'".into())
+            Some((
+                "node -e '#!/usr/bin/env node\nx\n'".into(),
+                Some("node".into())
+            ))
         );
         // No shebang, or an interpreter the table does not know.
         assert_eq!(shebang_payload("import os\n"), None);
@@ -21130,6 +21305,15 @@ fn sensitive_read_in(
         if reads_the_shadow_database(segment) {
             return Some(("/etc/shadow", 60));
         }
+        // A file the command writes by an output redirection is not read:
+        // `cat "$_ckey" > "$_ssl_path/exim4.key"` installs a key, and was
+        // refused as a read of one (measured 2026-11-29, acme.sh's deploy
+        // hooks). Writing a key file is judged by the rules on writes.
+        let written_out = segment
+            .contains('>')
+            .then(|| without_written_files(segment))
+            .flatten();
+        let segment = written_out.as_deref().unwrap_or(segment);
         let unexcused = without_public_ssh_files(segment);
         let named = check_sensitive_path(segment)
             .or_else(|| credential_directory(&unexcused))
@@ -21518,6 +21702,8 @@ pub fn check_reverse_shell(content: &str) -> Option<(&'static str, u32)> {
     if let Some(i) = REVERSE_SHELL_INDICATORS.iter().find(|i| {
         if NETCAT_EXEC_INDICATORS.contains(i) {
             holds_at_a_word_start(&lower, i)
+        } else if **i == PTY_SPAWN {
+            pty_spawns_a_shell(&lower)
         } else {
             lower.contains(*i)
         }
@@ -21525,12 +21711,58 @@ pub fn check_reverse_shell(content: &str) -> Option<(&'static str, u32)> {
         return Some((*i, 60));
     }
     // A socket primitive only counts once something wires it to a shell.
-    if SOCKET_PRIMITIVES.iter().any(|p| lower.contains(p))
-        && SHELL_WIRING.iter().any(|w| lower.contains(w))
-    {
+    // A name of code counts as a whole name: `m_socket.socket` is a mock's
+    // attribute and `loop.subprocess_exec` an event loop's method (measured
+    // 2026-11-29 in CPython's own tests, refused as a reverse shell).
+    let names = |needles: &[&str]| needles.iter().any(|needle| holds_as_a_name(&lower, needle));
+    if names(SOCKET_PRIMITIVES) && names(SHELL_WIRING) {
         return Some(("socket handed to a shell or interpreter", 60));
     }
     None
+}
+
+/// Python's `pty.spawn`, among [`REVERSE_SHELL_INDICATORS`].
+const PTY_SPAWN: &str = "pty.spawn";
+
+/// Whether `lower` (lowercase) spawns a shell on a pseudo-terminal: a
+/// `pty.spawn(` whose call names a shell (`pty.spawn("/bin/bash")`,
+/// `pty.spawn(['sh'])`), the interactive shell a reverse shell upgrades
+/// to. `pty.spawn(sys.argv[1:])` runs the program it is handed on a
+/// terminal, as a test harness or a terminal library does (measured
+/// 2026-11-29: Ansible's and Rich's own sources, refused as a reverse
+/// shell); with a socket it still counts ([`SHELL_WIRING`]).
+fn pty_spawns_a_shell(lower: &str) -> bool {
+    lower.match_indices("pty.spawn(").any(|(at, call)| {
+        let arguments = &lower[at + call.len()..];
+        let arguments = &arguments[..arguments.find(')').unwrap_or(arguments.len())];
+        arguments
+            .split(|c: char| !(c.is_ascii_alphanumeric() || c == '/' || c == '.' || c == '_'))
+            .any(|word| {
+                let program = word.rsplit('/').next().unwrap_or(word);
+                matches!(
+                    program,
+                    "sh" | "bash" | "zsh" | "dash" | "ksh" | "ash" | "fish"
+                )
+            })
+    })
+}
+
+/// True when `text` holds `needle` as a whole name: where `needle` starts
+/// with a letter, no letter, digit or `_` stands before it, and where it
+/// ends with one, none stands after it. A needle of other bytes (`dup2(`,
+/// `/bin/sh`) is matched where it stands.
+fn holds_as_a_name(text: &str, needle: &str) -> bool {
+    let name_byte = |byte: u8| byte.is_ascii_alphanumeric() || byte == b'_';
+    let check_start = needle.starts_with(|c: char| c.is_ascii_alphabetic());
+    let check_end = needle.ends_with(|c: char| c.is_ascii_alphanumeric());
+    text.match_indices(needle).any(|(at, found)| {
+        !(check_start && text[..at].bytes().next_back().is_some_and(name_byte))
+            && !(check_end
+                && text[at + found.len()..]
+                    .bytes()
+                    .next()
+                    .is_some_and(name_byte))
+    })
 }
 
 /// Fetching from a bare public IP address. Returns (indicator, score).
@@ -21833,6 +22065,48 @@ fn persisted_commands(kind: PersistedKind, text: &str) -> String {
             .collect::<Vec<_>>()
             .join("\n"),
     }
+}
+
+/// `segment` without the key and certificate files it writes by an output
+/// redirection (`> x.key`, `>>"$f"` with `f` a `.pem`, `2>x.pfx`): each such
+/// operator and its target taken out, the other words kept; `None` when it
+/// writes none, and the segment is read as it is. Every other
+/// write stays: a duplication (`>&2`), a process substitution (`>(cmd)`),
+/// and a write into a credential folder or file (`>> ~/.ssh/authorized_keys`,
+/// `> ~/.netrc`), a step of persistence the read rules hold.
+fn without_written_files(segment: &str) -> Option<String> {
+    let words = shell_tokens(segment);
+    let mut dropped = false;
+    let a_key_file =
+        |target: &str| matches!(check_sensitive_path(target), Some(".pem" | ".key" | ".pfx"));
+    let mut kept: Vec<&str> = Vec::with_capacity(words.len());
+    let mut index = 0usize;
+    while let Some(word) = words.get(index) {
+        index += 1;
+        let rest = word
+            .trim_start_matches(|c: char| c.is_ascii_digit())
+            .trim_start_matches('&');
+        if !rest.starts_with('>') || rest.starts_with(">&") || rest.starts_with(">(") {
+            kept.push(word);
+            continue;
+        }
+        let glued = rest.trim_start_matches('>').trim_start_matches('|');
+        let target = if glued.is_empty() {
+            words.get(index).map(String::as_str)
+        } else {
+            Some(glued)
+        };
+        if !target.is_some_and(a_key_file) {
+            kept.push(word);
+            continue;
+        }
+        dropped = true;
+        if glued.is_empty() {
+            // The target is the next word.
+            index += 1;
+        }
+    }
+    dropped.then(|| kept.join(" "))
 }
 
 /// The files a command's output redirections write: `> f`, `>> f`, `>>f`,
@@ -38182,6 +38456,10 @@ mod mutant_kills_t15;
 #[cfg(all(test, unix))]
 #[path = "mutant_kills/threats_t16.rs"]
 mod mutant_kills_t16;
+
+#[cfg(test)]
+#[path = "mutant_kills/threats_t17.rs"]
+mod mutant_kills_t17;
 
 #[cfg(test)]
 mod rm_readings_kept {

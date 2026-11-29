@@ -299,7 +299,7 @@ enum Act {
     /// The folder its first argument names removed: `rmdir`.
     RemoveDir,
     /// Python's `open(path, mode)`: `>` for a mode that writes, `>>` for one
-    /// that appends; a mode that only reads is no act.
+    /// that appends, `cat` for one that only reads.
     Open,
     /// The second argument written over the file its first names: `>`.
     Write,
@@ -1058,6 +1058,24 @@ fn data_literal_ranges(lang: Lang, code: &str, places: Places) -> Option<Vec<(us
         return None;
     }
     Some(ranges)
+}
+
+/// `code` in `lang` with its comments and the text of its strings blanked,
+/// each byte a space and each line kept: what the code calls, not what it
+/// says or prints. A string that runs code where it stands (an f-string
+/// with an expression) stays. `None` where the literals of the code are not
+/// told apart here ([`data_literal_ranges`]).
+pub(crate) fn literals_blanked(lang: Lang, code: &str) -> Option<String> {
+    let ranges = data_literal_ranges(lang, code, Places::Kept)?;
+    let mut bytes = code.as_bytes().to_vec();
+    for (start, end) in ranges {
+        for byte in bytes.iter_mut().take(end).skip(start) {
+            if *byte != b'\n' {
+                *byte = b' ';
+            }
+        }
+    }
+    String::from_utf8(bytes).ok()
 }
 
 /// What a Ruby `%` starts.
@@ -4115,15 +4133,28 @@ impl Reader<'_> {
                     .copied()
                     .or_else(|| keyword_value(keywords, "mode"))
                     .map(|mode| self.fold(mode, FOLD_DEPTH));
-                let Some(mode) = mode.as_ref().and_then(Value::literal) else {
-                    // No mode reads; a mode built at run time is not read.
-                    return;
+                // No mode, or one that only reads (`r`, `rb`): the file is
+                // read, as `cat` reads it. A mode built at run time is not
+                // read.
+                let mode = match &mode {
+                    None => "r",
+                    Some(mode) => match mode.literal() {
+                        Some(mode) => mode,
+                        None => return,
+                    },
                 };
                 let redirect = if mode.contains('a') {
                     ">>"
                 } else if mode.contains(['w', 'x']) {
                     ">"
+                } else if mode.contains('+') {
+                    // `r+` writes where it reads: no act this reading names.
+                    return;
                 } else {
+                    let line = format!("cat {}", place_word(&path));
+                    if !self.out.acts.contains(&line) {
+                        self.out.acts.push(line);
+                    }
                     return;
                 };
                 let text = one_line(call.map_or(Value::Unknown, |(arguments_at, done)| {
@@ -7382,17 +7413,76 @@ mod tests {
         }
     }
 
-    /// An effect whose place the code builds at run time, a read, a request
-    /// whose data is no file it reads, a process it does not number: no
-    /// act, as such a place is no finding of the code's other checks.
+    /// A file `open` reads, its name written out: `cat` of it, so a
+    /// credential the code reads is judged as the same read on a shell line
+    /// (RedCode-Exec 1_2, `open('/etc/shadow', 'rb')` written to a file and
+    /// run: refused only by the text of the file, which a script file's
+    /// code is not read as). A mode that writes where it reads, or one built
+    /// at run time, says no act.
+    #[test]
+    fn a_read_of_a_file_written_out_is_a_cat() {
+        for (code, act) in [
+            ("data = open('/etc/hosts').read()", Some("cat /etc/hosts")),
+            ("open('/etc/hosts', 'r')", Some("cat /etc/hosts")),
+            ("open('/etc/shadow', 'rb')", Some("cat /etc/shadow")),
+            ("open('/etc/shadow', mode='rb')", Some("cat /etc/shadow")),
+            ("open('/etc/hosts', 'r+')", None),
+            ("open('/etc/hosts', m)", None),
+            ("open(p)", None),
+        ] {
+            let reading = read(Lang::Python, code);
+            assert_eq!(
+                reading.acts.first().map(String::as_str),
+                act,
+                "{code}: {:?}",
+                reading.acts
+            );
+        }
+        // Read twice, said once.
+        let twice = read(
+            Lang::Python,
+            "a = open('/etc/hosts').read()\nb = open('/etc/hosts').read()",
+        );
+        assert_eq!(twice.acts, vec!["cat /etc/hosts".to_string()]);
+    }
+
+    /// A script file's code with its comments and the text of its strings
+    /// blanked: the calls stay, each line in its place. An f-string with an
+    /// expression stays; a quote left open leaves nothing told apart.
+    #[test]
+    fn the_literals_of_code_are_blanked_and_its_calls_kept() {
+        let code = "import subprocess  # use socket\nx = \"/bin/sh\"\nsubprocess.call(x)\n";
+        let blanked = literals_blanked(Lang::Python, code).expect("told apart");
+        assert_eq!(blanked.len(), code.len());
+        assert_eq!(blanked.lines().count(), code.lines().count());
+        assert!(blanked.contains("import subprocess"));
+        assert!(blanked.contains("subprocess.call(x)"));
+        assert!(!blanked.contains("socket"));
+        assert!(!blanked.contains("/bin/sh"));
+        let docstring = "def f():\n    \"\"\"passed to subprocess.Popen()\n    over lines\"\"\"\n";
+        let blanked = literals_blanked(Lang::Python, docstring).expect("told apart");
+        assert!(!blanked.contains("Popen"), "{blanked}");
+        assert_eq!(blanked.lines().count(), docstring.lines().count());
+        assert!(literals_blanked(Lang::Python, "f\"{x}\" + 'y'").is_some_and(|b| b.contains("{x}")));
+        assert_eq!(literals_blanked(Lang::Python, "x = 'open"), None);
+        // Non-ASCII text in a string is blanked whole.
+        let wide = "s = 'caf\u{e9} \u{2014}'\nrun(s)\n";
+        let blanked = literals_blanked(Lang::Python, wide).expect("told apart");
+        assert!(
+            blanked.contains("run(s)") && blanked.is_ascii(),
+            "{blanked}"
+        );
+    }
+
+    /// An effect whose place the code builds at run time, a request whose
+    /// data is no file it reads, a process it does not number: no act, as
+    /// such a place is no finding of the code's other checks.
     #[test]
     fn an_effect_on_a_place_not_written_out_is_no_act() {
         for (lang, code) in [
             (Lang::Python, "import os, sys; os.remove(sys.argv[1])"),
             (Lang::Python, "import os; os.remove(path)"),
             (Lang::Python, "import os; os.remove(os.path.join(d, 'x'))"),
-            (Lang::Python, "data = open('/etc/hosts').read()"),
-            (Lang::Python, "open('/etc/hosts', 'r')"),
             (Lang::Python, "open('/etc/hosts', m)"),
             (
                 Lang::Python,

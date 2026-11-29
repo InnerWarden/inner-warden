@@ -34,7 +34,12 @@ fn a_script_file_of_a_credential_folder_is_left_unread() {
             "{line}"
         );
     }
-    let read = vec![("run.sh".to_string(), CODE.to_string())];
+    let read = vec![ScriptPayload {
+        file: "run.sh".to_string(),
+        payload: CODE.to_string(),
+        interpreter: None,
+        contents: CODE.to_string(),
+    }];
     assert_eq!(script_file_payloads("bash run.sh", &cwd, Some(&h)), read);
     assert_eq!(script_file_payloads("bash run.sh", &cwd, None), read);
 }

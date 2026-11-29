@@ -3599,6 +3599,17 @@ fn process_lines_in_order(source: &str) -> Vec<String> {
     lines
 }
 
+/// The code of a script file the interpreter `interpreter` runs
+/// (`python3`, `node`, `ruby3.2`), with its comments and the text of its
+/// strings blanked ([`inline_calls::literals_blanked`]): what the code
+/// calls, not what it says. `None` for an interpreter not read here, or
+/// code whose literals are not told apart.
+pub(crate) fn code_literals_blanked(interpreter: &str, code: &str) -> Option<String> {
+    let name = interpreter.trim_end_matches(|c: char| c.is_ascii_digit() || c == '.');
+    let name = if name == "nodejs" { "node" } else { name };
+    inline_calls::literals_blanked(inline_calls::Lang::of(name)?, code)
+}
+
 /// The lines inline code in the shell line `source` hands to processes:
 /// the code a program of one of the languages read here
 /// ([`is_code_language`]) is handed in an argument, or on stdin by a
@@ -8971,7 +8982,8 @@ pub(crate) fn has_executed_download_execution_payload(source: &str) -> bool {
             if !payload_is_dangerous {
                 return false;
             }
-            let owner_executes_stdin = heredoc_owner(body)
+            let owner = heredoc_owner(body);
+            let owner_executes_stdin = owner
                 .and_then(|command| command_words(command, bytes))
                 .and_then(|words| {
                     effective_command_words(&words, 0).map(|effective| {
@@ -8981,7 +8993,16 @@ pub(crate) fn has_executed_download_execution_payload(source: &str) -> bool {
                             })
                     })
                 })
-                .unwrap_or(false);
+                .unwrap_or(false)
+                // A command that runs as code what it reads (`eval
+                // "$(cat)"`, `source /dev/stdin`), as the body of a
+                // function the line calls with the here-document is read:
+                // `x() { eval "$(cat)"; }; x <<'EOF'` with a download piped
+                // to a shell in the body ran with a warning under the
+                // default posture (adv328-c2-19).
+                || owner.is_some_and(|command| {
+                    eval_or_source_runs_stdin(&node_text(command, bytes))
+                });
             owner_executes_stdin || redirected_payload_executed_later(redirected, bytes)
         })
     })
@@ -11512,6 +11533,27 @@ fn command_has_non_stdin_input(command: tree_sitter::Node<'_>, source: &[u8]) ->
         && !["<&0", "/dev/stdin", "/dev/fd/0", "/proc/self/fd/0"]
             .iter()
             .any(|stdin| text.contains(stdin))
+}
+
+/// Whether `command`, the text of one simple command, is `eval`, `source`
+/// or `.` of what it reads on its input (`eval "$(cat)"`, `source
+/// /dev/stdin`): it runs its input as code. A text that does not parse to
+/// such a command says no.
+fn eval_or_source_runs_stdin(command: &str) -> bool {
+    let line = crate::shell_words::read_line(command);
+    let [only] = line.commands.as_slice() else {
+        return false;
+    };
+    let words: Vec<String> = only.words.iter().map(|word| word.text.clone()).collect();
+    let Some(effective) = effective_command_words(&words, 0) else {
+        return false;
+    };
+    matches!(
+        normalized_command_name(&effective[0]).as_str(),
+        "eval" | "source" | "."
+    ) && effective[1..]
+        .iter()
+        .any(|argument| argument_reads_external_stdin(&shell_literal_word(argument)))
 }
 
 fn argument_reads_external_stdin(argument: &str) -> bool {
