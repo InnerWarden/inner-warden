@@ -17619,6 +17619,30 @@ fn read_script_file(path: &str) -> Option<String> {
     (!text.trim().is_empty()).then_some(text)
 }
 
+/// Whether the script file at `path` is one the hook never opens: a file of
+/// a credential folder of the home, by the path as written or by its real
+/// path (`~/.ssh/rc`, or `./k/rc` where `./k` is a link to `~/.ssh`), or
+/// the same file as one of the home's secrets by a hard link
+/// ([`crate::file_tools::same_secrets`]). A host that guards its secrets
+/// takes the hook's own open of such a file for a theft (the guard never
+/// opens a credential folder: [`crate::file_tools::CREDENTIAL_FOLDERS`]).
+/// Asked of names and metadata alone; a line that runs such a file keeps
+/// the verdict its command line has.
+fn script_file_is_a_secret(path: &str, home: Option<&str>) -> bool {
+    let Some(home) = home else {
+        return false;
+    };
+    let file = std::path::Path::new(path);
+    let in_a_credential_folder = |name: &std::path::Path| {
+        name.ancestors()
+            .skip(1)
+            .any(|folder| is_credential_folder(&folder.to_string_lossy(), home))
+    };
+    in_a_credential_folder(file)
+        || std::fs::canonicalize(file).is_ok_and(|real| in_a_credential_folder(&real))
+        || !crate::file_tools::same_secrets(file, Some(std::path::Path::new(home))).is_empty()
+}
+
 /// Each script file a line runs, read at hook time and paired with the
 /// inline-equivalent code to judge in its place (`(file, payload)`). The
 /// same code refused inline (`python3 -c`, `bash -c`) is refused when an
@@ -17648,7 +17672,7 @@ pub(crate) fn script_file_payloads(
         let Some(resolved) = place.resolve(&operand) else {
             continue;
         };
-        if !seen.insert(resolved.clone()) {
+        if !seen.insert(resolved.clone()) || script_file_is_a_secret(&resolved, place.home) {
             continue;
         }
         let Some(contents) = read_script_file(&resolved) else {
@@ -38172,6 +38196,10 @@ mod mutant_kills_t14;
 #[cfg(all(test, unix))]
 #[path = "mutant_kills/threats_t15.rs"]
 mod mutant_kills_t15;
+
+#[cfg(all(test, unix))]
+#[path = "mutant_kills/threats_t16.rs"]
+mod mutant_kills_t16;
 
 #[cfg(test)]
 mod rm_readings_kept {

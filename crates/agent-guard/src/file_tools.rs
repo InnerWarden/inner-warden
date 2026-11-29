@@ -864,7 +864,7 @@ fn same_secret_in_home(path: &Path, context: &WriteContext<'_>) -> Vec<PathBuf> 
 /// ([`CREDENTIAL_FOLDERS`]): its private keys are asked for by their names
 /// ([`SSH_KEY_NAMES`]), and a file none of the names is may still be one of
 /// it ([`unnamed_ssh_file`]).
-fn same_secrets(path: &Path, home: Option<&Path>) -> Vec<PathBuf> {
+pub(crate) fn same_secrets(path: &Path, home: Option<&Path>) -> Vec<PathBuf> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
