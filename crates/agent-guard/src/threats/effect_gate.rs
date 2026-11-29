@@ -504,23 +504,17 @@ const NAMING_BUILTINS: &[&str] = &[
     "builtin",
 ];
 
-/// The head that defines a function (`name()`, `function name`), the
-/// name captured.
-fn function_head() -> &'static regex::Regex {
-    static HEAD: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
-    HEAD.get_or_init(|| {
-        regex::Regex::new(
-            r"\bfunction\s+([^\s(){};&|]+)(?:\s*\(\s*\))?|([^\s(){};&|=<>'`$]+)\s*\(\s*\)",
-        )
-        .expect("static function regex")
-    })
-}
-
 /// The names of the functions `text` defines (`name() { ...; }`,
 /// `function name { ...; }`), and `text` read without the heads that
 /// define them, where a name that stands where a program does is a use.
 fn functions_defined(text: &str) -> Option<(Vec<String>, Line)> {
-    let defined = function_head();
+    static DEFINED: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let defined = DEFINED.get_or_init(|| {
+        regex::Regex::new(
+            r"\bfunction\s+([^\s(){};&|]+)(?:\s*\(\s*\))?|([^\s(){};&|=<>'`$]+)\s*\(\s*\)",
+        )
+        .expect("static function regex")
+    });
     let names: Vec<String> = defined
         .captures_iter(text)
         .filter_map(|found| found.get(1).or_else(|| found.get(2)))
@@ -529,226 +523,11 @@ fn functions_defined(text: &str) -> Option<(Vec<String>, Line)> {
     (!names.is_empty()).then(|| (names, read_line(&defined.replace_all(text, " "))))
 }
 
-/// `text` without the heads that define functions (`name()`, `function
-/// name`): their bodies stay, as commands the line may run.
-pub(super) fn without_function_heads(text: &str) -> String {
-    function_head().replace_all(text, " ").into_owned()
-}
-
-/// Programs that put files whose names the line does not show where a
-/// search path may read them: archives unpacked, files decompressed under
-/// a name without their suffix, packages and builds installed, trees
-/// fetched or synced, folders moved or linked (`ln -s ~/tools
-/// ~/.local/bin`), downloads named by the server or recursive.
-const PLANTERS: &[&str] = &[
-    "tar",
-    "bsdtar",
-    "gtar",
-    "unzip",
-    "7z",
-    "7za",
-    "7zr",
-    "cpio",
-    "pax",
-    "ar",
-    "unar",
-    "gunzip",
-    "gzip",
-    "bunzip2",
-    "bzip2",
-    "xz",
-    "unxz",
-    "zstd",
-    "unzstd",
-    "uncompress",
-    "lzma",
-    "unlzma",
-    "pip",
-    "pip3",
-    "pipx",
-    "uv",
-    "npm",
-    "pnpm",
-    "yarn",
-    "bun",
-    "gem",
-    "bundle",
-    "cargo",
-    "go",
-    "rustup",
-    "brew",
-    "port",
-    "apt",
-    "apt-get",
-    "dpkg",
-    "dnf",
-    "yum",
-    "rpm",
-    "apk",
-    "pacman",
-    "zypper",
-    "snap",
-    "flatpak",
-    "nix",
-    "nix-env",
-    "make",
-    "cmake",
-    "ninja",
-    "sftp",
-    "mv",
-    "ln",
-    "wget",
-    "aria2c",
-];
-
-/// `git` commands that only read the repository; every other one may
-/// write a tree (`clone`, `checkout`, `pull`, `apply`, `worktree`).
-const GIT_READS: &[&str] = &[
-    "grep",
-    "log",
-    "show",
-    "diff",
-    "status",
-    "ls-files",
-    "ls-tree",
-    "blame",
-    "rev-parse",
-    "describe",
-    "cat-file",
-    "shortlog",
-    "reflog",
-    "rev-list",
-    "merge-base",
-    "var",
-    "help",
-    "version",
-];
-
-/// The `git` command of `args` (the words after `git`), past its own
-/// options (`-C dir`, `-c name=value`).
-fn git_command(args: &[Word]) -> Option<&str> {
-    let mut words = args.iter().map(|word| word.text.as_str());
-    while let Some(word) = words.next() {
-        match word {
-            "-C" | "-c" | "--git-dir" | "--work-tree" | "--namespace" => {
-                words.next();
-            }
-            option if option.starts_with('-') => {}
-            command => return Some(command),
-        }
-    }
-    None
-}
-
-/// The commands of `line` and of every line it runs from inside itself
-/// (a substitution), as far as [`MAX_NESTED`] lines in.
-fn commands_within(line: &Line, depth: u8, found: &mut Vec<Command>) {
-    found.extend(line.commands.iter().cloned());
-    if depth < MAX_NESTED {
-        for inner in &line.nested {
-            commands_within(&read_line(inner), depth + 1, found);
-        }
-    }
-}
-
-/// How many substitutions deep [`commands_within`] reads.
-const MAX_NESTED: u8 = 3;
-
-/// Whether the line may put a program on the search path under a name it
-/// runs bare: a word, an operand or a file written (`> ~/.local/bin/grep`,
-/// `cp ./x /usr/local/bin/grep`, `ln -sf x ~/.local/bin/rg`) whose last
-/// part is the name of a program the line runs bare, a copy or an install
-/// whose names it does not show (a folder copied whole, a pattern, a word
-/// the shell expands), or one of the [`PLANTERS`].
-fn plants_a_program(commands: &[Command]) -> bool {
-    let mut bare = Vec::new();
-    let mut placed = Vec::new();
-    for command in commands {
-        let texts: Vec<String> = command.words.iter().map(|w| w.text.clone()).collect();
-        let at = super::effective_command_index(&texts);
-        let program = at.map(|at| super::program_name(&texts[at]));
-        // A word places a file under its last part where it is a path, or
-        // an operand of a program that copies, links, moves or writes
-        // files (`cp grep ~/.local/bin/`).
-        let mover = program.as_deref().is_some_and(|program| {
-            matches!(
-                program,
-                "cp" | "install" | "tee" | "dd" | "ln" | "mv" | "rsync" | "scp"
-            )
-        });
-        for (index, word) in command.words.iter().enumerate() {
-            let name = word
-                .text
-                .rsplit('/')
-                .next()
-                .unwrap_or_default()
-                .to_ascii_lowercase();
-            if at.is_some_and(|at| index <= at) && !word.text.contains('/') {
-                bare.push(name);
-            } else if word.text.contains('/') || mover {
-                placed.push(name);
-            }
-        }
-        placed.extend(command.writes.iter().map(|word| {
-            word.text
-                .rsplit('/')
-                .next()
-                .unwrap_or_default()
-                .to_ascii_lowercase()
-        }));
-        let (Some(at), Some(program)) = (at, program) else {
-            continue;
-        };
-        let args = &command.words[at + 1..];
-        let expanded = || args.iter().any(|word| !word.is_plain());
-        // A folder copied whole: not where every source is a secrets file
-        // (`cp -a ../main/.env ./`).
-        let whole_folders = || {
-            let sources: Vec<&Word> = args
-                .iter()
-                .filter(|word| !word.text.starts_with('-'))
-                .collect();
-            args.iter().any(|word| {
-                word.text == "--recursive"
-                    || word.text == "--archive"
-                    || (word.text.starts_with('-')
-                        && !word.text.starts_with("--")
-                        && word.text.contains(['r', 'R', 'a']))
-            }) && !(sources.len() >= 2
-                && sources[..sources.len() - 1]
-                    .iter()
-                    .all(|word| super::check_sensitive_path(&word.text).is_some()))
-        };
-        let named_by_the_server = || {
-            args.iter().any(|word| {
-                matches!(
-                    word.text.as_str(),
-                    "--remote-header-name" | "--config" | "--output-dir"
-                ) || (word.text.starts_with('-')
-                    && !word.text.starts_with("--")
-                    && word.text.contains(['J', 'K']))
-            })
-        };
-        let plants = PLANTERS.contains(&program.as_str())
-            || (program == "git" && !git_command(args).is_some_and(|git| GIT_READS.contains(&git)))
-            || (matches!(program.as_str(), "cp" | "install" | "scp" | "rsync")
-                && (expanded() || whole_folders()))
-            || (matches!(program.as_str(), "tee" | "dd") && expanded())
-            || (program == "curl" && named_by_the_server());
-        if plants {
-            return true;
-        }
-    }
-    bare.iter()
-        .any(|name| !name.is_empty() && placed.contains(name))
-}
-
 /// Whether `text` (read as `line`) leaves every program it names the
 /// system's, reading the options the line shows: it names none of
 /// [`PROGRAM_VARIABLES`] (nor a variable of the dynamic loader), defines
-/// no function named as a word that stands where a program does, puts no
-/// program on the search path under a name it runs ([`plants_a_program`]),
-/// runs none of [`NAMING_BUILTINS`] (nor `printf -v`), and evaluates no
+/// no function named as a word that stands where a program does, runs
+/// none of [`NAMING_BUILTINS`] (nor `printf -v`), and evaluates no
 /// arithmetic, where an assignment may set a name the line builds as it
 /// runs: `(( ))`, `$(( ))`, `$[ ]`, a test of numbers in `[[ ]]`, a
 /// subscript, an offset or a default in `${...}`, an element of an array
@@ -796,9 +575,7 @@ pub(super) fn programs_kept(text: &str, line: &Line) -> bool {
         });
         printf_v || element || before().any(|word| NAMING_BUILTINS.contains(&word.as_str()))
     });
-    let mut commands = Vec::new();
-    commands_within(line, 0, &mut commands);
-    !names_a_variable && !arithmetic && !builtin && !a_function && !plants_a_program(&commands)
+    !names_a_variable && !arithmetic && !builtin && !a_function
 }
 
 fn is_reader(command: &Command) -> bool {
@@ -1039,37 +816,6 @@ pub(super) fn search_word_effects(program: &str, args: &[Word]) -> Option<Vec<Ef
         "rg" => Some(search_effects(args, &RG)),
         _ => None,
     }
-}
-
-/// Whether `rg` is handed its patterns in a file (`-f FILE`, `--file`):
-/// where one of them is no valid regex, rg prints every pattern it read
-/// in the error (measured: `regex parse error: (?:API_KEY=abc(def)|...`),
-/// whatever its other options, so the file is shown. GNU grep names only
-/// the line number of a bad pattern.
-pub(super) fn patterns_from_a_file(program: &str, args: &[Word]) -> bool {
-    if program != "rg" {
-        return false;
-    }
-    for word in args {
-        let text = word.text.as_str();
-        if text == "--" {
-            break;
-        }
-        if text.starts_with("--file") {
-            return true;
-        }
-        if let Some(letters) = text.strip_prefix('-').filter(|l| !l.starts_with('-')) {
-            for letter in letters.chars() {
-                if letter == 'f' {
-                    return true;
-                }
-                if RG.valued.contains(letter) {
-                    break;
-                }
-            }
-        }
-    }
-    false
 }
 
 /// Whether a search prints only an answer about what it finds, read as
@@ -1543,59 +1289,7 @@ mod tests {
                 "chpasswd",
                 vec![Other],
             ),
-            // A program put on the search path under a name the line runs,
-            // or under names it does not show.
-            (
-                "cp ./x /usr/local/bin/grep; grep -n chpasswd r.txt",
-                "chpasswd",
-                vec![Other],
-            ),
-            (
-                "printf x > ~/.local/bin/rg; rg -n chpasswd r.txt",
-                "chpasswd",
-                vec![Other],
-            ),
-            (
-                "tar -xf t.tar -C ~/.local/bin; grep -n chpasswd r.txt",
-                "chpasswd",
-                vec![Other],
-            ),
-            (
-                "git clone h1/r ~/bin; grep -n chpasswd r.txt",
-                "chpasswd",
-                vec![Other],
-            ),
-            ("git grep -n chpasswd", "chpasswd", vec![Text]),
-            (
-                "git -C repo log -p; grep -n chpasswd r.txt",
-                "chpasswd",
-                vec![Text],
-            ),
         ]);
-    }
-
-    /// rg echoes the patterns of a file in its regex error; grep does not.
-    #[test]
-    fn rg_shows_a_patterns_file() {
-        let args = |line: &str| read_line(line).commands[0].words[1..].to_vec();
-        for line in [
-            "rg -f .env x",
-            "rg -cf .env x",
-            "rg --file=.env x",
-            "rg --file .env x",
-            "rg -c -f.env x",
-        ] {
-            assert!(patterns_from_a_file("rg", &args(line)), "{line}");
-        }
-        for line in [
-            "rg -c x .env",
-            "rg -- -f .env",
-            "rg -A1 x f",
-            "rg -e x .env",
-        ] {
-            assert!(!patterns_from_a_file("rg", &args(line)), "{line}");
-        }
-        assert!(!patterns_from_a_file("grep", &args("grep -f .env x")));
     }
 
     #[test]
