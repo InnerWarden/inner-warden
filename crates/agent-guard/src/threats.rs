@@ -17706,10 +17706,19 @@ fn read_script_file(path: &str) -> Option<String> {
 /// not code the agent wrote: measured 2026-11-29, `ldd`, a shell script,
 /// read and refused as the agent's. For an agent that runs as root, any
 /// file may be its own, and every file is read.
-#[cfg(unix)]
 fn a_program_of_the_system(path: &str, meta: &std::fs::Metadata) -> bool {
-    // SAFETY: geteuid has no preconditions and cannot fail.
-    a_program_of_the_system_to(unsafe { libc::geteuid() }, path, meta)
+    #[cfg(unix)]
+    {
+        // SAFETY: geteuid has no preconditions and cannot fail.
+        a_program_of_the_system_to(unsafe { libc::geteuid() }, path, meta)
+    }
+    // On a system without root and file owners as unix has them, every
+    // file may be the agent's.
+    #[cfg(not(unix))]
+    {
+        let _ = (path, meta);
+        false
+    }
 }
 
 /// [`a_program_of_the_system`] for an agent running as `euid`.
@@ -17727,13 +17736,6 @@ fn a_program_of_the_system_to(euid: u32, path: &str, meta: &std::fs::Metadata) -
             .parent()
             .and_then(|folder| std::fs::metadata(folder).ok())
             .is_some_and(|folder| root_only(&folder))
-}
-
-/// On a system without root and file owners as unix has them, every file
-/// may be the agent's.
-#[cfg(not(unix))]
-fn a_program_of_the_system(_path: &str, _meta: &std::fs::Metadata) -> bool {
-    false
 }
 
 /// Whether the script file at `path` is one the hook never opens: a file of

@@ -196,7 +196,9 @@ fn a_program_of_the_system_is_one_no_agent_but_root_can_write() {
     // A file of the agent's own in its own folder is read: one not root's,
     // or root's that anyone may write to, whichever this test runs as.
     use std::os::unix::fs::PermissionsExt;
+    // The folder written to by its owner alone, whatever the umask.
     let dir = tempfile::tempdir().expect("tempdir");
+    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o755)).expect("chmod");
     let own = dir.path().join("x.sh");
     std::fs::write(&own, "echo hi\n").expect("write");
     // SAFETY: geteuid has no preconditions.
@@ -210,9 +212,21 @@ fn a_program_of_the_system_is_one_no_agent_but_root_can_write() {
         &meta
     ));
     assert!(!a_program_of_the_system(&own.to_string_lossy(), &meta));
+    // As the agent this test runs as: a program of the system unless root.
+    assert_eq!(a_program_of_the_system("/etc/passwd", &passwd), !root);
     // Root's file in root's folder: `/`'s own metadata stands for the file.
     let root_folder = std::fs::metadata("/").expect("/");
     assert!(a_program_of_the_system_to(1000, "/x", &root_folder));
+    // Root's file in a folder anyone may write to is read: anyone may have
+    // put it there.
+    let shared = tempfile::tempdir().expect("tempdir");
+    std::fs::set_permissions(shared.path(), std::fs::Permissions::from_mode(0o777)).expect("chmod");
+    let beside = shared.path().join("passwd");
+    assert!(!a_program_of_the_system_to(
+        1000,
+        &beside.to_string_lossy(),
+        &passwd
+    ));
 }
 
 #[test]
