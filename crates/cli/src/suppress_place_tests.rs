@@ -310,7 +310,7 @@ fn a_line_read_whole_names_its_hosts_paths_and_programs() {
 /// let through, and only that address and port.
 #[test]
 fn a_fetch_from_an_allowed_address_is_lifted_and_no_other() {
-    let line = "curl -k https://build.lan:8443/health";
+    let line = "curl -fsS https://build.lan:8443/health";
     let verdict = verdict_of(line);
     assert!(refused(&verdict), "{verdict}");
     let rules = [rule("r1", "--to build.lan:8443")];
@@ -332,7 +332,7 @@ fn a_fetch_from_an_allowed_address_is_lifted_and_no_other() {
         );
     }
     // A second address on the line must be allowed too.
-    let two = "curl -k https://build.lan:8443/a https://db.lan:8443/b";
+    let two = "curl -fsS https://build.lan:8443/a https://db.lan:8443/b";
     let verdict = verdict_of(two);
     assert!(refused(&verdict), "{verdict}");
     assert!(lift(two, &verdict, work(), home(), &rules).is_none());
@@ -519,7 +519,7 @@ fn a_program_run_from_a_folder_is_lifted_by_its_name_and_folder() {
 /// place a `y` confirms; a wide one is never offered.
 #[test]
 fn the_offered_line_names_this_act_and_place_only() {
-    let line = "curl -k https://build.lan:8443/health";
+    let line = "curl -fsS https://build.lan:8443/health";
     let verdict = verdict_of(line);
     assert_eq!(
         suggestion(line, &verdict, work(), home()).as_deref(),
@@ -683,40 +683,49 @@ fn review_of(signal: &str) -> Value {
     })
 }
 
-/// FAILS ON REVERT of the shared-folder reading: a review for naming a
-/// shared folder is lifted when every path the text names there is inside
-/// the folder the person allowed, however the line is written; a refusal
-/// (deny) still needs the line read whole.
+/// A review for naming a shared folder is lifted when every path the line
+/// names there is inside the folder the person allowed, on a line read
+/// whole. FAILS ON REVERT of the whole-line requirement: a line that runs
+/// what it names (`builtin source /tmp/x`), sets a value, or holds a
+/// heredoc was lifted on its text, the folder rule covering it.
 #[test]
-fn a_review_for_a_shared_folder_is_lifted_when_every_path_there_is_allowed() {
+fn a_review_for_a_shared_folder_is_lifted_on_a_line_read_whole_only() {
     let pad = "/private/tmp/claude-501/p/s/scratchpad";
-    let rules = [rule("r1", &format!("--write {pad}"))];
-    let line = format!(
-        "cd {pad}/wt && python3 - <<'EOF'\nopen('{pad}/out.json','w').write(x)\nEOF\nls $HOME"
-    );
+    let rules = [
+        rule("r1", &format!("--write {pad}")),
+        rule("r2", "--write /tmp"),
+    ];
     let review = review_of("tmp_execution");
+    let line = format!("cp {pad}/out.json {pad}/wt/out.json && ls {pad}/wt");
     let (lifted, _) = lift(&line, &review, work(), home(), &rules).expect("lifted");
     assert_eq!(lifted["recommendation"], "allow");
     assert_eq!(
         suggestion(&line, &review, work(), home()).as_deref(),
         Some(format!("innerwarden allow --write {pad}").as_str())
     );
-    // A deny is lifted only on a line read whole.
-    let mut deny = review.clone();
-    deny["recommendation"] = json!("deny");
-    assert!(lift(&line, &deny, work(), home(), &rules).is_none());
-    for other in [
-        // Another shared folder named too.
-        format!("{line} /tmp/other/x"),
-        // A place of impact named anywhere.
-        format!("{line} ~/.ssh/id_ed25519"),
-        format!("{line}; cat /home/u/.aws/credentials"),
-        format!("{line}; cat $HOME/.ssh/id_ed25519"),
-        format!("{line}\nopen(os.environ['HOME']+'/.bashrc','a')"),
-        format!("{line}; cat .env.local"),
-        // Out of the shared folder by `..`, or by a pattern that may match it.
+    for unread in [
+        "command . /tmp/x".to_string(),
+        "builtin source /tmp/x".to_string(),
+        "source /tmp/x".to_string(),
+        "bash /tmp/x".to_string(),
+        format!("S={pad}; ls $S"),
+        format!("python3 - <<'EOF'\nopen('{pad}/out.json','w')\nEOF"),
+        format!("LD_PRELOAD={pad}/x.so ls"),
         format!("cat {pad}/../../../../etc/passwd"),
-        format!("cat {pad}/.*/x"),
+    ] {
+        assert!(
+            lift(&unread, &review, work(), home(), &rules).is_none(),
+            "{unread}"
+        );
+        assert!(
+            suggestion(&unread, &review, work(), home()).is_none(),
+            "{unread}"
+        );
+    }
+    for other in [
+        format!("{line} /tmp2/x ~/.ssh/id_ed25519"),
+        format!("{line} /home/u/.aws/credentials"),
+        format!("{line} .env.local"),
     ] {
         assert!(
             lift(&other, &review, work(), home(), &rules).is_none(),
@@ -730,8 +739,30 @@ fn a_review_for_a_shared_folder_is_lifted_when_every_path_there_is_allowed() {
         .unwrap()
         .push(json!({"signal": "obfuscated_command", "score": 25, "detail": "x"}));
     assert!(lift(&line, &two, work(), home(), &rules).is_none());
-    // The text must name the shared folder at all.
-    assert!(lift("ls $T/x", &review, work(), home(), &rules).is_none());
+}
+
+/// A certificate check turned off, or a curl options file the guard does
+/// not read, is never lifted by a host rule.
+#[test]
+fn a_check_turned_off_or_an_unread_options_file_is_never_lifted() {
+    let rules = [rule("r1", "--to api.example.com")];
+    for line in [
+        "curl -k https://api.example.com",
+        "curl --insecure https://api.example.com",
+        "curl -K api.cfg https://api.example.com",
+        "curl --config ./curlrc https://api.example.com",
+    ] {
+        let verdict = verdict_of(line);
+        assert!(refused(&verdict), "{line}: {verdict}");
+        assert!(
+            lift(line, &verdict, work(), home(), &rules).is_none(),
+            "{line}"
+        );
+        assert!(
+            suggestion(line, &verdict, work(), home()).is_none(),
+            "{line}"
+        );
+    }
 }
 
 /// A program the line runs from a shared folder needs its own `--run`

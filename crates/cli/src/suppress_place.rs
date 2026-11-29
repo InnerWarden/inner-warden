@@ -1292,7 +1292,9 @@ fn simple_commands(line: &str) -> Option<Vec<SimpleCommand>> {
 /// lifts it.
 pub fn act_of(signal: &str, detail: &str) -> Option<Act> {
     match signal {
-        "bare_ip_fetch" | "internal_network_target" | "tls_verification_disabled" => Some(Act::To),
+        // A certificate check turned off, or an options file the guard does
+        // not read, is no place: no rule lifts it.
+        "bare_ip_fetch" | "internal_network_target" => Some(Act::To),
         "insecure_permissions" => Some(Act::Write),
         "dangerous_command" => {
             let what = detail.strip_prefix("dangerous command: ").unwrap_or(detail);
@@ -1512,21 +1514,16 @@ pub fn liftable(
             return Err("the line reaches a credential address");
         }
     }
-    // An act is read from the line whole. A shared folder named is read from
-    // the text, on a review only: the default posture already lets a review
-    // run once the person is asked, and every place named is checked above.
-    if !acts.is_empty() && facts.is_none() {
+    // Every act is read from the line whole, a shared folder named too: a
+    // line the reader cannot take whole (a value, a substitution, a
+    // heredoc, a program that runs another) says nothing of what it runs.
+    if facts.is_none() {
         return Err("the line does not read whole");
     }
     let shared = if names_shared {
         let shared = shared_mentions(line, home).ok_or("a shared folder's path leaves it")?;
         if shared.is_empty() {
             return Err("the shared folder is not named in the line");
-        }
-        if facts.is_none()
-            && verdict.get("recommendation").and_then(Value::as_str) != Some("review")
-        {
-            return Err("the line does not read whole");
         }
         shared
     } else {
@@ -1823,8 +1820,8 @@ pub fn confirmation_text(request: &Request) -> String {
         ),
         Act::To => format!(
             "Lets an AI agent reach {} where the guard refused only that (an address, an internal \
-             host, a check of its certificate turned off, a file posted to it), on a line it \
-             reads whole.",
+             host, a file posted to it), on a line it reads whole. A certificate check turned off \
+             stays refused.",
             request.place
         ),
         Act::Run => format!(
