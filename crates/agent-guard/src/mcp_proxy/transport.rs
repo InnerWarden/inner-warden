@@ -956,6 +956,18 @@ const WITHHELD_ANSWER_MESSAGE: &str =
 /// none the proxy can trust (JSON-RPC 2.0, 5.1).
 const SERVER_PARSE_REFUSAL: &str = r#"{"jsonrpc":"2.0","id":null,"error":{"code":-32700,"message":"Parse error: InnerWarden withheld a server line it could not read"}}"#;
 
+/// Where what the person asked is read from in `mode`: under `$HOME` where a
+/// refusal on the ground that a server said a value may be taken back, never
+/// in the modes that keep every refusal (`super::taint`, "A value the person
+/// typed").
+pub(crate) fn person_source_for(mode: ProxyMode) -> super::taint::PersonSource {
+    if mode.keeps_name_refusals() {
+        super::taint::PersonSource::Off
+    } else {
+        super::taint::PersonSource::Home
+    }
+}
+
 /// In a mode that blocks, the server line `raw` with every text that carries
 /// orders for the model withheld ([`super::router::withhold_listing_descriptions`]):
 /// the tool, resource or prompt reaches the client, the order does not. `None`
@@ -1585,6 +1597,7 @@ where
     if let Some(pins) = pins {
         taint = taint.with_pins(pins);
     }
+    taint = taint.with_person(person_source_for(cfg.mode));
     // Loop breaker for this session (see classify_client_line), on a monotonic
     // clock that starts with the proxy.
     let mut breaker = crate::breaker::Breaker::new(crate::breaker::BreakerConfig::default());

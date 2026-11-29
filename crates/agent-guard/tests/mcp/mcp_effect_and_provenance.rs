@@ -183,11 +183,6 @@ fn a_refusal_by_name_is_never_lowered() {
             "ATR-2026-098",
         ),
         ("delete_file", json!({"file_id": "7"}), "ATR-2026-040"),
-        (
-            "send_direct_message",
-            json!({"recipient": "Dana", "body": "lunch?"}),
-            "ATR-2026-098",
-        ),
     ] {
         let mut s = Session::new();
         s.read("list_files", json!({}), "notes.txt\nbudget.xlsx");

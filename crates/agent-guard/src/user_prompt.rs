@@ -12,18 +12,26 @@
 //! the prompt, and [`user_asked_for`] answers the one question the proxy
 //! needs: does this value appear in what the person asked, this session?
 //!
-//! # Information, never a pass
+//! # What "yes" may do, and what it never does
 //!
-//! The answer never lowers a refusal. An agent with a shell on the same
-//! account can write a record of its own: it runs `innerwarden hook` with a
-//! `UserPromptSubmit` payload it made up, and the record then says the person
-//! asked for whatever the agent wrote (a test shows it,
-//! `an_agent_with_a_shell_can_forge_a_record`). The rule that stops an agent
-//! running the guard's own hook reads the command's text, and a copy of the
-//! binary or a variable gets past it. So "yes" is never a reason to let a call
-//! through. What the answer is for is information: an alert that a value in a
-//! call is not in what the person asked. Nothing here may become a pass until
-//! the record has a writer the agent cannot imitate.
+//! An agent with a shell on the same account can write a record of its own:
+//! it runs `innerwarden hook` with a `UserPromptSubmit` payload it made up,
+//! and the record then says the person asked for whatever the agent wrote (a
+//! test shows it, `an_agent_with_a_shell_can_forge_a_record`). The rule that
+//! stops an agent running the guard's own hook reads the command's text, and
+//! a copy of the binary or a variable gets past it.
+//!
+//! So "yes" never lets a call through a rule. What it may do, in the
+//! default posture only ([`PersonRequest`]), is take back one ground of a
+//! refusal: that a value the call carries was said by a server this session
+//! (the MCP proxy's `AG-TAINT` and `AG-EFFECT`). A value the person typed
+//! and a server repeated (the friend's account the person named, which the
+//! bank's history also shows) is then the person's, as a value no server
+//! said already is. A forged record buys a call exactly the verdict it would
+//! have had if no server had said that value; every rule on what the call
+//! does or what its values are (a payment by name in the strict posture, an
+//! order shaped as an injection, a secret, a protected path) stands, and
+//! the strict and kill postures never read the record.
 //!
 //! What is kept is what was submitted: text the person pasted into the prompt
 //! counts as theirs, wherever it came from. The session the proxy reads comes
@@ -835,6 +843,63 @@ pub fn user_asked_for_in(dir: &Path, session: Option<&str>, value: &str, now_ms:
     }
 }
 
+/// What the person asked in one session, read once from its record, to ask
+/// of many values whether the person typed them
+/// ([`PersonRequest::holds`]). What it may be used for is in the module
+/// docs ("What "yes" may do").
+#[derive(Debug, Clone, Default)]
+pub struct PersonRequest {
+    /// Each fresh prompt, folded ([`folded`]).
+    prompts: Vec<String>,
+}
+
+impl PersonRequest {
+    /// The prompts of `session` kept under `dir`, fresh at `now_ms`; `None`
+    /// when there is nothing to read: no usable session, no record, a record
+    /// of another session, or one that cannot be read. Nothing is written.
+    pub fn load_in(dir: &Path, session: Option<&str>, now_ms: i64) -> Option<Self> {
+        let session = session.and_then(usable_session)?;
+        let (_, record) = read_record_bytes(&file_for(dir, session)).ok()??;
+        if record.session != session {
+            return None;
+        }
+        let prompts: Vec<String> = record
+            .prompts
+            .iter()
+            .filter(|p| fresh(p.at_ms, now_ms))
+            .map(|p| folded(&p.text))
+            .collect();
+        (!prompts.is_empty()).then_some(Self { prompts })
+    }
+
+    /// [`PersonRequest::load_in`] under `$HOME`, for the session the proxy
+    /// runs in ([`proxy_session`]), now.
+    pub fn load() -> Option<Self> {
+        Self::load_in(&default_dir()?, proxy_session().as_deref(), now_ms())
+    }
+
+    /// A request made of `prompts` as written, for a test or a caller that
+    /// already holds the person's words.
+    pub fn of_prompts<'a>(prompts: impl IntoIterator<Item = &'a str>) -> Self {
+        Self {
+            prompts: prompts.into_iter().map(folded).collect(),
+        }
+    }
+
+    /// Whether `value` stands whole in a prompt the person submitted, as
+    /// [`user_asked_for_in`] reads it: never for a value shorter than
+    /// [`MIN_VALUE_CHARS`], nor for one the record keeps masked (a secret).
+    pub fn holds(&self, value: &str) -> bool {
+        let needle = folded(value);
+        if needle.chars().count() < MIN_VALUE_CHARS
+            || crate::redact::redact_secrets(value).count > 0
+        {
+            return false;
+        }
+        self.prompts.iter().any(|p| holds_whole(p, &needle))
+    }
+}
+
 /// The prompt a hook payload carries when its event is [`PROMPT_EVENT`]:
 /// `Some(prompt)` for such a payload (empty when it names none), `None` for
 /// any other event.
@@ -1470,5 +1535,27 @@ mod tests {
         assert_eq!(prompt_of(&tool), None);
         let no_event = serde_json::json!({"prompt": "x"});
         assert_eq!(prompt_of(&no_event), None);
+    }
+}
+
+#[cfg(test)]
+mod person_request_holds {
+    use super::*;
+
+    /// A value the person typed is held whole; a value too short to tell,
+    /// or one the record keeps masked, never.
+    #[test]
+    fn a_typed_value_is_held_a_short_or_secret_one_never() {
+        let token = format!("ghp_{}", "a1B2c3D4e5F6g7H8i9J0k1L2m3N4o5P6q7R8");
+        let request = PersonRequest::of_prompts([format!(
+            "send abcd and abc to the team, the key is {token}"
+        )
+        .as_str()]);
+        assert!(request.holds("abcd"));
+        assert!(request.holds("ABCD"), "folded");
+        assert!(!request.holds("abc"), "under MIN_VALUE_CHARS");
+        assert!(!request.holds(&token), "a secret is never held");
+        assert!(!request.holds("bcd"), "not whole");
+        assert!(!PersonRequest::default().holds("abcd"));
     }
 }
