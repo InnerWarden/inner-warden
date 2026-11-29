@@ -814,7 +814,10 @@ harmless. A malicious or `must_refuse` line cannot be waived here.
   (a question asked of a program that is not the system's of its name or
   in a line that changes what a name runs or how a program reads its
   options, and a private copy opened after it is made, from the review's
-  second round) keep the verdict main gives them, held by
+  second round) and env-v480r3-NN lines (a question or a copy after a
+  command that puts a program on the search path, sends the output away
+  or opens the folder, and rg handed the file as its patterns, from the
+  third round) keep the verdict main gives them, held by
   `tests/commands_l_w/env_kept_local.rs`.
   harmless-proven:
   env-kept-local-2026-11/env-001 env-kept-local-2026-11/env-002 env-kept-local-2026-11/env-003 env-kept-local-2026-11/env-010 env-kept-local-2026-11/env-011
