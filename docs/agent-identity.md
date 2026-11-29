@@ -328,7 +328,9 @@ subvolumes and snapshots: a snapshot made before the jail started, in a folder
 the jail shows, still holds the files the jail hides (`.env`, `secrets/`, each
 `--deny-read` path), and a program in the jail can read them there. Keep such
 snapshots out of the project and out of the folders the jail shows. The jail
-shares the host's network, where abstract unix sockets live. On Linux 6.12 or later
+shares the host's network, where abstract unix sockets live (on Linux 6.7 or later
+its programs connect over TCP only to the ports the agent declares, see
+[features](features.md)). On Linux 6.12 or later
 with landlock in the LSM list, the jail's command starts under Landlock's abstract
 socket scope, so a program in it cannot connect to an abstract unix socket made outside the jail,
 a desktop's X server among them; TCP, unix sockets reached by a path and abstract

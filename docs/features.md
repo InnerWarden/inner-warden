@@ -125,6 +125,22 @@ list, with every limit.
   settings `HTTP_PROXY`, `HTTPS_PROXY`, `FTP_PROXY`, `ALL_PROXY` and
   `NO_PROXY`, in capitals or lowercase); `--pass-env NAME` hands in any other, and `contain` names every
   variable it kept out, never a value.
+  On Linux 6.7 or later (Landlock) the jail's programs connect over TCP only
+  to the ports the agent declares: 443 (its model), the port of a proxy
+  setting or of a `*_BASE_URL` handed in, OpenClaw's gateway for OpenClaw,
+  and each `--allow-port N`; `--allow-net` opens every port. The rule is by
+  port, not by host (another host on 443 is reached), UDP is not limited,
+  and a server on another port, the host's or the jail's own (a test
+  suite's local server, a local model), is out of reach until
+  `--allow-port` names it. On an older kernel the jail says so and shares
+  every port. Every jail hides the home's credentials by class, the same
+  folders and files the hook never opens (`~/.kube`, `~/.azure`,
+  `~/.gcloud`, `~/.config/gcloud`, `~/.docker`, `~/.config/gh/hosts.yml`,
+  `~/.cargo/credentials.toml`, `~/.git-credentials`, `~/.netrc`, other
+  agents' logins), where the jail shows them; on Linux `~/.config` is
+  read-only in it, and the hook inside runs in the posture you chose
+  (`agents connect`), shown read-only so a program in the jail cannot
+  change it.
   `--agent openclaw` (Linux) jails OpenClaw instead of Claude Code: the jail
   shows `~/.openclaw` writable (sessions, databases, workspace) and, read-only
   over it, every place OpenClaw 2026.9.7's documentation says it loads code
