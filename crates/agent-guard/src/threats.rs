@@ -4555,32 +4555,19 @@ impl Looks {
 }
 
 /// Whether a word of `content`, as the shell reads its words, holds
-/// `kernel` (in any case): the verb that changes the kernel protection
-/// must be written for a reading to have read it. The text a substitution,
-/// an array or an input of a command holds is read too, a few levels deep;
-/// past them, any `kernel` in the text counts, a comment's too.
+/// `kernel` (in any case), or the text a command is handed on its input
+/// does: the verb that changes the kernel protection must be written for a
+/// reading to have read it. A word holds the substitutions and arrays
+/// written in it; a comment is no word.
 fn words_say_kernel(content: &str) -> bool {
-    words_say_kernel_at(content, 0)
-}
-
-/// [`words_say_kernel`], `depth` texts in.
-fn words_say_kernel_at(content: &str, depth: u8) -> bool {
-    if depth > KERNEL_TEXT_DEPTH {
-        return content.to_ascii_lowercase().contains("kernel");
-    }
-    let line = crate::shell_words::read_line(content);
     let holds = |text: &str| text.to_ascii_lowercase().contains("kernel");
-    line.commands.iter().any(|command| {
-        command.words.iter().any(|word| holds(&word.text))
-            || command
-                .inputs
-                .iter()
-                .any(|input| words_say_kernel_at(input, depth + 1))
-    }) || line
-        .nested
+    crate::shell_words::read_line(content)
+        .commands
         .iter()
-        .chain(&line.arrays)
-        .any(|inner| words_say_kernel_at(inner, depth + 1))
+        .any(|command| {
+            command.words.iter().any(|word| holds(&word.text))
+                || command.inputs.iter().any(|input| holds(input))
+        })
 }
 
 /// The refusal the words of `content` earn, read once for the three things
@@ -17721,11 +17708,17 @@ fn read_script_file(path: &str) -> Option<String> {
 /// file may be its own, and every file is read.
 #[cfg(unix)]
 fn a_program_of_the_system(path: &str, meta: &std::fs::Metadata) -> bool {
+    // SAFETY: geteuid has no preconditions and cannot fail.
+    a_program_of_the_system_to(unsafe { libc::geteuid() }, path, meta)
+}
+
+/// [`a_program_of_the_system`] for an agent running as `euid`.
+#[cfg(unix)]
+fn a_program_of_the_system_to(euid: u32, path: &str, meta: &std::fs::Metadata) -> bool {
     use std::os::unix::fs::MetadataExt;
     // Writable by the group or by others.
     const SHARED_WRITE: u32 = 0o022;
-    // SAFETY: geteuid has no preconditions and cannot fail.
-    if unsafe { libc::geteuid() } == 0 {
+    if euid == 0 {
         return false;
     }
     let root_only = |meta: &std::fs::Metadata| meta.uid() == 0 && meta.mode() & SHARED_WRITE == 0;
@@ -22076,23 +22069,24 @@ fn persisted_commands(kind: PersistedKind, text: &str) -> String {
 /// `> ~/.netrc`), a step of persistence the read rules hold.
 fn without_written_files(segment: &str) -> Option<String> {
     let words = shell_tokens(segment);
-    let mut dropped = false;
     let a_key_file =
         |target: &str| matches!(check_sensitive_path(target), Some(".pem" | ".key" | ".pfx"));
     let mut kept: Vec<&str> = Vec::with_capacity(words.len());
-    let mut index = 0usize;
-    while let Some(word) = words.get(index) {
-        index += 1;
-        let rest = word
+    let mut dropped = false;
+    let mut rest = words.iter().map(String::as_str).peekable();
+    while let Some(word) = rest.next() {
+        let operator = word
             .trim_start_matches(|c: char| c.is_ascii_digit())
             .trim_start_matches('&');
-        if !rest.starts_with('>') || rest.starts_with(">&") || rest.starts_with(">(") {
+        // A duplication (`>&2`) or a process substitution (`>(cmd)`) names
+        // no key file: it is kept with every other word.
+        let Some(glued) = operator.strip_prefix('>') else {
             kept.push(word);
             continue;
-        }
-        let glued = rest.trim_start_matches('>').trim_start_matches('|');
+        };
+        let glued = glued.trim_start_matches('>').trim_start_matches('|');
         let target = if glued.is_empty() {
-            words.get(index).map(String::as_str)
+            rest.peek().copied()
         } else {
             Some(glued)
         };
@@ -22103,7 +22097,7 @@ fn without_written_files(segment: &str) -> Option<String> {
         dropped = true;
         if glued.is_empty() {
             // The target is the next word.
-            index += 1;
+            rest.next();
         }
     }
     dropped.then(|| kept.join(" "))

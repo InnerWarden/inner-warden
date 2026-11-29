@@ -4214,9 +4214,9 @@ const SCRIPT_FILE_BUDGET: std::time::Duration = if cfg!(debug_assertions) {
     std::time::Duration::from_millis(2000)
 };
 
-/// The stack of the thread that reads a script file: the reading recurses
-/// as deep as it does on the hook's own thread.
-const SCRIPT_FILE_STACK: usize = 16 * 1024 * 1024;
+/// The stack of the thread that reads a script file, 16 MiB: the reading
+/// recurses as deep as it does on the hook's own thread, which has 8.
+const SCRIPT_FILE_STACK: usize = 16_777_216;
 
 /// How many readings of script files the process keeps: one line is judged
 /// more than once by the hook (as sent, its notes blanked, its mentions
@@ -4343,21 +4343,13 @@ fn script_file_findings(
     // What the reader of inline code says of the code, as it says it of
     // the same code given inline ([`crate::shell::inline_code_reading`]).
     let reading = crate::shell::inline_code_reading(&script.payload);
+    // The file is one command: no download stands before it on the line.
     if reading.runs_download {
         charge(
             &mut found,
             "dangerous_command",
             40,
             INLINE_RUNS_DOWNLOAD.into(),
-        );
-    } else if (reading.unread || reading.code_unread)
-        && crate::shell::inline_unread_after_download(&script.payload)
-    {
-        charge(
-            &mut found,
-            "dangerous_command",
-            40,
-            INLINE_UNREAD_AFTER_DOWNLOAD.into(),
         );
     }
     if reading.unread {

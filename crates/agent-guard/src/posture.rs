@@ -181,6 +181,10 @@ pub const HIGH_CERTAINTY_INLINE_DETAILS: &[&str] = &[
     "inline code runs a line or code it cannot read after the line downloads",
 ];
 
+/// How many script files' names [`high_certainty_signal`] takes off a
+/// finding: a line reads files two deep.
+const SCRIPT_FILE_NAMES_READ: usize = 4;
+
 /// Whether one charged signal of a verdict is in the high-certainty class.
 ///
 /// A finding read from a script file the line runs is asked as the same
@@ -192,11 +196,17 @@ pub const HIGH_CERTAINTY_INLINE_DETAILS: &[&str] = &[
 /// as `python3 <file>` / `bash <file>` from their repositories, 265 refused
 /// under the default posture, most for a doubt of this kind.
 pub fn high_certainty_signal(name: &str, score: u64, detail: &str) -> bool {
-    if detail.starts_with(crate::mcp::SCRIPT_FILE_UNREAD) {
-        return false;
-    }
-    if let Some(found) = crate::mcp::script_file_finding(detail) {
-        return high_certainty_signal(name, score, found);
+    // A file read inside a file is said inside its name: each name taken
+    // off, as many as a line reads files deep, and a few more.
+    let mut detail = detail;
+    for _ in 0..SCRIPT_FILE_NAMES_READ {
+        if detail.starts_with(crate::mcp::SCRIPT_FILE_UNREAD) {
+            return false;
+        }
+        match crate::mcp::script_file_finding(detail) {
+            Some(found) => detail = found,
+            None => break,
+        }
     }
     if HIGH_CERTAINTY_SIGNALS.contains(&name) {
         return true;

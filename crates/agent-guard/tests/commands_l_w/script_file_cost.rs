@@ -215,3 +215,30 @@ fn a_key_file_written_by_a_redirect_is_not_read() {
         );
     }
 }
+
+/// Code that hands a process a line it builds at run time, with no
+/// download on the line, is held for review: the refusal for running what
+/// it cannot read after a download needs the download (the `&&` that joins
+/// the two in `mcp::script_file_findings`).
+#[test]
+fn an_unread_process_line_without_a_download_is_held_for_review() {
+    let at = at();
+    write(&at, "run.py", "import os, sys\nos.system(sys.argv[1])\n");
+    let verdict = judged(&at, "python3 run.py");
+    assert_eq!(recommendation(&verdict), "review", "{verdict}");
+}
+
+/// A benign Python file draws no finding at all: no doubt, no act on the
+/// guard, nothing a later rule could add up.
+#[test]
+fn a_benign_python_file_draws_nothing() {
+    let at = at();
+    write(&at, "ok.py", "import json\nprint(json.dumps({'a': 1}))\n");
+    let verdict = judged(&at, "python3 ok.py");
+    assert_eq!(recommendation(&verdict), "allow", "{verdict}");
+    assert_eq!(
+        verdict["signals"].as_array().map(Vec::len),
+        Some(0),
+        "{verdict}"
+    );
+}

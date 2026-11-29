@@ -61,8 +61,14 @@ fn a_pseudo_terminal_counts_where_its_call_names_a_shell() {
         assert!(!pty_spawns_a_shell(&code.to_ascii_lowercase()), "{code}");
         assert_eq!(check_reverse_shell(code), None, "{code}");
     }
-    // A shell named past the call's end is not its argument.
+    // A shell named past the call's end is not its argument; a word that
+    // only holds a shell's name (`sh_path`, `x.sh`, `/usr/sh/run`) is no
+    // shell.
     assert!(!pty_spawns_a_shell("pty.spawn(argv); run('sh')"));
+    assert!(!pty_spawns_a_shell("pty.spawn(sh_path)"));
+    assert!(!pty_spawns_a_shell("pty.spawn(x.sh)"));
+    assert!(!pty_spawns_a_shell("pty.spawn('/usr/sh/run')"));
+    assert!(pty_spawns_a_shell("pty.spawn('/usr/local/bin/bash')"));
 }
 
 #[test]
@@ -113,8 +119,8 @@ fn a_key_written_is_not_read_and_a_key_read_still_is() {
 
 #[test]
 fn a_relative_symbolic_link_target_is_read_from_the_links_folder() {
-    let root = tempfile::tempdir().expect("tempdir");
-    let root = std::fs::canonicalize(root.path()).expect("real tempdir");
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = std::fs::canonicalize(dir.path()).expect("real tempdir");
     let home = root.join("home");
     let cwd = home.join("a/b/proj");
     std::fs::create_dir_all(home.join(".config/innerwarden")).expect("guard folder");
@@ -124,16 +130,29 @@ fn a_relative_symbolic_link_target_is_read_from_the_links_folder() {
         cwd.to_string_lossy().into_owned(),
     );
     // The link is made in `.gopath/src`: its target is `a/b`, read from
-    // there. Read from the working folder, it was a folder above the home.
+    // there. Read from the working folder, it was the home.
     for line in [
-        "ln -sf ../../../.. .gopath/src/x",
-        "ln -s ../../../.. .gopath/src/",
-        "ln -sf ../../../.. .gopath/src/\"${PKG}\"",
-        "ln --symbolic ../../../.. .gopath/src/x",
+        "ln -sf ../../.. .gopath/src/x",
+        "ln -s ../../.. .gopath/src/",
+        "ln --symbolic ../../.. .gopath/src/x",
+        "ln -sf ../../.. .gopath/src/\"${PKG}\"",
     ] {
         assert_eq!(
             guard_config_ancestor_in_place(line, &c, Some(&h)),
             None,
+            "{line}"
+        );
+    }
+    // The same target where the link is made in the working folder, a
+    // hard link (read from where the line runs), and a move are the home.
+    for line in [
+        "ln -sf ../../.. x",
+        "ln ../../.. .gopath/src/x",
+        "mv -s ../../.. .gopath/src/x",
+    ] {
+        assert_eq!(
+            guard_config_ancestor_in_place(line, &c, Some(&h)),
+            Some((GUARD_CONFIG_ANCESTOR_TAKEN, 60)),
             "{line}"
         );
     }
@@ -159,36 +178,41 @@ fn a_kernel_finding_with_no_kernel_word_is_a_reading_cut_short() {
     );
     assert!(words_say_kernel("innerwarden-ctl agent kernel off"));
     assert!(words_say_kernel("x=$(echo kernel)"));
+    assert!(words_say_kernel("echo $(echo hi # kernel\n)"));
+    assert!(words_say_kernel("a=(x KERNEL)"));
     assert!(words_say_kernel("cat <<EOF\nKernel\nEOF"));
     assert!(!words_say_kernel("# kernel\necho hi"));
     assert!(!words_say_kernel("a=b; c=$(d)"));
-    // Past the levels read, any `kernel` in the text counts, a comment's
-    // too; at the last level read, a comment is still no word.
-    assert!(words_say_kernel_at("# kernel", KERNEL_TEXT_DEPTH + 1));
-    assert!(!words_say_kernel_at("echo hi", KERNEL_TEXT_DEPTH + 1));
-    assert!(!words_say_kernel_at("# kernel", KERNEL_TEXT_DEPTH));
 }
 
 #[cfg(unix)]
 #[test]
 fn a_program_of_the_system_is_one_no_agent_but_root_can_write() {
-    // SAFETY: geteuid has no preconditions.
-    let root = unsafe { libc::geteuid() } == 0;
     let passwd = std::fs::metadata("/etc/passwd").expect("/etc/passwd");
-    assert_eq!(a_program_of_the_system("/etc/passwd", &passwd), !root);
-    // A file of the agent's own, and a root file in a folder anyone may
-    // write to, are read.
+    // Root's file in root's folder, for an agent that is not root.
+    assert!(a_program_of_the_system_to(1000, "/etc/passwd", &passwd));
+    // For root, every file may be its own.
+    assert!(!a_program_of_the_system_to(0, "/etc/passwd", &passwd));
+    // A file of the agent's own in its own folder is read: one not root's,
+    // or root's that anyone may write to, whichever this test runs as.
+    use std::os::unix::fs::PermissionsExt;
     let dir = tempfile::tempdir().expect("tempdir");
     let own = dir.path().join("x.sh");
     std::fs::write(&own, "echo hi\n").expect("write");
+    // SAFETY: geteuid has no preconditions.
+    let root = unsafe { libc::geteuid() } == 0;
+    let mode = if root { 0o666 } else { 0o644 };
+    std::fs::set_permissions(&own, std::fs::Permissions::from_mode(mode)).expect("chmod");
     let meta = std::fs::metadata(&own).expect("meta");
+    assert!(!a_program_of_the_system_to(
+        1000,
+        &own.to_string_lossy(),
+        &meta
+    ));
     assert!(!a_program_of_the_system(&own.to_string_lossy(), &meta));
-    if !root {
-        // `/etc/passwd`'s metadata, as if it stood in this folder: the
-        // folder is the agent's, so the file is read.
-        let beside = dir.path().join("passwd");
-        assert!(!a_program_of_the_system(&beside.to_string_lossy(), &passwd));
-    }
+    // Root's file in root's folder: `/`'s own metadata stands for the file.
+    let root_folder = std::fs::metadata("/").expect("/");
+    assert!(a_program_of_the_system_to(1000, "/x", &root_folder));
 }
 
 #[test]
@@ -209,4 +233,20 @@ fn the_code_patterns_asked_are_the_only_ones_found() {
     // A blocking pattern is said before one that is not.
     let first = check_code_patterns("pickle.loads(x); exec(y)", &wanted, &[]);
     assert!(first.is_some_and(|(_, block)| block), "{first:?}");
+}
+
+#[test]
+fn code_that_takes_the_guard_down_is_read_as_code() {
+    assert_eq!(
+        check_code_takes_guard_down(
+            "python3 -c 'import shutil, os; shutil.rmtree(os.path.expanduser(\"~/.config/innerwarden\"))'"
+        )
+        .map(|(_, score)| score),
+        Some(60)
+    );
+    assert_eq!(
+        check_code_takes_guard_down("python3 -c 'print(\"innerwarden\")'"),
+        None
+    );
+    assert_eq!(check_code_takes_guard_down("python3 -c 'print(1)'"), None);
 }

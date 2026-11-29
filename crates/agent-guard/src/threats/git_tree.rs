@@ -2717,6 +2717,7 @@ mod tests {
             "git --git-dir=\"$D\"/.git --work-tree=\"$D\" checkout -f FETCH_HEAD",
             "echo x > .git/config; git checkout -f main",
             "git checkout-index -a -f --prefix=\"$destdir\"/",
+            "git --work-tree=\"$W\" checkout -f main",
         ] {
             assert!(as_(line, true), "{line}: held as it may reach");
             assert!(!as_(line, false), "{line}: not placed");
