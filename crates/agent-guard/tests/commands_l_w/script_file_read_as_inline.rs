@@ -92,6 +92,7 @@ fn a_script_file_is_judged_as_the_code_it_runs() {
 /// A shebang script run directly (`./x`) and `source`/`.` of a file with a
 /// payload are read the same way.
 #[test]
+#[cfg(unix)]
 fn a_shebang_script_and_a_sourced_file_are_read() {
     let at = at();
     write(&at, "x", &format!("#!/bin/bash\n{REVERSE_SH}"));
@@ -148,6 +149,7 @@ fn reading_a_file_or_a_benign_script_is_not_refused() {
 /// A file larger than the cap, a symlink (not followed) and a binary stay
 /// judged by the command line alone: they are not read.
 #[test]
+#[cfg(unix)]
 fn an_over_cap_symlinked_or_binary_file_is_left_as_today() {
     let at = at();
     // Exactly at the 256 KiB cap: a reverse shell padded to the cap is still

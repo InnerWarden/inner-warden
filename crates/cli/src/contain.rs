@@ -2718,6 +2718,8 @@ pub fn credential_places(home: &Path, agent: &str, macos: bool) -> Vec<PathBuf> 
 /// word of the posture the person chose, read from the posture file under
 /// `home` as the guard reads it, or nothing where it names none (a hook
 /// that reads nothing there runs strict, as it would on the host).
+/// Only a Linux jail mounts it.
+#[cfg(any(target_os = "linux", test))]
 pub fn posture_for_jail(home: &Path) -> &'static str {
     innerwarden_agent_guard::posture::read_posture_file(home)
         .map_or("", innerwarden_agent_guard::posture::Posture::word)
