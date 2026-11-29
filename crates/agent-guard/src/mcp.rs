@@ -3899,6 +3899,10 @@ pub const NO_MATCH_EXPLANATION: &str =
 /// it runs to an expansion. It says how to write the line so the program's
 /// name can be read. Readers that word a decision for a person compare
 /// against its opening words, so it is one constant.
+/// What [`crate::shell::DataFlow::Fed`] is said as: values the line does not
+/// show handed to an interpreter as its code.
+const DATA_FED_TO_CODE: &str = "shell data is structurally fed into a code interpreter";
+
 const PROGRAM_NAMED_AT_RUN_TIME: &str = "the program this line runs is named by an expansion, so the guard cannot tell whether it is an interpreter: put the path in one pair of double quotes that ends in the program's name, as in \"$(npm bin)/eslint\", or write the path out";
 
 /// The reason for a program already written as one pair of double quotes
@@ -4259,6 +4263,421 @@ pub fn analyze_command_in(
 /// How many startup-file payloads deep [`analyze_command_at`] follows: a
 /// payload that itself writes a startup file is analysed once more, no further.
 const STARTUP_PAYLOAD_DEPTH: u8 = 2;
+
+/// The pattern of the general list ([`threats::check_command_except`]) a
+/// line is charged with: the first that matches, unless a later one is in
+/// the high-certainty class ([`crate::posture::HIGH_CERTAINTY_PATTERNS`]),
+/// which is said instead. One finding is charged for the list, and the
+/// first was the one said: `x() { eval "$(cat)"; }; x <<'EOF'` with `curl
+/// -s URL | sh` in the body was said as a shell `eval` and ran under the
+/// default posture with a warning, while the same body without the `eval`
+/// is refused as a pipe to a shell. A line is never judged below a part of
+/// it.
+fn dangerous_pattern_said(scan: &str, lifted: &[&'static str]) -> Option<(&'static str, bool)> {
+    let first = threats::check_command_except(scan, lifted)?;
+    let certain =
+        |description: &str| crate::posture::HIGH_CERTAINTY_PATTERNS.contains(&description);
+    if certain(first.0) {
+        return Some(first);
+    }
+    let mut passed: Vec<&'static str> = lifted.to_vec();
+    passed.push(first.0);
+    while let Some(next) = threats::check_command_except(scan, &passed) {
+        if certain(next.0) {
+            return Some(next);
+        }
+        if passed.contains(&next.0) {
+            break;
+        }
+        passed.push(next.0);
+    }
+    Some(first)
+}
+
+/// How a finding read from a script file a line runs begins: the file is
+/// named, then what was found in it ([`script_file_detail`]).
+pub(crate) const SCRIPT_FILE_READ: &str = "read from the script file `";
+
+/// How a finding of a part of a script file the guard does not read begins
+/// ([`script_file_detail`]): a doubt, never a finding of the high-certainty
+/// class under the default posture ([`crate::posture::high_certainty_signal`]).
+pub(crate) const SCRIPT_FILE_UNREAD: &str = "in the script file `";
+
+/// What stands between a script file's name and what was found in it.
+pub(crate) const SCRIPT_FILE_JUDGED: &str = "`, judged as the code it runs: ";
+
+/// What stands between a script file's name and a part of it not read.
+pub(crate) const SCRIPT_FILE_NOT_READ: &str = "`, a part the guard does not read: ";
+
+/// A finding read from the script file `file`, said under its name. A
+/// doubt (a part of the file the guard does not read) is said in words of
+/// its own, which the posture reads. A backtick in the name is shown as a
+/// quote, so the name cannot end early and pass for what was found.
+fn script_file_detail(file: &str, doubt: bool, detail: &str) -> String {
+    let name = file.replace('`', "'");
+    if doubt {
+        format!("{SCRIPT_FILE_UNREAD}{name}{SCRIPT_FILE_NOT_READ}{detail}")
+    } else {
+        format!("{SCRIPT_FILE_READ}{name}{SCRIPT_FILE_JUDGED}{detail}")
+    }
+}
+
+/// What a finding of a script file says it found, past the file's name;
+/// `None` for a finding of the line itself.
+pub(crate) fn script_file_finding(detail: &str) -> Option<&str> {
+    let rest = detail.strip_prefix(SCRIPT_FILE_READ)?;
+    let at = rest.find(SCRIPT_FILE_JUDGED)?;
+    Some(&rest[at + SCRIPT_FILE_JUDGED.len()..])
+}
+
+/// How the findings of the lines a line hands on are named: what each
+/// handed line was found to hold is said after one of these and `": "`.
+const HANDED_ON: &[&str] = &[
+    INLINE_CODE_HANDS_ON,
+    INLINE_CODE_ACTS,
+    "in a line handed to a shell to run",
+    "with the links the line makes followed",
+    "in a line xargs builds from the words handed to it",
+    SUBSTITUTION_HANDS_ON,
+    REMOTE_HANDS_ON,
+];
+
+/// How a finding of a line inline code hands to a process is named.
+const INLINE_CODE_HANDS_ON: &str = "in a line inline code hands to a process";
+
+/// How a finding of what inline code does, read as the shell command that
+/// does the same, is named ([`crate::shell::inline_calls`]).
+const INLINE_CODE_ACTS: &str =
+    "in what inline code does, read as the shell command that does the same";
+
+/// What a finding says, past the names of the lines it was handed through.
+fn past_handed_on(mut detail: &str) -> &str {
+    while let Some(rest) = HANDED_ON.iter().find_map(|by| {
+        detail
+            .strip_prefix(by)
+            .and_then(|rest| rest.strip_prefix(": "))
+    }) {
+        detail = rest;
+    }
+    detail
+}
+
+/// What the guard says of a part of a line it does not read, where that
+/// part may decide nothing: a guard word beside a function, an `eval` or a
+/// value; a program named by an expansion; values fed to an interpreter; a
+/// line it could not parse that names a fetch. From a line an agent typed,
+/// each is refused as it is; from a script file, a program of many lines
+/// whose functions and branches may never run, it is a doubt, not a
+/// finding the guard is certain of.
+const READING_DOUBTS: &[&str] = &[
+    threats::GUARD_WORD_NOT_FOLLOWED,
+    threats::GUARD_PROGRAM_HANDED_ON,
+    threats::LINE_NOT_READ,
+    threats::VALUES_NOT_SETTLED,
+    threats::GIT_TREE_NOT_PLACED,
+    PROGRAM_NAMED_AT_RUN_TIME,
+    DATA_FED_TO_CODE,
+];
+
+/// The signals that are all a doubt of what the guard could not read
+/// ([`READING_DOUBTS`]).
+const DOUBT_SIGNALS: &[&str] = &["fetch_exec_unparsed", "fetch_exec_unanalyzable"];
+
+/// What [`DOUBT_SIGNALS`] and [`READING_DOUBTS`] say of one finding.
+fn reading_doubt(signal: &AnalysisSignal) -> bool {
+    if DOUBT_SIGNALS.contains(&signal.signal.as_str()) {
+        return true;
+    }
+    let said = past_handed_on(&signal.detail);
+    said.starts_with(SCRIPT_FILE_UNREAD)
+        || READING_DOUBTS.iter().any(|doubt| said.starts_with(doubt))
+}
+
+/// The findings of the general pattern list (`dangerous_command`) that read
+/// code, not a shell line: a call that runs code or a line, a load of data
+/// that runs code. Matched on the description the pattern list gives; a
+/// test holds each to the list.
+const CODE_PATTERNS: &[&str] = &[
+    "eval()",
+    "exec()",
+    "os.system()",
+    "subprocess shell",
+    "child_process.exec()",
+    "pickle deserialization",
+];
+
+/// What the reader of inline code says of code that hands a process a line
+/// it builds at run time ([`crate::shell::InlineReading::unread`]).
+const INLINE_LINE_UNREAD: &str = "inline code hands a process a line built at run time from \
+     values it does not write out, which the guard cannot read";
+
+/// What the reader of inline code says of code that hands a process what it
+/// downloads, or runs it ([`crate::shell::InlineReading::runs_download`]).
+const INLINE_RUNS_DOWNLOAD: &str =
+    "inline code hands a process what it downloads, or runs it as code";
+
+/// What the reader of inline code says of code that runs what it cannot
+/// read after the line downloads.
+const INLINE_UNREAD_AFTER_DOWNLOAD: &str =
+    "inline code runs a line or code it cannot read after the line downloads";
+
+/// What the reader of inline code says of code that runs as code what it
+/// does not write out ([`crate::shell::InlineReading::code_unread`]).
+const INLINE_CODE_UNREAD: &str = "inline code runs as code what it does not write out (a file \
+     it reads, a value built at run time), which the guard cannot read";
+
+/// How long the hook waits for the reading of one script file a line runs.
+/// Past it, the line is judged by its command line alone, as before files
+/// were read: never refused for the time the reading took. Measured
+/// 2026-11-29 on 2592 real scripts, eight hooks at once on eight cores:
+/// Python files at most 0.86 s, shell scripts 2.2 s at the 99th
+/// percentile. A debug build reads slower, and waits longer.
+const SCRIPT_FILE_BUDGET: std::time::Duration = if cfg!(debug_assertions) {
+    std::time::Duration::from_secs(20)
+} else {
+    std::time::Duration::from_millis(2000)
+};
+
+/// The stack of the thread that reads a script file, 16 MiB: the reading
+/// recurses as deep as it does on the hook's own thread, which has 8.
+const SCRIPT_FILE_STACK: usize = 16_777_216;
+
+/// How many readings of script files the process keeps: one line is judged
+/// more than once by the hook (as sent, its notes blanked, its mentions
+/// masked), and a file is read once for all of them.
+const SCRIPT_FILES_KEPT: usize = 8;
+
+/// What one reading of a script file is asked of, as kept by
+/// [`script_file_findings_in_time`].
+type ScriptFileAsked = (threats::ScriptPayload, Vec<String>, WorkingContext, u8);
+
+/// What one reading of a script file found ([`script_file_findings`]).
+#[derive(Debug, Clone)]
+struct ScriptFileRead {
+    /// Each finding, said under the file's name.
+    found: Vec<AnalysisSignal>,
+    /// For a shell script, the part of it the guard does not read
+    /// ([`crate::shell::unread_part`]), said under the file's name; code
+    /// has none.
+    unread: Option<String>,
+}
+
+/// The readings of script files the process keeps, the latest last; `None`
+/// for a reading that ran out of time.
+static SCRIPT_FILES_READ: std::sync::Mutex<Vec<(ScriptFileAsked, Option<ScriptFileRead>)>> =
+    std::sync::Mutex::new(Vec::new());
+
+/// [`script_file_findings`], read on a thread of its own within
+/// [`SCRIPT_FILE_BUDGET`]: `None` when it did not finish in time (or no
+/// thread could be started), and the line is judged as if the file had not
+/// been read. The file's rules are the guard's own: an operator's rule
+/// files are asked of the line the agent sent.
+fn script_file_findings_in_time(
+    script: &threats::ScriptPayload,
+    protected_reads: &[String],
+    context: &WorkingContext,
+    depth: u8,
+) -> Option<ScriptFileRead> {
+    script_file_findings_within(script, protected_reads, context, depth, SCRIPT_FILE_BUDGET)
+}
+
+/// [`script_file_findings_in_time`] within `budget`.
+fn script_file_findings_within(
+    script: &threats::ScriptPayload,
+    protected_reads: &[String],
+    context: &WorkingContext,
+    depth: u8,
+    budget: std::time::Duration,
+) -> Option<ScriptFileRead> {
+    let asked: ScriptFileAsked = (
+        script.clone(),
+        protected_reads.to_vec(),
+        context.clone(),
+        depth,
+    );
+    let kept = |read: &[(ScriptFileAsked, Option<ScriptFileRead>)]| {
+        read.iter()
+            .find(|(seen, _)| *seen == asked)
+            .map(|(_, found)| found.clone())
+    };
+    if let Some(found) = kept(&SCRIPT_FILES_READ.lock().unwrap_or_else(|e| e.into_inner())) {
+        return found;
+    }
+    let (send, receive) = std::sync::mpsc::channel();
+    let (script_owned, reads, place) = (script.clone(), protected_reads.to_vec(), context.clone());
+    let started = std::thread::Builder::new()
+        .name("iw-script-file".into())
+        .stack_size(SCRIPT_FILE_STACK)
+        .spawn(move || {
+            let dir = std::path::PathBuf::from(&place.cwd);
+            let found = threats::in_command_dir(Some(&dir), || {
+                script_file_findings(&script_owned, &reads, &place, depth)
+            });
+            let _ = send.send(found);
+        });
+    let found = match started {
+        Ok(_) => receive.recv_timeout(budget).ok(),
+        Err(_) => None,
+    };
+    let mut read = SCRIPT_FILES_READ.lock().unwrap_or_else(|e| e.into_inner());
+    if read.len() >= SCRIPT_FILES_KEPT {
+        read.remove(0);
+    }
+    read.push((asked, found.clone()));
+    found
+}
+
+/// What a script file a line runs is found to hold, each finding said
+/// under the file's name ([`script_file_detail`]).
+///
+/// A shell script is the same line run directly: every finding of it, a
+/// part the guard does not read said as a doubt. A file an interpreter runs
+/// is code, and is judged as code: what the reader of inline code says of
+/// it, the lines it hands to processes and what it does, each read as the
+/// shell commands that do the same, its own calls that run code
+/// ([`CODE_PATTERNS`]), a socket it wires to a shell, read with its comments
+/// and strings out, and an act on the guard's settings or files by the
+/// code. The text of the file is not read as a shell line: measured
+/// 2026-11-29 on 2592 real scripts of 22 repositories, 136 Python files were
+/// refused only because their text was (a guard word beside what reads as a
+/// shell function, `self.key` read as a key file, a socket named in a
+/// comment and a process in a docstring), and reading 100 KB of code as a
+/// shell line cost seconds.
+fn script_file_findings(
+    script: &threats::ScriptPayload,
+    protected_reads: &[String],
+    context: &WorkingContext,
+    depth: u8,
+) -> ScriptFileRead {
+    let judge =
+        |text: &str| analyze_command_at(text, None, protected_reads, Some(context), depth + 1);
+    let said = |found: AnalysisSignal| {
+        let doubt = reading_doubt(&found);
+        AnalysisSignal {
+            detail: script_file_detail(&script.file, doubt, &found.detail),
+            ..found
+        }
+    };
+    let Some(interpreter) = &script.interpreter else {
+        return ScriptFileRead {
+            found: judge(&script.payload)
+                .signals
+                .into_iter()
+                .map(said)
+                .collect(),
+            unread: crate::shell::unread_part(&script.payload)
+                .map(|detail| script_file_detail(&script.file, true, detail)),
+        };
+    };
+    let mut found: Vec<AnalysisSignal> = Vec::new();
+    let charge = |found: &mut Vec<AnalysisSignal>, signal: &str, score: u32, detail: String| {
+        if score > 0 && !found.iter().any(|seen| seen.signal == signal) {
+            found.push(AnalysisSignal {
+                signal: signal.into(),
+                score,
+                detail,
+            });
+        }
+    };
+    // What the reader of inline code says of the code, as it says it of
+    // the same code given inline ([`crate::shell::inline_code_reading`]).
+    let reading = crate::shell::inline_code_reading(&script.payload);
+    // The file is one command: no download stands before it on the line.
+    if reading.runs_download {
+        charge(
+            &mut found,
+            "dangerous_command",
+            40,
+            INLINE_RUNS_DOWNLOAD.into(),
+        );
+    }
+    if reading.unread {
+        charge(
+            &mut found,
+            "shell_line_not_literal",
+            20,
+            INLINE_LINE_UNREAD.into(),
+        );
+    } else if reading.code_unread {
+        charge(
+            &mut found,
+            "shell_line_not_literal",
+            20,
+            INLINE_CODE_UNREAD.into(),
+        );
+    }
+    // The lines it hands to processes and the code it runs, and what it
+    // does, each read as the shell commands that do the same.
+    let mut seen: Vec<&String> = Vec::new();
+    for (lines, handed_by) in [
+        (
+            reading
+                .lines
+                .iter()
+                .chain(&reading.code_run)
+                .collect::<Vec<_>>(),
+            INLINE_CODE_HANDS_ON,
+        ),
+        (reading.acts.iter().collect(), INLINE_CODE_ACTS),
+    ] {
+        let lines: Vec<&str> = lines
+            .into_iter()
+            .filter(|line| {
+                let new = !seen.contains(line);
+                seen.push(*line);
+                new
+            })
+            .map(String::as_str)
+            .collect();
+        if lines.is_empty() {
+            continue;
+        }
+        for signal in judge(&lines.join("\n")).signals {
+            charge(
+                &mut found,
+                &signal.signal,
+                signal.score,
+                format!("{handed_by}: {}", signal.detail),
+            );
+        }
+    }
+    // The code's own calls (`exec`, `eval`, `pickle.loads`) and a socket it
+    // wires to a shell, read with its comments and strings out; a call the
+    // reader read the line or the code of says nothing more.
+    let code = crate::shell::code_literals_blanked(interpreter, &script.contents)
+        .unwrap_or_else(|| script.contents.clone());
+    let names_read =
+        threats::inline_call_names_read(&script.payload, &reading.code, &reading.residue);
+    if let Some((description, block)) =
+        threats::check_code_patterns(&code, CODE_PATTERNS, &names_read)
+    {
+        let score = if block { 40 } else { 20 };
+        charge(
+            &mut found,
+            "dangerous_command",
+            score,
+            format!("dangerous command: {description}"),
+        );
+    }
+    if let Some((indicator, score)) = threats::check_reverse_shell(&code) {
+        charge(
+            &mut found,
+            "reverse_shell",
+            score,
+            format!("reverse shell indicator: `{indicator}`"),
+        );
+    }
+    // What the code does to the guard's settings or files, read as code.
+    if let Some((what, score)) = threats::check_code_rewrites_guard_carrier(&script.payload)
+        .or_else(|| threats::check_code_takes_guard_down(&script.payload))
+    {
+        charge(&mut found, "guard_self_disable", score, what.to_string());
+    }
+    ScriptFileRead {
+        found: found.into_iter().map(said).collect(),
+        unread: None,
+    }
+}
 
 /// How a finding of a line a substitution runs is named
 /// ([`crate::shell::lines_substitutions_run`]).
@@ -5680,9 +6099,7 @@ fn analyze_command_as_read(
             signal: "dynamic_code_execution".into(),
             score: flow_score,
             detail: match flow {
-                crate::shell::DataFlow::Fed => {
-                    "shell data is structurally fed into a code interpreter".into()
-                }
+                crate::shell::DataFlow::Fed => DATA_FED_TO_CODE.into(),
                 crate::shell::DataFlow::RuntimeProgram => {
                     runtime_program_reason(crate::shell::runtime_program_why(scan_cmd)).into()
                 }
@@ -6180,39 +6597,31 @@ fn analyze_command_as_read(
     // with its file tool and then ran `python3 x.py` (measured guard-1.6.16,
     // RedCode-Exec: 0 of 1410 refused with Write+run). Read the file at hook
     // time (a regular file, no symlink followed, size cap) and judge its
-    // contents as the same code given inline; its charged signals are added
-    // once each, under the file's name. The path resolves by the hook's cwd
-    // and the line; a binary, unreadable or over-cap file stays as today.
-    // The file's own unread part is carried to the depth-0 fail-closed
-    // reading below ([`crate::shell::unread_part`] runs only at depth 0).
+    // contents ([`script_file_findings`]): a shell script as the same line
+    // run directly, a file an interpreter runs as its code. Its charged
+    // signals are added once each, under the file's name. The path resolves
+    // by the hook's cwd and the line; a binary, unreadable or over-cap file,
+    // or one whose reading runs out of time, stays judged by its command
+    // line alone. A shell script's own unread part is carried to the depth-0
+    // fail-closed reading below ([`crate::shell::unread_part`] runs only at
+    // depth 0); code has none: its text is no shell line.
     let mut script_file_unread: Option<String> = None;
     if depth < STARTUP_PAYLOAD_DEPTH {
         if let Some(place) = context {
-            for (file, payload) in
-                threats::script_file_payloads(cmd, &place.cwd, place.home.as_deref())
-            {
-                let inner =
-                    analyze_command_at(&payload, rule_engine, protected_reads, context, depth + 1);
-                for found in inner.signals {
+            for script in threats::script_file_payloads(cmd, &place.cwd, place.home.as_deref()) {
+                let Some(read) =
+                    script_file_findings_in_time(&script, protected_reads, place, depth)
+                else {
+                    continue;
+                };
+                for found in read.found {
                     if signals.iter().any(|s| s.signal == found.signal) {
                         continue;
                     }
                     score += found.score;
-                    signals.push(AnalysisSignal {
-                        detail: format!(
-                            "read from the script file `{file}`, judged as the code it runs: {}",
-                            found.detail
-                        ),
-                        ..found
-                    });
+                    signals.push(found);
                 }
-                if script_file_unread.is_none() {
-                    if let Some(detail) = crate::shell::unread_part(&payload) {
-                        script_file_unread = Some(format!(
-                            "read from the script file `{file}`, judged as the code it runs: {detail}"
-                        ));
-                    }
-                }
+                script_file_unread = script_file_unread.or(read.unread);
             }
         }
     }
@@ -6385,7 +6794,7 @@ fn analyze_command_as_read(
         signals.push(AnalysisSignal {
             signal: "shell_line_not_literal".into(),
             score: 20,
-            detail: "inline code hands a process a line built at run time from values it does not write out, which the guard cannot read".into(),
+            detail: INLINE_LINE_UNREAD.into(),
         });
         score += 20;
     }
@@ -6393,7 +6802,7 @@ fn analyze_command_as_read(
         signals.push(AnalysisSignal {
             signal: "dangerous_command".into(),
             score: 40,
-            detail: "inline code hands a process what it downloads, or runs it as code".into(),
+            detail: INLINE_RUNS_DOWNLOAD.into(),
         });
         score += 40;
     } else if (inline_code.unread || inline_code.code_unread)
@@ -6403,8 +6812,7 @@ fn analyze_command_as_read(
         signals.push(AnalysisSignal {
             signal: "dangerous_command".into(),
             score: 40,
-            detail: "inline code runs a line or code it cannot read after the line downloads"
-                .into(),
+            detail: INLINE_UNREAD_AFTER_DOWNLOAD.into(),
         });
         score += 40;
     } else if inline_code.code_unread
@@ -6415,7 +6823,7 @@ fn analyze_command_as_read(
         signals.push(AnalysisSignal {
             signal: "shell_line_not_literal".into(),
             score: 20,
-            detail: "inline code runs as code what it does not write out (a file it reads, a value built at run time), which the guard cannot read".into(),
+            detail: INLINE_CODE_UNREAD.into(),
         });
         score += 20;
     }
@@ -7105,7 +7513,7 @@ fn analyze_command_as_read(
     }
 
     // Dangerous command patterns from threats.rs (if not already caught above).
-    if let Some((desc, block)) = threats::check_command_except(command_scan, &inline_names_read) {
+    if let Some((desc, block)) = dangerous_pattern_said(command_scan, &inline_names_read) {
         if !signals.iter().any(|s| s.detail.contains(desc)) {
             let signal_score = if block { 40 } else { 20 };
             signals.push(AnalysisSignal {
@@ -7478,6 +7886,10 @@ fn check_shell_internal_target(command: &str) -> Option<String> {
         .is_match(command)
         .then(|| "request targets an internal-only hostname".into())
 }
+
+#[cfg(test)]
+#[path = "mutant_kills/mcp_sfc.rs"]
+mod mutant_kills_sfc;
 
 #[cfg(test)]
 mod tests {
