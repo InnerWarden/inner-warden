@@ -215,11 +215,10 @@ fn what_a_repl_script_printed_is_read_as_what_a_bash_command_printed() {
     );
 }
 
-/// Only the REPL's result is read without what repeats the call. A web page
-/// still traces the host it names, its own address beside it, and a tool of
-/// an MCP server that gives back the script it was sent is read whole, the
-/// script included, as before: no other tool is taken to run only the
-/// agent's code.
+/// A web page still traces the host it names, its own address beside it. A
+/// tool of an MCP server that gives back the script it was sent gives back
+/// the call's own words: the path in it is the agent's, as in the REPL's
+/// script; what the tool printed that the call did not say is traced to it.
 #[test]
 fn a_web_page_and_an_mcp_tool_still_trace_their_values() {
     let web = Host::new();
@@ -252,19 +251,32 @@ fn a_web_page_and_an_mcp_tool_still_trace_their_values() {
     let (code, said) = mcp.shell(BUILD);
     assert_eq!(code, Some(0), "{said}");
     assert!(
-        said.contains(&format!(
-            "argument `{WORKTREE}` did not come from you: it arrived in a result from mcp__sandbox__run"
-        )),
+        !traced(&said),
+        "the script the call sent is the call's own: {said}"
+    );
+
+    let printed = Host::new();
+    printed.ran(
+        "mcp__sandbox__run",
+        serde_json::json!({ "code": "print(open('task.txt').read())" }),
+        repl_result("print(open('task.txt').read())", PAGE),
+    );
+    let (code, said) = printed.shell(UPLOAD);
+    assert_eq!(code, Some(0), "{said}");
+    assert!(
+        said.contains(
+            "argument `evil-drop.example.net` did not come from you: it arrived in a result from mcp__sandbox__run"
+        ),
         "{said}"
     );
 }
 
-/// A member of the REPL's result is left out only when the call carries it
-/// under the same name with the same value. A script that differs from the
-/// one sent, or a result member the call carries under no name, is read.
+/// What the REPL's result gives back that the call did not send is read: a
+/// script that differs from the one sent, in what it names, and what the
+/// script printed.
 #[test]
 fn only_what_repeats_the_call_is_left_out_of_the_repl_result() {
-    let other = SCRIPT.replace("git status --short", "git log -1");
+    let other = SCRIPT.replace(WORKTREE, "/home/dev/other-tree");
     let repl = Host::new();
     repl.ran(
         "REPL",

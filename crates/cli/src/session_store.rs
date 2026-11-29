@@ -77,21 +77,39 @@ fn now_ms() -> i64 {
 /// The PostToolUse half of the two-step defence. Same best-effort contract as
 /// [`record_call`]: it can never fail a tool call, because it runs after the
 /// tool already ran.
-pub fn record_tool_result(session: Option<&str>, tool: &str, result: &str) {
-    record_tool_result_at(session, tool, result, store_path());
+///
+/// `call` is every string of the call's input: a value of the result the
+/// call itself wrote keeps the provenance it had there
+/// ([`PersistedSession::record_call_result`]).
+pub fn record_call_result(session: Option<&str>, tool: &str, call: &[String], result: &str) {
+    record_call_result_at(session, tool, call, result, store_path());
 }
 
+/// [`record_call_result_at`] for a result whose call is not known.
+#[cfg(test)]
 fn record_tool_result_at(session: Option<&str>, tool: &str, result: &str, path: Option<PathBuf>) {
+    record_call_result_at(session, tool, &[], result, path);
+}
+
+fn record_call_result_at(
+    session: Option<&str>,
+    tool: &str,
+    call: &[String],
+    result: &str,
+    path: Option<PathBuf>,
+) {
     let Some(session) = session.map(str::trim).filter(|s| !s.is_empty()) else {
         return;
     };
     let Some(path) = path else { return };
     let now = now_ms();
     let (session, tool, result) = (session.to_string(), tool.to_string(), result.to_string());
+    let call = call.to_vec();
     save_after_answer(path, now, move |store| {
         let entry = store.sessions.entry(session).or_default();
         entry.last_seen_ms = now;
-        say_dropped(entry.state.record_tool_result(&tool, &result, now));
+        let call: Vec<&str> = call.iter().map(String::as_str).collect();
+        say_dropped(entry.state.record_call_result(&tool, &call, &result, now));
     });
 }
 

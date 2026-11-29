@@ -897,6 +897,7 @@ dependencies = [
 name = "innerwarden-agent-guard"
 version = "1.6.16"
 dependencies = [
+ "aho-corasick",
  "anyhow",
  "base64",
  "chrono",
