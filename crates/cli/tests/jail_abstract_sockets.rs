@@ -247,6 +247,12 @@ print('PROBE outside=%s own=%s tcp=%s' % (
             project.path().to_str().unwrap(),
         ])
         .args(["--pass-env", "IW_OUT", "--pass-env", "IW_TCP"])
+        // The factory jail opens outgoing TCP only to the ports it is
+        // told of: the probe's own is one.
+        .args([
+            "--allow-port",
+            &tcp.local_addr().unwrap().port().to_string(),
+        ])
         .args(["--", python, "-c", script])
         .env("HOME", home.path())
         .env("IW_GRAPH_FILE", graph.path().join("graph.json"))

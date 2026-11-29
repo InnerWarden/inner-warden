@@ -3,8 +3,9 @@
 //! systemd user unit or the link that enables it, a login environment, an
 //! upstart job, a D-Bus service. Those folders are read-only in the jail,
 //! made empty first where they were not there, and a rename of a folder
-//! above one does not take that away. The agent's own folder in
-//! `~/.config` stays writable.
+//! above one does not take that away. The rest of `~/.config` is the
+//! person's settings and is read-only in the jail too: no agent the jail
+//! runs keeps its own state there.
 #![cfg(target_os = "linux")]
 
 use std::io::Write;
@@ -62,8 +63,8 @@ echo DONE
 "#;
 
 /// A real jail: every place the session runs from on its own refuses the
-/// write, and a rename of the folder above one is refused too; the
-/// agent's own folder in `~/.config` takes it. On the host afterwards
+/// write, and a rename of the folder above one is refused too; so does
+/// any other folder of `~/.config`, read-only in the end. On the host afterwards
 /// nothing of the jail's is in those folders: the folders the launcher
 /// made for the jail stay there, empty.
 ///
@@ -130,13 +131,10 @@ fn a_jail_cannot_leave_what_the_session_runs_at_the_next_login() {
         );
     }
     assert!(
-        stdout.lines().any(|l| l == "agent ok"),
+        stdout.lines().any(|l| l == "agent refused"),
         "{stdout}\n{stderr}"
     );
-    assert_eq!(
-        std::fs::read_to_string(h.join(".config/myagent/state")).unwrap(),
-        "kept\n"
-    );
+    assert!(!h.join(".config/myagent/state").exists());
     for dir in [
         ".config/autostart",
         ".config/systemd",
@@ -219,9 +217,9 @@ echo DONE
 /// desktop's launchers and flatpak's exported services refuse the write,
 /// in the home and under the `XDG_CONFIG_HOME` and `XDG_DATA_HOME` the
 /// person's environment names (here inside `~/.local`, which the jail
-/// writes), and the folders above them cannot be renamed; the agent's own
-/// folder in `~/.config` takes the write. On the host afterwards nothing
-/// of the jail's is in those folders.
+/// writes), and the folders above them cannot be renamed; any other
+/// folder of `~/.config` refuses the write too. On the host afterwards
+/// nothing of the jail's is in those folders.
 ///
 /// FAILS ON REVERT: cover only the six login folders (git's config and the
 /// rest land on the host), or only `~/.config` (the `XDG_CONFIG_HOME`
@@ -275,9 +273,10 @@ fn a_jail_cannot_leave_what_your_programs_run_next_as_you() {
         );
     }
     assert!(
-        stdout.lines().any(|l| l == "agent ok"),
+        stdout.lines().any(|l| l == "agent refused"),
         "{stdout}\n{stderr}"
     );
+    assert!(!h.join(".config/myagent/state").exists());
     // Nothing of the jail's on the host: the folders the launcher made
     // stay there, empty.
     for dir in [
