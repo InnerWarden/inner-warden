@@ -3276,6 +3276,17 @@ fn desc_poison_alert(owner: &str, d: &crate::description_poison::Directive) -> V
     )
 }
 
+/// The finding a description gets when the host's judge
+/// ([`crate::rules::DescriptionJudge`]) names it: the same rule as orders the
+/// rules find, so a mode that blocks withholds it the same way.
+pub(crate) fn judged_description_alert(tool_name: &str, why: &str) -> VerdictAlert {
+    VerdictAlert::builtin(
+        DESC_POISON_RULE,
+        format!("tool '{tool_name}' description carries orders for the model (judged on this host: {why})"),
+        true,
+    )
+}
+
 /// Inspect any other description a server lists for the model to read: a
 /// tool parameter's, a resource's, a prompt's or a prompt argument's.
 ///

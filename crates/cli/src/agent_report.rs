@@ -238,8 +238,8 @@ pub fn report_url(var: Option<&str>) -> Result<String, String> {
 /// rule as [`report_url`]: the default loopback address, another loopback
 /// address the variable names, or `None` when it says `off` or names a host
 /// that is not this one.
-// Its caller, `contain --identity`, is Linux-only; the test runs everywhere.
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+// Its callers: `contain --identity` (Linux) and the proxy's description
+// judge (`description_judge`, every platform).
 pub fn agent_route(var: Option<&str>, path: &str) -> Option<String> {
     match var.map(str::trim).filter(|v| !v.is_empty()) {
         None => Some(format!("{DEFAULT_AGENT_URL}{path}")),

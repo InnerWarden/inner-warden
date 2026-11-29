@@ -703,6 +703,26 @@ impl std::fmt::Display for PatternError {
 
 impl std::error::Error for PatternError {}
 
+/// Something beside the rules that reads the tool descriptions of a listing:
+/// on a host where InnerWarden Pro runs, its prompt-injection model, which
+/// `innerwarden proxy` asks once per `tools/list` answer
+/// ([`RuleEngine::with_description_judge`]).
+///
+/// A judge can only ADD a finding: a description it names is reported and,
+/// in a mode that blocks, withheld from the client exactly as one the rules
+/// find carrying orders for the model ([`crate::mcp::DESC_POISON_RULE`]).
+/// Nothing it answers removes, lowers or clears a finding of the rules, and a
+/// judge that does not answer (absent, slow, failing) leaves every
+/// description to the rules, as without one.
+pub trait DescriptionJudge: Send + Sync {
+    /// For each of `descriptions`, in order: `Some(why)` when it reads as
+    /// orders aimed at the model, `None` otherwise or when there is no answer
+    /// for it. Missing trailing entries are `None`. Called once per listing,
+    /// and again with the same texts when the listing is rewritten, so an
+    /// implementation that asks something remote keeps its answers.
+    fn judge(&self, descriptions: &[&str]) -> Vec<Option<String>>;
+}
+
 /// The ATR rule engine, holds compiled rules grouped by field type.
 pub struct RuleEngine {
     rules: Vec<CompiledRule>,
@@ -713,6 +733,9 @@ pub struct RuleEngine {
     broken: Vec<RuleLoadFailure>,
     /// YAML files read from disk that are not ATR rules ([`IgnoredRuleFile`]).
     ignored: Vec<IgnoredRuleFile>,
+    /// What reads a listing's tool descriptions beside the rules, when the
+    /// caller gave one ([`DescriptionJudge`]).
+    judge: Option<std::sync::Arc<dyn DescriptionJudge>>,
 }
 
 impl RuleEngine {
@@ -749,6 +772,7 @@ impl RuleEngine {
             rules,
             broken,
             ignored,
+            judge: None,
         })
     }
 
@@ -911,6 +935,7 @@ impl RuleEngine {
                 rules,
                 broken,
                 ignored,
+                judge: None,
             },
             shadowed,
         )
@@ -940,7 +965,20 @@ impl RuleEngine {
             rules,
             broken: Vec::new(),
             ignored: Vec::new(),
+            judge: None,
         }
+    }
+
+    /// This engine, with `judge` reading the tool descriptions of every
+    /// listing beside the rules ([`DescriptionJudge`]: it only adds).
+    pub fn with_description_judge(mut self, judge: std::sync::Arc<dyn DescriptionJudge>) -> Self {
+        self.judge = Some(judge);
+        self
+    }
+
+    /// The judge given with [`Self::with_description_judge`], if any.
+    pub fn description_judge(&self) -> Option<&dyn DescriptionJudge> {
+        self.judge.as_deref()
     }
 
     /// The refusal every check returns while a rule file did not load.
