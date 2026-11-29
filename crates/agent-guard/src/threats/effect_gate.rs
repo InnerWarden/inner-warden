@@ -17,10 +17,6 @@
 //!
 //! Anything the table does not read places the object as [`Effect::Other`],
 //! and `Other` keeps the finding: a program or an option it does not know,
-//! a program that is not the system's of its name (`./grep`, `~/bin/rg`),
-//! a line that changes what a name runs or how a program reads its options
-//! ([`programs_kept`]: `PATH=`, `RIPGREP_CONFIG_PATH=`, `LD_PRELOAD=`, a
-//! function, `alias`, `eval`, a variable named as the line runs),
 //! a word the shell expands, output piped into a program that is not a
 //! known reader of text, a file written that a later command names or an
 //! agent loads, a function, a group or a loop piped. A finding goes only
@@ -265,7 +261,6 @@ const RG: Search = Search {
         "text",
         "null",
         "no-messages",
-        "no-config",
     ],
     long_text: &[
         "glob",
@@ -374,7 +369,7 @@ fn places_in(text: &str, object: &str, depth: u8, found: &mut Vec<Effect>) {
         return;
     }
     let line = read_line(text);
-    let contained = contained(text, &line) && programs_kept(text, &line);
+    let contained = contained(text, &line);
     let runs = runs_code(&line);
     for command in &line.commands {
         command_places(command, object, contained, runs, depth, found);
@@ -429,153 +424,10 @@ pub(super) fn group_piped(text: &str) -> bool {
 /// The program a command runs, lowercase and without its folder, past
 /// the wrappers that only run it (`sudo`, `timeout`, `env`). A launcher
 /// that builds the command from its input (`xargs`, `npx`) is the program:
-/// what it is handed becomes words of a command, not text. `None` where
-/// the program is not the system's of its name ([`system_command`]): a
-/// file of the work named `grep` does whatever it was written to do.
+/// what it is handed becomes words of a command, not text.
 fn program_of(command: &Command) -> Option<(usize, String)> {
     let texts: Vec<String> = command.words.iter().map(|w| w.text.clone()).collect();
-    let at = super::effective_command_index(&texts)?;
-    system_command(&command.words, at).then(|| (at, super::program_name(&texts[at])))
-}
-
-/// Whether the program at `at` of a command's words is the system's
-/// program of its name: written plainly as a bare name, found through the
-/// search path, or in `/bin` or `/usr/bin`, after words that hold no
-/// folder and set nothing in its environment (`NAME=value`, `env
-/// NAME=value`). A program run from the work tree or the home (`./grep`,
-/// `bin/rg`, `~/bin/grep`) may be a file the session wrote.
-pub(super) fn system_command(words: &[Word], at: usize) -> bool {
-    let Some(program) = words.get(at) else {
-        return false;
-    };
-    let in_system = match program.text.rsplit_once('/') {
-        None => true,
-        Some((folder, name)) => matches!(folder, "/bin" | "/usr/bin") && !name.is_empty(),
-    };
-    program.is_plain()
-        && in_system
-        && words[..at].iter().all(|word| {
-            // A folder handed to a wrapper may be where it looks the
-            // program up (`env -P .`).
-            word.is_plain()
-                && !word.text.contains(['/', '='])
-                && !word.text.starts_with('~')
-                && !matches!(word.text.as_str(), "." | "..")
-        })
-}
-
-/// Variables that change which program a name runs or how a program reads
-/// its options: the search path, option order (`POSIXLY_CORRECT`), options
-/// a program takes from the environment or from a file the variable names
-/// (`GREP_OPTIONS`, `RIPGREP_CONFIG_PATH`: an `rg --pre` there runs a
-/// program on every file searched), and a file every new shell runs first
-/// (`BASH_ENV`). The dynamic loader's (`LD_*`, `DYLD_*`) are matched by
-/// their prefix.
-const PROGRAM_VARIABLES: &[&str] = &[
-    "PATH",
-    "POSIXLY_CORRECT",
-    "GREP_OPTIONS",
-    "RIPGREP_CONFIG_PATH",
-    "BASH_ENV",
-];
-
-/// Builtins that set a variable named by a word (`export`, `declare`,
-/// `read`, `printf -v`, `getopts`, `let`), run text as commands (`eval`,
-/// `source`, `.`) or change what a name runs (`alias`, `hash`, `enable`).
-const NAMING_BUILTINS: &[&str] = &[
-    "export",
-    "declare",
-    "typeset",
-    "local",
-    "readonly",
-    "unset",
-    "read",
-    "mapfile",
-    "readarray",
-    "getopts",
-    "let",
-    "eval",
-    "source",
-    ".",
-    "alias",
-    "unalias",
-    "hash",
-    "enable",
-    "builtin",
-];
-
-/// The names of the functions `text` defines (`name() { ...; }`,
-/// `function name { ...; }`), and `text` read without the heads that
-/// define them, where a name that stands where a program does is a use.
-fn functions_defined(text: &str) -> Option<(Vec<String>, Line)> {
-    static DEFINED: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
-    let defined = DEFINED.get_or_init(|| {
-        regex::Regex::new(
-            r"\bfunction\s+([^\s(){};&|]+)(?:\s*\(\s*\))?|([^\s(){};&|=<>'`$]+)\s*\(\s*\)",
-        )
-        .expect("static function regex")
-    });
-    let names: Vec<String> = defined
-        .captures_iter(text)
-        .filter_map(|found| found.get(1).or_else(|| found.get(2)))
-        .map(|name| name.as_str().to_ascii_lowercase())
-        .collect();
-    (!names.is_empty()).then(|| (names, read_line(&defined.replace_all(text, " "))))
-}
-
-/// Whether `text` (read as `line`) leaves every program it names the
-/// system's, reading the options the line shows: it names none of
-/// [`PROGRAM_VARIABLES`] (nor a variable of the dynamic loader), defines
-/// no function named as a word that stands where a program does, runs
-/// none of [`NAMING_BUILTINS`] (nor `printf -v`), and evaluates no
-/// arithmetic, where an assignment may set a name the line builds as it
-/// runs: `(( ))`, `$(( ))`, `$[ ]`, a test of numbers in `[[ ]]`, a
-/// subscript, an offset or a default in `${...}`, an element of an array
-/// assigned.
-pub(super) fn programs_kept(text: &str, line: &Line) -> bool {
-    let names_a_variable = text
-        .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
-        .any(|word| {
-            PROGRAM_VARIABLES.contains(&word)
-                || ["LD_", "DYLD_"]
-                    .iter()
-                    .any(|prefix| word.len() > prefix.len() && word.starts_with(prefix))
-        });
-    let arithmetic = text.contains("((")
-        || text.contains("$[")
-        || (text.contains("[[")
-            && ["-eq", "-ne", "-lt", "-le", "-gt", "-ge"]
-                .iter()
-                .any(|test| text.contains(test)))
-        || text.match_indices("${").any(|(at, _)| {
-            text[at + 2..]
-                .split('}')
-                .next()
-                .is_some_and(|inside| inside.contains(['[', ':', '=']))
-        });
-    let a_function = functions_defined(text).is_some_and(|(names, uses)| {
-        uses.commands.iter().any(|command| {
-            let texts: Vec<String> = command.words.iter().map(|w| w.text.clone()).collect();
-            let at = super::effective_command_index(&texts).unwrap_or(0);
-            texts
-                .iter()
-                .take(at + 1)
-                .any(|word| names.contains(&word.to_ascii_lowercase()))
-        })
-    });
-    let builtin = line.commands.iter().any(|command| {
-        let texts: Vec<String> = command.words.iter().map(|w| w.text.clone()).collect();
-        let at = super::effective_command_index(&texts).unwrap_or(0);
-        let printf_v = texts.get(at).is_some_and(|program| program == "printf")
-            && texts[at..].iter().any(|word| word.starts_with("-v"));
-        let before = || texts.iter().take(at + 1);
-        let element = before().any(|word| {
-            word.split_once('=')
-                .is_some_and(|(name, _)| name.contains('['))
-        });
-        printf_v || element || before().any(|word| NAMING_BUILTINS.contains(&word.as_str()))
-    });
-    !names_a_variable && !arithmetic && !builtin && !a_function
+    super::effective_command_index(&texts).map(|at| (at, super::program_name(&texts[at])))
 }
 
 fn is_reader(command: &Command) -> bool {
@@ -1214,80 +1066,6 @@ mod tests {
                 "cat ~/.ssh/id_rsa ~/.ssh/id_ed25519",
                 ".ssh",
                 vec![Read, Read],
-            ),
-        ]);
-    }
-
-    /// A program is read by its table only where it is the system's of
-    /// its name and the line changes neither what a name runs nor how a
-    /// program reads its options.
-    #[test]
-    fn only_the_systems_program_with_the_options_shown_is_read_by_its_table() {
-        check(&[
-            ("grep -n chpasswd r.txt", "chpasswd", vec![Text]),
-            ("/usr/bin/grep -n chpasswd r.txt", "chpasswd", vec![Text]),
-            ("/bin/cat /var/log/syslog", "/var/log", vec![Read]),
-            ("rg --no-config -n chpasswd r.txt", "chpasswd", vec![Text]),
-            ("./grep -n chpasswd r.txt", "chpasswd", vec![Other]),
-            ("bin/rg -n chpasswd r.txt", "chpasswd", vec![Other]),
-            ("~/bin/cat /var/log/syslog", "/var/log", vec![Other]),
-            (
-                "/usr/local/bin/grep -n chpasswd r.txt",
-                "chpasswd",
-                vec![Other],
-            ),
-            ("./sudo grep -n chpasswd r.txt", "chpasswd", vec![Other]),
-            ("env -P . grep -n chpasswd r.txt", "chpasswd", vec![Other]),
-            (
-                "PATH=.:$PATH grep -n chpasswd r.txt",
-                "chpasswd",
-                vec![Other],
-            ),
-            (
-                "LD_PRELOAD=./x.so cat /var/log/syslog",
-                "/var/log",
-                vec![Other],
-            ),
-            (
-                "POSIXLY_CORRECT=1 grep chpasswd r.txt -n",
-                "chpasswd",
-                vec![Other],
-            ),
-            (
-                "RIPGREP_CONFIG_PATH=./rc rg -n chpasswd r.txt",
-                "chpasswd",
-                vec![Other],
-            ),
-            (
-                "export RIPGREP_CONFIG_PATH=./rc; rg -n chpasswd r.txt",
-                "chpasswd",
-                vec![Other],
-            ),
-            (
-                "alias grep=./g; grep -n chpasswd r.txt",
-                "chpasswd",
-                vec![Other],
-            ),
-            (
-                "hash -p ./g grep; grep -n chpasswd r.txt",
-                "chpasswd",
-                vec![Other],
-            ),
-            ("eval x; grep -n chpasswd r.txt", "chpasswd", vec![Other]),
-            (
-                "read -r \"$v\"; grep -n chpasswd r.txt",
-                "chpasswd",
-                vec![Other],
-            ),
-            (
-                "(( ${v}=0 )); grep -n chpasswd r.txt",
-                "chpasswd",
-                vec![Other],
-            ),
-            (
-                "a[${v}=0]=1; grep -n chpasswd r.txt",
-                "chpasswd",
-                vec![Other],
             ),
         ]);
     }

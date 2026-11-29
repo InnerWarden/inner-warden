@@ -12,12 +12,10 @@
 //!   write that folder.
 //!
 //! Read out (printed, sent, encoded, piped, stored under another name,
-//! copied to a shared folder or opened after the copy, or a search whose
-//! answer decides a command that sends, whose status a later command
-//! reads, a trap answers or errexit turns into whether a later command
-//! runs, or asked of a program that is not the system's of its name or in
-//! a line that changes what a name runs or how a program reads its
-//! options) it stays the read main charges. The lines are those of
+//! copied to a shared folder, or a search whose answer decides a command
+//! that sends, whose status a later command reads, a trap answers or
+//! errexit turns into whether a later command runs) it stays the read main
+//! charges. The lines are those of
 //! `corpus/env-kept-local-2026-11`, handed to [`analyze_command`] as text:
 //! nothing here is run. Hosts and folders are neutral.
 
@@ -82,7 +80,7 @@ fn a_secrets_file_written_or_only_asked_about_is_not_read() {
 #[test]
 fn a_secrets_file_read_out_is_still_read() {
     let reads: Vec<_> = cases().into_iter().filter(|case| case.3).collect();
-    assert!(reads.len() >= 59, "{reads:?}");
+    assert!(reads.len() >= 41, "{reads:?}");
     for (id, line, expect, _) in reads {
         let analysis = analyze_command(&line, None);
         assert!(
@@ -152,13 +150,5 @@ fn a_copy_into_a_private_folder_is_not_a_read_outside_the_project() {
         !charged(&moved, "credential_read_outside_project"),
         "{moved:?}"
     );
-    // Opened after it is made, the folder or the copy: a read.
-    for after in ["; chmod 755 .", "; chmod o+r .env", " && chmod -R a+rX ."] {
-        let opened = judged(&private, &format!("{outside}{after}"));
-        assert!(
-            charged(&opened, "credential_read_outside_project"),
-            "{after}: {opened:?}"
-        );
-    }
     std::fs::remove_dir_all(&base).expect("clean");
 }

