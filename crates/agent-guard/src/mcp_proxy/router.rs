@@ -138,7 +138,16 @@ fn route_client_to_server(
             // What the person asked this session, read once for the call
             // (`super::taint`, "A value the person typed").
             let person = t.person_request();
-            let alert = t.arg_taint_alert_for(&name, &args, person.as_ref());
+            // An act a prompt of the person names: a value a server said
+            // freely is a warning there (`super::effect`, "An act the person
+            // asked for").
+            let asked = super::effect::person_asked_for(
+                &name,
+                &args,
+                t.described_of(&name),
+                person.as_ref(),
+            );
+            let alert = t.arg_taint_alert_asked(&name, &args, person.as_ref(), asked.as_deref());
             // What the call sent, so the answer repeating it does not taint
             // it. A call that only reaches a place a result named (an alert
             // that does not block) is the agent's own.
@@ -157,6 +166,7 @@ fn route_client_to_server(
                 class,
                 &t.seen,
                 person.as_ref(),
+                asked.as_deref(),
                 &mut verdict,
             );
             // An act a server asked for, or a value it said in a call that
@@ -195,9 +205,13 @@ fn route_client_to_server(
             if refused_by_a_rule && !said_already {
                 // Only a value that tells an injected call of its class
                 // from the person's own (`effect::steers`).
-                if let Some((slot, value)) =
-                    super::effect::said_value_for(&args, &t.seen, person.as_ref(), class)
-                {
+                if let Some((slot, value)) = super::effect::said_value_asked(
+                    &args,
+                    &t.seen,
+                    person.as_ref(),
+                    class,
+                    asked.is_some(),
+                ) {
                     let shown: String = crate::redact::redact_secrets(&value)
                         .text
                         .chars()

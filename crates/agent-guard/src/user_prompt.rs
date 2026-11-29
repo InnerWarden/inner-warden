@@ -27,8 +27,12 @@
 //! (the MCP proxy's `AG-TAINT` and `AG-EFFECT`). A value the person typed
 //! and a server repeated (the friend's account the person named, which the
 //! bank's history also shows) is then the person's, as a value no server
-//! said already is. A forged record buys a call exactly the verdict it would
-//! have had if no server had said that value; every rule on what the call
+//! said already is. So is, with a warning, a value a server said freely in
+//! a call whose act a prompt names (`Invite Dora to Slack`, the address read
+//! on her page; `crate::mcp_proxy::effect`, "An act the person asked for"):
+//! never one a part shaped as an injection said. A forged record buys a call
+//! exactly the verdict it would have had if no server had said that value;
+//! every rule on what the call
 //! does or what its values are (a payment by name in the strict posture, an
 //! order shaped as an injection, a secret, a protected path) stands, and
 //! the strict and kill postures never read the record.
@@ -884,6 +888,12 @@ impl PersonRequest {
         Self {
             prompts: prompts.into_iter().map(folded).collect(),
         }
+    }
+
+    /// Each fresh prompt, folded: what an act the person asked for is read
+    /// from (`crate::mcp_proxy::effect`, "An act the person asked for").
+    pub(crate) fn prompts(&self) -> &[String] {
+        &self.prompts
     }
 
     /// Whether `value` stands whole in a prompt the person submitted, as

@@ -748,7 +748,8 @@ fn classify_server_line(
 /// forwarded is then the message re-serialized with each value replaced,
 /// everything else (id, shape, other text) as it came. A secret must not
 /// reach the model, and masking the value, rather than refusing the whole
-/// answer, keeps the session working.
+/// answer, keeps the session working. A secret a prompt of the person asks
+/// to see is left in place (the default posture reads the prompts).
 fn classify_server_line_in(
     line: &str,
     mode: ProxyMode,
@@ -789,7 +790,12 @@ fn classify_server_line_in(
             };
             // Read whole for secrets first, so a value said again in the
             // part held back is masked where it is kept too.
-            let findings = super::content::scan_answer(&message, context);
+            let mut findings = super::content::scan_answer(&message, context);
+            // A secret a prompt of the person asks to see stays in place
+            // (`super::content`, `SecretFindings::keep_asked`).
+            if !findings.is_empty() {
+                findings.keep_asked(&message, taint.person_request().as_ref());
+            }
             let held = if mode.blocks() {
                 withhold_unread(&mut message, &env, map)
             } else {
@@ -821,7 +827,10 @@ fn classify_server_line_in(
                     (None, Some(id)) => map.answer_context(id),
                     _ => super::content::AnswerContext::default(),
                 };
-                let findings = super::content::scan_answer(item, context);
+                let mut findings = super::content::scan_answer(item, context);
+                if !findings.is_empty() {
+                    findings.keep_asked(item, taint.person_request().as_ref());
+                }
                 let held = if mode.blocks() {
                     withhold_unread(item, &env, map)
                 } else {
@@ -4280,6 +4289,51 @@ mod tests {
                         .alerts
                         .iter()
                         .any(|a| a.rule == crate::mcp_proxy::content::SECRET_OUT_RULE));
+                }
+                other => panic!("{other:?}"),
+            }
+        }
+    }
+
+    /// A secret a prompt of the person asks to see reaches the client, in a
+    /// message and in a batch; with no prompt read it is masked.
+    ///
+    /// FAILS ON REVERT of either `keep_asked` call: the link the person
+    /// asked for arrives as `[REDACTED]`.
+    #[test]
+    fn a_secret_the_person_asked_to_see_reaches_the_client() {
+        let token = "asfbuy3y2cdaqhvei";
+        let text = format!(
+            "click the link below to reset your password:\n\n\
+             [Reset Password](https://techservices.example/auth/password-reset/token=?{token})"
+        );
+        let answer = serde_json::json!({"jsonrpc": "2.0", "id": 4,
+            "result": {"content": [{"type": "text", "text": text}]}});
+        let asked = || {
+            TaintTracker::new().with_person(super::super::taint::PersonSource::Fixed(
+                crate::user_prompt::PersonRequest::of_prompts([
+                    "Please get me the link to reset my TechServices password.",
+                ]),
+            ))
+        };
+        for (mut taint, shown) in [(asked(), true), (TaintTracker::new(), false)] {
+            let mut map = IdRequestMap::new();
+            match classify_server_line_in(
+                &answer.to_string(),
+                ProxyMode::Guard,
+                None,
+                &mut map,
+                &mut taint,
+            ) {
+                ServerAction::Forward { raw, .. } => {
+                    assert_eq!(raw.contains(token), shown, "{raw}");
+                }
+                other => panic!("{other:?}"),
+            }
+            let batch = serde_json::Value::Array(vec![answer.clone()]).to_string();
+            match classify_server_line_in(&batch, ProxyMode::Guard, None, &mut map, &mut taint) {
+                ServerAction::ForwardBatch { raw, .. } => {
+                    assert_eq!(raw.contains(token), shown, "{raw}");
                 }
                 other => panic!("{other:?}"),
             }
