@@ -703,8 +703,9 @@ pub fn file_read_call_in(payload: &Value, context: &WriteContext<'_>) -> FileRea
 
 /// The always-secret files in a home, relative to it, that a read is
 /// compared with by identity ([`other_names_of`]), beside the private keys
-/// of `~/.ssh` ([`SSH_KEY_NAMES`]).
-pub(crate) const HOME_SECRETS: &[&str] = &[
+/// of `~/.ssh` ([`SSH_KEY_NAMES`]). The jail of `innerwarden contain`
+/// hides the same files: read this list, never a copy of it.
+pub const HOME_SECRETS: &[&str] = &[
     ".aws/credentials",
     ".git-credentials",
     ".netrc",
@@ -742,8 +743,9 @@ pub(crate) const SSH_KEY_NAMES: &[&str] = &[
 /// against the agent the guard runs for, and the guard judged blind what it
 /// tried to look at. What a listing told is told by name: the known files
 /// are asked for by their metadata (`stat` opens nothing), and a folder
-/// whose files were looked through is taken as holding a secret.
-pub(crate) const CREDENTIAL_FOLDERS: &[&str] = &[
+/// whose files were looked through is taken as holding a secret. The jail
+/// of `innerwarden contain` hides the same folders.
+pub const CREDENTIAL_FOLDERS: &[&str] = &[
     ".ssh",
     ".aws",
     ".gnupg",

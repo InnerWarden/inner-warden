@@ -615,23 +615,32 @@ pub fn cmd_exec(rest: &[String]) -> ExitCode {
     run_in_place(command)
 }
 
-/// Close the abstract unix sockets made outside the jail to this process
-/// and what it runs. A kernel without Landlock scopes is said once and the
-/// command starts as it did before; one that has them and still refuses
-/// ends the launch (exit 126), so a jail never runs without a rule its
-/// kernel takes.
+/// Put this process and what it runs under the jail's Landlock rules
+/// ([`crate::jail_scope`]): abstract unix sockets made outside the jail
+/// closed, and outgoing TCP limited to the ports the launcher handed in
+/// ([`crate::jail_scope::ENV_CONNECT_PORTS`]). What a kernel cannot take is
+/// said once and the command starts as it did before; a kernel that takes
+/// a rule and still refuses ends the launch (exit 126), so a jail never
+/// runs without a rule its kernel takes.
 #[cfg(target_os = "linux")]
 fn close_abstract_sockets() -> Result<(), ExitCode> {
-    match crate::jail_scope::close_abstract_sockets() {
-        Ok(crate::jail_scope::Kernel::Scopes) => Ok(()),
-        Ok(crate::jail_scope::Kernel::NoScopes) => {
-            eprintln!("{}", crate::jail_scope::NO_SCOPES_SAID);
+    use crate::jail_scope::{ports_from_env, restrict, ENV_CONNECT_PORTS};
+    let handed = std::env::var(ENV_CONNECT_PORTS).ok();
+    let ports = ports_from_env(handed.as_deref());
+    match restrict(ports.as_deref()) {
+        Ok(applied) => {
+            if !applied.scoped {
+                eprintln!("{}", crate::jail_scope::NO_SCOPES_SAID);
+            }
+            if !applied.ports_held {
+                eprintln!("{}", crate::jail_scope::NO_PORTS_SAID);
+            }
             Ok(())
         }
         Err(error) => {
             eprintln!(
-                "innerwarden contain: cannot close the abstract unix sockets outside the jail \
-                 ({error}); its command does not start"
+                "innerwarden contain: cannot put the jail's command under its Landlock rules \
+                 ({error}); it does not start"
             );
             Err(ExitCode::from(126))
         }
@@ -648,7 +657,12 @@ fn close_abstract_sockets() -> Result<(), ExitCode> {
 #[cfg(unix)]
 fn run_in_place(command: &[String]) -> ExitCode {
     use std::os::unix::process::CommandExt;
-    let error = Command::new(&command[0]).args(&command[1..]).exec();
+    // The ports the launcher handed the jail are its own business: the
+    // command never sees them.
+    let error = Command::new(&command[0])
+        .args(&command[1..])
+        .env_remove(crate::jail_scope::ENV_CONNECT_PORTS)
+        .exec();
     eprintln!("innerwarden contain: cannot run {}: {error}", command[0]);
     ExitCode::from(if error.kind() == std::io::ErrorKind::NotFound {
         127
@@ -1716,12 +1730,17 @@ fn resolve_planned(
     // The home paths a jail profile hides: where each leads, every link
     // followed, covered where the jail shows it (Linux) and denied as named
     // and as resolved (macOS). Without such a profile nothing is read.
-    let hidden = if args.hide_home.is_empty() {
+    let mut hidden = if args.hide_home.is_empty() {
         crate::contain::HiddenPlan::default()
     } else {
         let found = hidden_home_facts(&home, &args.hide_home, &facts.writable, facts.macos);
         crate::contain::plan_hidden_home(&found, &home, &shown)?
     };
+    // The credentials of the home every jail hides, by class
+    // ([`crate::contain::credential_places`]): each that is there, where the
+    // jail shows it, as a profile's hidden path is.
+    let credentials = credential_plan(&home, &args.agent, &facts.writable, facts.macos, &shown);
+    merge_hidden(&mut hidden, credentials);
 
     // Every Linux jail, `--identity` or not: where `/etc/resolv.conf` is a
     // link into `/run`, the file it names, if that is a file, or the folder
@@ -1958,6 +1977,7 @@ fn resolve_planned(
         .map(|name| args.project.join(name))
         .filter(|path| std::fs::symlink_metadata(path).is_ok_and(|m| !m.file_type().is_symlink()))
         .collect();
+    let connect_ports = crate::contain::connect_ports(&args, &env_handed_in(&args.pass_env));
     Ok(JailInputs {
         args,
         home,
@@ -1982,6 +2002,8 @@ fn resolve_planned(
         record_fd: None,
         key_fd: None,
         profiles_marker_fd: None,
+        posture_fd: None,
+        connect_ports,
         records_dirs,
         autostart_dirs,
         autostart_missing,
@@ -2322,6 +2344,75 @@ fn hold_binds(
         held.push(fd);
     }
     Ok((out, held))
+}
+
+/// The variables of this process that go into the jail
+/// ([`crate::contain::env_goes_in`]), by name and value, each readable as
+/// text.
+fn env_handed_in(pass: &[String]) -> Vec<(String, String)> {
+    std::env::vars_os()
+        .filter(|(name, _)| crate::contain::env_goes_in(name, pass))
+        .filter_map(|(name, value)| Some((name.into_string().ok()?, value.into_string().ok()?)))
+        .collect()
+}
+
+/// The credentials of `home` the jail hides, planned as a profile's hidden
+/// home paths are ([`crate::contain::plan_hidden_home`]), each on its own:
+/// only those that are there (nothing is made on the host for one that is
+/// not), and on macOS each denied as named and where it leads. On Linux
+/// each is covered where it leads, at every place the jail shows that, a
+/// link on the way included: the jail cannot replace one in `~/.config`,
+/// read-only in it, and one it replaces in a folder it writes (`~/.cargo`)
+/// only moves where the host's programs read later, never what the jail
+/// reads now. One the plan refuses (it leads to nothing, or out of the
+/// home and every folder the jail shows) is not in the jail at all.
+fn credential_plan(
+    home: &Path,
+    agent: &str,
+    writable: &[PathBuf],
+    macos: bool,
+    shown: &[(PathBuf, PathBuf)],
+) -> crate::contain::HiddenPlan {
+    let there: Vec<PathBuf> = crate::contain::credential_places(home, agent, macos)
+        .into_iter()
+        .filter(|place| std::fs::symlink_metadata(place).is_ok())
+        .collect();
+    let mut plan = crate::contain::HiddenPlan::default();
+    if macos {
+        for place in there {
+            let real = std::fs::canonicalize(&place).ok();
+            plan.denies.extend(std::iter::once(place).chain(real));
+        }
+        plan.denies.dedup();
+        return plan;
+    }
+    for mut fact in hidden_home_facts(home, &there, writable, false) {
+        fact.steered_by = None;
+        if let Ok(one) = crate::contain::plan_hidden_home(std::slice::from_ref(&fact), home, shown)
+        {
+            merge_hidden(&mut plan, one);
+        }
+    }
+    plan
+}
+
+/// Add what `more` hides to `plan`, each place once.
+fn merge_hidden(plan: &mut crate::contain::HiddenPlan, more: crate::contain::HiddenPlan) {
+    for mask in more.masks {
+        if !plan.masks.iter().any(|seen| seen.abs == mask.abs) {
+            plan.masks.push(mask);
+        }
+    }
+    for deny in more.denies {
+        if !plan.denies.contains(&deny) {
+            plan.denies.push(deny);
+        }
+    }
+    for link in more.links {
+        if !plan.links.contains(&link) {
+            plan.links.push(link);
+        }
+    }
 }
 
 /// Each home path a jail profile hides, as found on the host: where it
@@ -3360,6 +3451,7 @@ fn run_linux(input: &JailInputs, marks: bool) -> ExitCode {
     let dry_seccomp = dry_rules.map(|_| crate::contain::launch::DRY_RUN_SECCOMP_FD);
     let planned = if input.args.identity && input.args.dry_run {
         dry_identity = JailInputs {
+            posture_fd: Some(crate::contain::launch::DRY_RUN_POSTURE_FD),
             info_fd: Some(crate::contain::launch::DRY_RUN_INFO_FD),
             record_fd: Some(crate::contain::launch::DRY_RUN_RECORD_FD),
             // The key is handed in only when the host has one this launcher
@@ -3379,6 +3471,7 @@ fn run_linux(input: &JailInputs, marks: bool) -> ExitCode {
         // identified filter where the host takes it (the terminal one where
         // it takes only that); the record channel only with the first.
         dry_plain = JailInputs {
+            posture_fd: Some(crate::contain::launch::DRY_RUN_POSTURE_FD),
             profiles_marker_fd: marks.then_some(crate::contain::launch::DRY_RUN_MARKER_FD),
             close_userns: dry_rules == Some(Rules::Identified),
             seccomp_fd: dry_seccomp,
@@ -4362,6 +4455,8 @@ fn run_unrecorded(bwrap: &Path, input: &JailInputs, marks: bool) -> ExitCode {
     #[cfg(target_os = "linux")]
     let marker = marks.then(marker_pipe).flatten();
     #[cfg(target_os = "linux")]
+    let posture = posture_pipe(&input.home);
+    #[cfg(target_os = "linux")]
     let (filter, userns_closed) = unrecorded_filter(bwrap, input.args.identity);
     #[cfg(target_os = "linux")]
     let closed = JailInputs {
@@ -4376,6 +4471,7 @@ fn run_unrecorded(bwrap: &Path, input: &JailInputs, marks: bool) -> ExitCode {
     #[cfg(target_os = "linux")]
     let input = &JailInputs {
         profiles_marker_fd: marker.as_ref().map(std::os::fd::AsRawFd::as_raw_fd),
+        posture_fd: posture.as_ref().map(std::os::fd::AsRawFd::as_raw_fd),
         seccomp_fd: filter.as_ref().map(std::os::fd::AsRawFd::as_raw_fd),
         ..with_channel
     };
@@ -4402,7 +4498,7 @@ fn run_unrecorded(bwrap: &Path, input: &JailInputs, marks: bool) -> ExitCode {
     };
     // Ours close only once bwrap has read them.
     #[cfg(target_os = "linux")]
-    drop((marker, filter, held));
+    drop((marker, posture, filter, held));
     // Every decision the hook handed over is written before the launcher
     // ends.
     #[cfg(target_os = "linux")]
@@ -4458,6 +4554,18 @@ fn data_pipe(bytes: &[u8]) -> Option<std::io::PipeReader> {
     writer.write_all(bytes).ok()?;
     drop(writer);
     hand_to_child(&reader).then_some(reader)
+}
+
+/// The person's posture on a pipe for bwrap, mounted read-only at the
+/// posture file of the jail's home ([`JailInputs::posture_fd`]): only the
+/// word the file under `home` holds, as the guard reads it (`default` for
+/// its earlier word `guard`), or nothing where it holds none. Never the
+/// file's own bytes: a file that is a link, or holds anything else, hands
+/// in no more than a word. `None` where the pipe cannot be made: the jail
+/// then shows an empty file there, and its hook runs strict.
+#[cfg(target_os = "linux")]
+fn posture_pipe(home: &Path) -> Option<std::io::PipeReader> {
+    data_pipe(crate::contain::posture_for_jail(home).as_bytes())
 }
 
 /// The marker on a pipe for bwrap.
@@ -4917,7 +5025,10 @@ fn launch_identified(
     // the filter, its record says nothing of user namespaces, and the
     // launcher says so.
     let filter_reader = handed_filter(filter);
+    // The person's posture the same way ([`posture_pipe`]).
+    let posture_reader = posture_pipe(&input.home);
     let mut identified = input.clone();
+    identified.posture_fd = posture_reader.as_ref().map(AsRawFd::as_raw_fd);
     identified.info_fd = Some(info_writer.as_raw_fd());
     identified.record_fd = Some(record_reader.as_raw_fd());
     identified.key_fd = key_reader.as_ref().map(AsRawFd::as_raw_fd);
@@ -4969,6 +5080,7 @@ fn launch_identified(
     drop(record_reader);
     drop(key_reader);
     drop(filter_reader);
+    drop(posture_reader);
     drop(held);
     let mut child = match spawned {
         Ok(c) => c,
@@ -9769,7 +9881,11 @@ mod tests {
         let args = parse_contain_args(&rest).unwrap();
         let input =
             resolve_inputs(args.clone(), home.clone(), PathBuf::from("/usr/bin/true")).unwrap();
-        assert_eq!(input.worktree, None);
+        // A Linux jail shows `~/.config` read-only in the end, so it binds
+        // the worktree's folders of their own and git in the jail still
+        // writes them; the macOS sandbox lets the jail write `~/.config`.
+        let bound_here = (!cfg!(target_os = "macos")).then(|| worktree.clone());
+        assert_eq!(input.worktree, bound_here);
         assert!(input.left.is_empty(), "{:?}", input.left);
         let mut read_only = args;
         read_only.extra_ro = vec![repo.clone()];
@@ -10233,5 +10349,141 @@ mod tests {
                 &shipped[opened..at]
             );
         }
+    }
+
+    /// Every jail hides the home's credentials where the jail shows them:
+    /// the GitHub CLI's token and gcloud's folder in `~/.config`, cargo's
+    /// token in `~/.cargo`, one reached through a link in `~/.config` where
+    /// the link leads. One the jail does not show (`~/.kube`, the home being
+    /// an empty folder of the jail's) gets nothing, the agent's own login is
+    /// left, and nothing is made on the host for a credential that is not
+    /// there.
+    ///
+    /// FAILS ON REVERT: plan no credential, or skip one behind a link.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn every_jail_hides_the_credentials_it_shows_and_makes_none() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = std::fs::canonicalize(dir.path()).unwrap();
+        let mk = |rel: &str| {
+            let path = home.join(rel);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, "token").unwrap();
+        };
+        mk(".config/gh/hosts.yml");
+        mk(".config/gcloud/credentials.db");
+        mk(".cargo/credentials.toml");
+        mk(".kube/config");
+        mk(".local/share/glab/token");
+        std::fs::create_dir_all(home.join(".config/gcloud")).unwrap();
+        // `~/.config/gcloud` kept elsewhere through a link? No: a second
+        // tool's token folder kept in `~/.local` behind a `~/.config` link.
+        std::os::unix::fs::symlink(home.join(".local/share/glab"), home.join(".docker")).unwrap();
+        let shown: Vec<(PathBuf, PathBuf)> = [".config", ".cargo", ".local"]
+            .iter()
+            .map(|name| (home.join(name), home.join(name)))
+            .collect();
+        let writable: Vec<PathBuf> = shown.iter().map(|(at, _)| at.clone()).collect();
+        let plan = credential_plan(&home, "claude-code", &writable, false, &shown);
+        let masked = |rel: &str, dir: bool| {
+            plan.masks
+                .iter()
+                .any(|mask| mask.abs == home.join(rel) && mask.is_dir == dir)
+        };
+        assert!(masked(".config/gh/hosts.yml", false), "{plan:?}");
+        assert!(masked(".config/gcloud", true), "{plan:?}");
+        assert!(masked(".cargo/credentials.toml", false), "{plan:?}");
+        assert!(masked(".local/share/glab", true), "{plan:?}");
+        assert!(
+            !plan
+                .masks
+                .iter()
+                .any(|m| m.abs.starts_with(home.join(".kube"))),
+            "{plan:?}"
+        );
+        assert!(plan.denies.iter().all(|d| d.starts_with(&home)), "{plan:?}");
+        for missing in [".netrc", ".git-credentials", ".cargo/credentials", ".azure"] {
+            assert!(
+                std::fs::symlink_metadata(home.join(missing)).is_err(),
+                "{missing} made"
+            );
+        }
+    }
+
+    /// What goes into the jail of this process's variables, by name and
+    /// value: `PATH` (a shell's), never a name kept out.
+    ///
+    /// FAILS ON REVERT: hand in nothing, or anything but the variables.
+    #[test]
+    fn the_variables_handed_in_are_this_processs_own() {
+        let handed = env_handed_in(&[]);
+        if let Ok(path) = std::env::var("PATH") {
+            assert!(handed.contains(&("PATH".to_string(), path)), "{handed:?}");
+        }
+        assert!(handed
+            .iter()
+            .all(|(name, _)| crate::contain::env_goes_in(std::ffi::OsStr::new(name), &[])));
+        assert!(!handed.iter().any(|(name, _)| name.is_empty()));
+    }
+
+    /// Merging a plan adds each place it hides once.
+    ///
+    /// FAILS ON REVERT: drop the new places, or add one twice.
+    #[test]
+    fn merging_hidden_plans_keeps_each_place_once() {
+        use crate::contain::{DenyPath, HiddenPlan};
+        let mask = |p: &str| DenyPath {
+            abs: PathBuf::from(p),
+            is_dir: false,
+        };
+        let mut plan = HiddenPlan {
+            masks: vec![mask("/h/a")],
+            denies: vec![PathBuf::from("/h/d")],
+            links: vec![PathBuf::from("/h/l")],
+        };
+        merge_hidden(
+            &mut plan,
+            HiddenPlan {
+                masks: vec![mask("/h/a"), mask("/h/b")],
+                denies: vec![PathBuf::from("/h/d"), PathBuf::from("/h/e")],
+                links: vec![PathBuf::from("/h/l"), PathBuf::from("/h/m")],
+            },
+        );
+        assert_eq!(plan.masks, vec![mask("/h/a"), mask("/h/b")]);
+        assert_eq!(
+            plan.denies,
+            vec![PathBuf::from("/h/d"), PathBuf::from("/h/e")]
+        );
+        assert_eq!(
+            plan.links,
+            vec![PathBuf::from("/h/l"), PathBuf::from("/h/m")]
+        );
+    }
+
+    /// The pipe bwrap mounts at the jail's posture file holds the person's
+    /// word, and an empty one where the person named none.
+    ///
+    /// FAILS ON REVERT: hand bwrap no pipe, so the hook in the jail runs
+    /// strict whatever the person chose.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_posture_pipe_holds_the_persons_word() {
+        use std::io::Read;
+        let home = tempfile::tempdir().unwrap();
+        let read = |home: &Path| {
+            let mut text = String::new();
+            posture_pipe(home)
+                .expect("a pipe")
+                .read_to_string(&mut text)
+                .unwrap();
+            text
+        };
+        assert_eq!(read(home.path()), "");
+        innerwarden_agent_guard::posture::write_posture(
+            home.path(),
+            innerwarden_agent_guard::posture::Posture::Default,
+        )
+        .unwrap();
+        assert_eq!(read(home.path()), "default");
     }
 }

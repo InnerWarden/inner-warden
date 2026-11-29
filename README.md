@@ -203,7 +203,12 @@ guard` and the rest) are its own and are not the hook posture.
   socket made outside the jail. It does not isolate your display: a program
   in it that binds a display's abstract name before that X server starts
   receives its clients, and an X server listening on TCP stays reachable
-  ([limits](docs/agent-identity.md)).
+  on a port the jail allows ([limits](docs/agent-identity.md)). On Linux
+  6.7 or later its programs connect over TCP only to the ports the agent
+  declares (443 for its model, a proxy's, `--allow-port N`; `--allow-net`
+  opens every port). Every jail hides the credentials the hook never opens
+  (`~/.kube`, `~/.docker`, `~/.config/gcloud`, the GitHub CLI's token),
+  keeps `~/.config` read-only and runs its hook in your posture.
 - **Agent discovery**: finds the AI agents and agent tooling on the machine.
 - **Local dashboard** on `http://127.0.0.1:8788` (`innerwarden dashboard`),
   read-only, never leaves the machine.
