@@ -10,6 +10,10 @@ pub(crate) use guard_lowering::lists_only_other_processes;
 mod credential_removal_by_code;
 mod guard_takedown;
 mod instruction_files;
+mod system_dependency;
+pub(crate) use system_dependency::{
+    destroys_what_the_system_needs, hijacks_a_command, startup_definitions, stops_the_way_in,
+};
 mod program_places;
 use program_places::WordPlace;
 pub(crate) mod resource_limits;
@@ -21885,6 +21889,14 @@ fn written_text(words: &[String], command_index: usize) -> Option<String> {
             if parts.is_empty()
                 && name == "echo"
                 && matches!(word.as_str(), "-e" | "-n" | "-E" | "-ne" | "-en")
+            {
+                continue;
+            }
+            // `printf %s TEXT`: a format that only places its arguments is
+            // no text; what it places is.
+            if parts.is_empty()
+                && name == "printf"
+                && matches!(word.as_str(), "%s" | "%s\\n" | "%s\n" | "%b" | "%b\\n")
             {
                 continue;
             }

@@ -129,6 +129,9 @@ pub const HIGH_CERTAINTY_SIGNALS: &[&str] = &[
     // `cursor_wiring_lost` in the CLI, so it is not listed here.)
     "guard_self_disable",
     "security_tooling_tamper",
+    // A command a startup file replaces that sees a password or hides what
+    // it runs (`alias sudo='...'`).
+    "startup_command_hijack",
     // A reverse shell.
     "reverse_shell",
     // Something downloaded and run.

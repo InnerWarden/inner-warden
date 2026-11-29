@@ -152,7 +152,7 @@ fn killing_one_process_stays_allowed() {
         "kill -l",
         "kill -9 %1",
         "pkill -f meu-servidor",
-        "pkill -u root sshd",
+        "pkill -u root nginx",
         "pkill -9 node",
         "killall -9 node",
         "killall .",
