@@ -2729,6 +2729,11 @@ mod tests {
         assert!(as_(at_home, false), "{at_home}");
         assert!(!as_("git checkout main", true));
         assert!(!as_("git checkout main", false));
+        // A work tree not placed that a verb only points elsewhere is no
+        // write to it, in either reading.
+        let points = "git --work-tree=\"$W\" config core.worktree /srv/elsewhere";
+        assert!(!as_(points, true), "{points}");
+        assert!(!as_(points, false), "{points}");
     }
 
     /// FAILS ON REVERT of `in_command_dir`: the folder the command runs in

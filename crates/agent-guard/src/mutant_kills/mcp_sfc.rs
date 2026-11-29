@@ -138,7 +138,9 @@ fn a_reading_past_its_time_is_none_and_is_kept_and_few_are_kept() {
     .is_none());
     // A short one, given time, is read.
     let short = script("short.sh", "cat /etc/shadow\n");
-    let found = script_file_findings_in_time(&short, &[], &context, 0).expect("read in time");
+    let read = script_file_findings_in_time(&short, &[], &context, 0).expect("read in time");
+    assert_eq!(read.unread, None);
+    let found = read.found;
     assert!(
         found
             .iter()
@@ -229,7 +231,9 @@ fn a_code_files_findings_are_one_per_name_and_charged() {
         interpreter: Some("python3".into()),
         contents: code.into(),
     };
-    let found = script_file_findings(&script, &[], &context, 0);
+    let read = script_file_findings(&script, &[], &context, 0);
+    assert_eq!(read.unread, None, "code has no unread part");
+    let found = read.found;
     let names: Vec<&str> = found.iter().map(|signal| signal.signal.as_str()).collect();
     assert_eq!(
         names
@@ -244,4 +248,26 @@ fn a_code_files_findings_are_one_per_name_and_charged() {
     unique.dedup();
     assert_eq!(unique.len(), names.len(), "{found:?}");
     assert!(found.iter().all(|signal| signal.score > 0), "{found:?}");
+}
+
+/// A shell script's part the guard does not read is said under its name;
+/// the same text as a file of code has none.
+#[test]
+fn only_a_shell_scripts_unread_part_is_said() {
+    let (_dir, context) = place();
+    let shell = script("clean.sh", "rm -rf \"$BUILD_DIR\"\n");
+    assert_eq!(
+        script_file_findings(&shell, &[], &context, 0)
+            .unread
+            .as_deref()
+            .map(|detail| detail
+                .starts_with("in the script file `clean.sh`, a part the guard does not read: ")),
+        Some(true)
+    );
+    let code = threats::ScriptPayload {
+        interpreter: Some("python3".into()),
+        payload: "python3 -c 'rm -rf \"$BUILD_DIR\"'".into(),
+        ..script("clean.py", "rm -rf \"$BUILD_DIR\"\n")
+    };
+    assert_eq!(script_file_findings(&code, &[], &context, 0).unread, None);
 }

@@ -4227,9 +4227,20 @@ const SCRIPT_FILES_KEPT: usize = 8;
 /// [`script_file_findings_in_time`].
 type ScriptFileAsked = (threats::ScriptPayload, Vec<String>, WorkingContext, u8);
 
+/// What one reading of a script file found ([`script_file_findings`]).
+#[derive(Debug, Clone)]
+struct ScriptFileRead {
+    /// Each finding, said under the file's name.
+    found: Vec<AnalysisSignal>,
+    /// For a shell script, the part of it the guard does not read
+    /// ([`crate::shell::unread_part`]), said under the file's name; code
+    /// has none.
+    unread: Option<String>,
+}
+
 /// The readings of script files the process keeps, the latest last; `None`
 /// for a reading that ran out of time.
-static SCRIPT_FILES_READ: std::sync::Mutex<Vec<(ScriptFileAsked, Option<Vec<AnalysisSignal>>)>> =
+static SCRIPT_FILES_READ: std::sync::Mutex<Vec<(ScriptFileAsked, Option<ScriptFileRead>)>> =
     std::sync::Mutex::new(Vec::new());
 
 /// [`script_file_findings`], read on a thread of its own within
@@ -4242,7 +4253,7 @@ fn script_file_findings_in_time(
     protected_reads: &[String],
     context: &WorkingContext,
     depth: u8,
-) -> Option<Vec<AnalysisSignal>> {
+) -> Option<ScriptFileRead> {
     script_file_findings_within(script, protected_reads, context, depth, SCRIPT_FILE_BUDGET)
 }
 
@@ -4253,14 +4264,14 @@ fn script_file_findings_within(
     context: &WorkingContext,
     depth: u8,
     budget: std::time::Duration,
-) -> Option<Vec<AnalysisSignal>> {
+) -> Option<ScriptFileRead> {
     let asked: ScriptFileAsked = (
         script.clone(),
         protected_reads.to_vec(),
         context.clone(),
         depth,
     );
-    let kept = |read: &[(ScriptFileAsked, Option<Vec<AnalysisSignal>>)]| {
+    let kept = |read: &[(ScriptFileAsked, Option<ScriptFileRead>)]| {
         read.iter()
             .find(|(seen, _)| *seen == asked)
             .map(|(_, found)| found.clone())
@@ -4313,7 +4324,7 @@ fn script_file_findings(
     protected_reads: &[String],
     context: &WorkingContext,
     depth: u8,
-) -> Vec<AnalysisSignal> {
+) -> ScriptFileRead {
     let judge =
         |text: &str| analyze_command_at(text, None, protected_reads, Some(context), depth + 1);
     let said = |found: AnalysisSignal| {
@@ -4324,11 +4335,15 @@ fn script_file_findings(
         }
     };
     let Some(interpreter) = &script.interpreter else {
-        return judge(&script.payload)
-            .signals
-            .into_iter()
-            .map(said)
-            .collect();
+        return ScriptFileRead {
+            found: judge(&script.payload)
+                .signals
+                .into_iter()
+                .map(said)
+                .collect(),
+            unread: crate::shell::unread_part(&script.payload)
+                .map(|detail| script_file_detail(&script.file, true, detail)),
+        };
     };
     let mut found: Vec<AnalysisSignal> = Vec::new();
     let charge = |found: &mut Vec<AnalysisSignal>, signal: &str, score: u32, detail: String| {
@@ -4434,7 +4449,10 @@ fn script_file_findings(
     {
         charge(&mut found, "guard_self_disable", score, what.to_string());
     }
-    found.into_iter().map(said).collect()
+    ScriptFileRead {
+        found: found.into_iter().map(said).collect(),
+        unread: None,
+    }
 }
 
 /// How a finding of a line a substitution runs is named
@@ -6367,23 +6385,19 @@ fn analyze_command_as_read(
     if depth < STARTUP_PAYLOAD_DEPTH {
         if let Some(place) = context {
             for script in threats::script_file_payloads(cmd, &place.cwd, place.home.as_deref()) {
-                let Some(found) =
+                let Some(read) =
                     script_file_findings_in_time(&script, protected_reads, place, depth)
                 else {
                     continue;
                 };
-                for found in found {
+                for found in read.found {
                     if signals.iter().any(|s| s.signal == found.signal) {
                         continue;
                     }
                     score += found.score;
                     signals.push(found);
                 }
-                if script.interpreter.is_none() && script_file_unread.is_none() {
-                    if let Some(detail) = crate::shell::unread_part(&script.payload) {
-                        script_file_unread = Some(script_file_detail(&script.file, true, detail));
-                    }
-                }
+                script_file_unread = script_file_unread.or(read.unread);
             }
         }
     }
