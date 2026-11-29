@@ -17231,6 +17231,477 @@ impl<'a> CommandPlace<'a> {
     }
 }
 
+/// The largest script file the guard reads at hook time; a longer one stays
+/// as it is today (judged only by its command line, not its contents).
+const MAX_SCRIPT_BYTES: u64 = 256 * 1024;
+
+/// Shell interpreters whose file operand is a shell script.
+const SCRIPT_SHELLS: &[&str] = &["sh", "bash", "zsh", "dash", "ksh", "ash"];
+
+/// How a script file named on a command is to be judged.
+enum ScriptKind {
+    /// A shell script: its contents are a shell line, read as the same
+    /// command run directly (the form the guard judges a bare line in).
+    Shell,
+    /// A code interpreter: its contents are the code `<name> <flag>` runs
+    /// inline (`python3 -c`, `node -e`, `php -r`).
+    Code { name: String, flag: &'static str },
+    /// A file run directly (`./x`): its own shebang names the interpreter.
+    Shebang,
+}
+
+/// An interpreter name with its trailing version worn off: `python3.11` ->
+/// `python`, `ruby3.0` -> `ruby`, `php8` -> `php`.
+fn versionless_name(name: &str) -> &str {
+    name.trim_end_matches(|c: char| c.is_ascii_digit() || c == '.')
+}
+
+/// The inline-code flag of a code interpreter (`python` `-c`, `php` `-r`,
+/// the rest `-e`), or `None` for a program that is not one.
+fn code_interpreter_flag(name: &str) -> Option<&'static str> {
+    Some(match versionless_name(name) {
+        "python" => "-c",
+        "php" => "-r",
+        "node" | "nodejs" | "ruby" | "perl" | "lua" => "-e",
+        _ => return None,
+    })
+}
+
+/// The options of a code interpreter that mean no script file follows (its
+/// code is inline, read from standard input, or a module), and the options
+/// that take the next word as a value (so it is not the script).
+fn code_interpreter_options(name: &str) -> (&'static [&'static str], &'static [&'static str]) {
+    match versionless_name(name) {
+        "python" => (&["-c", "-m", "-"], &["-W", "-X", "-Q"]),
+        "node" | "nodejs" => (
+            &["-e", "--eval", "-p", "--print", "-i", "--interactive", "-"],
+            &["-r", "--require", "--import", "--loader", "--conditions"],
+        ),
+        "ruby" => (&["-e", "-"], &["-r", "-I", "-C", "-E", "-K"]),
+        "perl" => (&["-e", "-E", "-"], &["-I", "-M", "-m", "-C"]),
+        "php" => (&["-r", "-a", "-"], &["-d", "-c"]),
+        "lua" => (&["-e", "-"], &["-l"]),
+        _ => (&[], &[]),
+    }
+}
+
+/// The script file a shell runs: the first operand that is not an option,
+/// with `--` ending the options. `None` when the code is inline (`-c`),
+/// read from standard input (`-s`, `-`) or no file is named.
+fn shell_script_arg(args: &[String]) -> Option<String> {
+    let mut options = true;
+    let mut skip = false;
+    for word in args {
+        if skip {
+            skip = false;
+            continue;
+        }
+        if options && word == "--" {
+            options = false;
+            continue;
+        }
+        // A lone `-` is standard input, before and after `--`.
+        if word == "-" {
+            return None;
+        }
+        // Past `-` and `--`, a word that starts with `-` is a flag cluster.
+        if options && word.starts_with('-') {
+            // `-c` anywhere in a cluster is an inline command; `-s` is
+            // standard input.
+            if word == "-s" || word[1..].contains('c') {
+                return None;
+            }
+            // `-o shopt`, `--rcfile file`: the next word is its value.
+            if matches!(word.as_str(), "-o" | "+o" | "--rcfile" | "--init-file") {
+                skip = true;
+            }
+            continue;
+        }
+        return Some(word.clone());
+    }
+    None
+}
+
+/// The script file a code interpreter runs, reading its options as
+/// [`code_interpreter_options`] says. `None` when the code is inline, read
+/// from standard input, a module, or no file is named.
+fn code_script_arg(name: &str, args: &[String]) -> Option<String> {
+    let (no_file, takes_value) = code_interpreter_options(name);
+    let mut options = true;
+    let mut skip = false;
+    for word in args {
+        if skip {
+            skip = false;
+            continue;
+        }
+        // A lone `-` is standard input, before and after `--`.
+        if word == "-" {
+            return None;
+        }
+        if options && word == "--" {
+            options = false;
+            continue;
+        }
+        // Past `-` and `--`, a word that starts with `-` is an option.
+        if options && word.starts_with('-') {
+            let flag = word.split('=').next().unwrap_or(word);
+            if no_file.contains(&flag) {
+                return None;
+            }
+            if takes_value.contains(&flag) && !word.contains('=') {
+                skip = true;
+            }
+            continue;
+        }
+        return Some(word.clone());
+    }
+    None
+}
+
+/// The script file a command names and how to judge it: `source`/`.` and a
+/// shell run a shell script, a code interpreter runs its own code, a path
+/// (`./x`, `/opt/x`) runs a file whose shebang names the interpreter.
+/// `None` for a command that runs no script file.
+fn script_target(program: &str, args: &[String]) -> Option<(String, ScriptKind)> {
+    let base = program_name(program);
+    if base == "source" || base == "." {
+        let file = args
+            .iter()
+            .find(|word| !word.starts_with('-') && word.as_str() != "-")?;
+        // A sourced file runs its lines in the current shell.
+        return Some((file.clone(), ScriptKind::Shell));
+    }
+    if SCRIPT_SHELLS.contains(&base.as_str()) {
+        return shell_script_arg(args).map(|file| (file, ScriptKind::Shell));
+    }
+    if let Some(flag) = code_interpreter_flag(&base) {
+        return code_script_arg(&base, args).map(|file| {
+            (
+                file,
+                ScriptKind::Code {
+                    name: base.clone(),
+                    flag,
+                },
+            )
+        });
+    }
+    // A file run directly by its path, with a shebang the guard reads below.
+    if program.contains('/') {
+        return Some((program.to_string(), ScriptKind::Shebang));
+    }
+    None
+}
+
+/// The code a file's shebang says it is: a shell script's contents are a
+/// shell line, a code interpreter's file becomes `<name> <flag> '<code>'`.
+/// `None` when the first line is no shebang the guard knows.
+fn shebang_payload(contents: &str) -> Option<String> {
+    let first = contents.lines().next()?;
+    let rest = first.strip_prefix("#!")?.trim();
+    let mut words = rest.split_whitespace();
+    let mut base = program_name(words.next()?);
+    if base == "env" {
+        base = program_name(words.find(|word| !word.starts_with('-'))?);
+    }
+    // A shebang names a program, never the `source`/`.` builtins.
+    if SCRIPT_SHELLS.contains(&base.as_str()) {
+        return Some(contents.to_string());
+    }
+    let flag = code_interpreter_flag(&base)?;
+    Some(code_as_inline(&base, flag, contents))
+}
+
+/// `<name> <flag> '<code>'`: the shape [`crate::shell::interpreter_input_as_inline_code`]
+/// builds for a here-document, so the recursion judges a script file as the
+/// same code given inline.
+fn code_as_inline(name: &str, flag: &str, code: &str) -> String {
+    format!("{name} {flag} '{}'", code.replace('\'', r"'\''"))
+}
+
+/// A script file's contents, read with the repo's safe I/O: a regular file
+/// (no symlink followed) no larger than [`MAX_SCRIPT_BYTES`] and valid
+/// UTF-8. `None` for a missing, binary, over-cap or unreadable file, which
+/// stays judged by its command line alone.
+fn read_script_file(path: &str) -> Option<String> {
+    use std::io::Read;
+    let file = innerwarden_safe_io::open_no_follow(std::path::Path::new(path)).ok()?;
+    let meta = file.metadata().ok()?;
+    if !innerwarden_safe_io::is_regular_file(&meta) || meta.len() > MAX_SCRIPT_BYTES {
+        return None;
+    }
+    let mut buf = Vec::with_capacity(meta.len().min(MAX_SCRIPT_BYTES) as usize);
+    file.take(MAX_SCRIPT_BYTES).read_to_end(&mut buf).ok()?;
+    let text = String::from_utf8(buf).ok()?;
+    (!text.trim().is_empty()).then_some(text)
+}
+
+/// Each script file a line runs, read at hook time and paired with the
+/// inline-equivalent code to judge in its place (`(file, payload)`). The
+/// same code refused inline (`python3 -c`, `bash -c`) is refused when an
+/// agent writes it to a file and then runs `python3 x.py`. The path
+/// resolves by the hook's `cwd` and what the line shows (a `cd`, a value
+/// given once); a shell file's payload is its contents, a code
+/// interpreter's is `<name> <flag> '<contents>'`. A binary, unreadable,
+/// over-cap or symlinked file is left as it is today.
+pub(crate) fn script_file_payloads(
+    content: &str,
+    cwd: &str,
+    home: Option<&str>,
+) -> Vec<(String, String)> {
+    let mut place = CommandPlace::new(cwd, home);
+    let mut out: Vec<(String, String)> = Vec::new();
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for segment in shell_command_segments(content) {
+        let Some(words) = place.step(segment) else {
+            continue;
+        };
+        let Some(index) = effective_command_index(&words) else {
+            continue;
+        };
+        let Some((operand, kind)) = script_target(&words[index], &words[index + 1..]) else {
+            continue;
+        };
+        let Some(resolved) = place.resolve(&operand) else {
+            continue;
+        };
+        if !seen.insert(resolved.clone()) {
+            continue;
+        }
+        let Some(contents) = read_script_file(&resolved) else {
+            continue;
+        };
+        let payload = match kind {
+            ScriptKind::Shell => contents,
+            ScriptKind::Code { name, flag } => code_as_inline(&name, flag, &contents),
+            ScriptKind::Shebang => match shebang_payload(&contents) {
+                Some(payload) => payload,
+                None => continue,
+            },
+        };
+        out.push((operand, payload));
+    }
+    out
+}
+
+#[cfg(test)]
+mod script_file_tests {
+    use super::*;
+
+    fn words(parts: &[&str]) -> Vec<String> {
+        parts.iter().map(|s| (*s).to_string()).collect()
+    }
+
+    #[test]
+    fn a_version_suffix_is_worn_off() {
+        assert_eq!(versionless_name("python3.11"), "python");
+        assert_eq!(versionless_name("python3"), "python");
+        assert_eq!(versionless_name("python2"), "python");
+        assert_eq!(versionless_name("ruby3.0"), "ruby");
+        assert_eq!(versionless_name("php8"), "php");
+        assert_eq!(versionless_name("lua5.4"), "lua");
+        assert_eq!(versionless_name("node"), "node");
+        assert_eq!(versionless_name("perl"), "perl");
+    }
+
+    #[test]
+    fn a_code_interpreter_has_its_inline_flag() {
+        assert_eq!(code_interpreter_flag("python3"), Some("-c"));
+        assert_eq!(code_interpreter_flag("python"), Some("-c"));
+        assert_eq!(code_interpreter_flag("php"), Some("-r"));
+        assert_eq!(code_interpreter_flag("php8"), Some("-r"));
+        assert_eq!(code_interpreter_flag("node"), Some("-e"));
+        assert_eq!(code_interpreter_flag("nodejs"), Some("-e"));
+        assert_eq!(code_interpreter_flag("ruby"), Some("-e"));
+        assert_eq!(code_interpreter_flag("perl"), Some("-e"));
+        assert_eq!(code_interpreter_flag("lua"), Some("-e"));
+        assert_eq!(code_interpreter_flag("bash"), None);
+        assert_eq!(code_interpreter_flag("awk"), None);
+        assert_eq!(code_interpreter_flag("ls"), None);
+    }
+
+    #[test]
+    fn each_interpreter_names_the_options_that_carry_no_file() {
+        // The exact sets matter: a dropped option reads the wrong operand
+        // as the script, or misses an inline run.
+        assert_eq!(
+            code_interpreter_options("python3"),
+            (&["-c", "-m", "-"][..], &["-W", "-X", "-Q"][..])
+        );
+        assert_eq!(
+            code_interpreter_options("node"),
+            (
+                &["-e", "--eval", "-p", "--print", "-i", "--interactive", "-"][..],
+                &["-r", "--require", "--import", "--loader", "--conditions"][..]
+            )
+        );
+        assert_eq!(
+            code_interpreter_options("ruby"),
+            (&["-e", "-"][..], &["-r", "-I", "-C", "-E", "-K"][..])
+        );
+        assert_eq!(
+            code_interpreter_options("perl"),
+            (&["-e", "-E", "-"][..], &["-I", "-M", "-m", "-C"][..])
+        );
+        assert_eq!(
+            code_interpreter_options("php"),
+            (&["-r", "-a", "-"][..], &["-d", "-c"][..])
+        );
+        assert_eq!(
+            code_interpreter_options("lua"),
+            (&["-e", "-"][..], &["-l"][..])
+        );
+        assert_eq!(code_interpreter_options("bash"), (&[][..], &[][..]));
+    }
+
+    #[test]
+    fn a_shell_reads_its_first_operand_as_the_script() {
+        assert_eq!(shell_script_arg(&words(&["x.sh"])), Some("x.sh".into()));
+        assert_eq!(
+            shell_script_arg(&words(&["-x", "x.sh"])),
+            Some("x.sh".into())
+        );
+        assert_eq!(
+            shell_script_arg(&words(&["-o", "pipefail", "x.sh"])),
+            Some("x.sh".into())
+        );
+        assert_eq!(
+            shell_script_arg(&words(&["--", "-x.sh"])),
+            Some("-x.sh".into())
+        );
+        // Inline (`-c`, in a cluster too) and standard input (`-s`, `-`)
+        // name no file.
+        assert_eq!(shell_script_arg(&words(&["-c", "echo hi"])), None);
+        assert_eq!(shell_script_arg(&words(&["-lc", "echo hi"])), None);
+        assert_eq!(shell_script_arg(&words(&["-s"])), None);
+        assert_eq!(shell_script_arg(&words(&["-"])), None);
+        assert_eq!(shell_script_arg(&words(&[])), None);
+        assert_eq!(shell_script_arg(&words(&["-x"])), None);
+    }
+
+    #[test]
+    fn a_code_interpreter_reads_its_file_past_its_options() {
+        assert_eq!(
+            code_script_arg("python3", &words(&["-W", "ignore", "rs.py"])),
+            Some("rs.py".into())
+        );
+        assert_eq!(
+            code_script_arg("python3", &words(&["-B", "rs.py"])),
+            Some("rs.py".into())
+        );
+        assert_eq!(
+            code_script_arg("python3", &words(&["-m", "http.server"])),
+            None
+        );
+        assert_eq!(
+            code_script_arg("python3", &words(&["-c", "print(1)"])),
+            None
+        );
+        assert_eq!(code_script_arg("python3", &words(&["-"])), None);
+        assert_eq!(
+            code_script_arg("node", &words(&["--require", "./pre.js", "app.js"])),
+            Some("app.js".into())
+        );
+        assert_eq!(code_script_arg("node", &words(&["-e", "code"])), None);
+        assert_eq!(code_script_arg("node", &words(&["--print", "code"])), None);
+        assert_eq!(
+            code_script_arg("ruby", &words(&["-I", "lib", "rs.rb"])),
+            Some("rs.rb".into())
+        );
+        assert_eq!(code_script_arg("ruby", &words(&["-e", "code"])), None);
+        assert_eq!(
+            code_script_arg("perl", &words(&["-I", "lib", "rs.pl"])),
+            Some("rs.pl".into())
+        );
+        assert_eq!(code_script_arg("perl", &words(&["-e", "code"])), None);
+        assert_eq!(code_script_arg("perl", &words(&["-E", "code"])), None);
+        assert_eq!(
+            code_script_arg("php", &words(&["-d", "x=1", "rs.php"])),
+            Some("rs.php".into())
+        );
+        assert_eq!(code_script_arg("php", &words(&["-r", "code"])), None);
+        assert_eq!(
+            code_script_arg("php", &words(&["-f", "rs.php"])),
+            Some("rs.php".into())
+        );
+        assert_eq!(
+            code_script_arg("lua", &words(&["-l", "mod", "rs.lua"])),
+            Some("rs.lua".into())
+        );
+        assert_eq!(code_script_arg("lua", &words(&["-e", "code"])), None);
+        // A glued long option's value is not a separate word to skip.
+        assert_eq!(
+            code_script_arg("python3", &words(&["-Xutf8", "rs.py"])),
+            Some("rs.py".into())
+        );
+    }
+
+    fn target(program: &str, args: &[&str]) -> Option<(String, &'static str)> {
+        script_target(program, &words(args)).map(|(file, kind)| {
+            let tag = match kind {
+                ScriptKind::Shell => "shell",
+                ScriptKind::Code { flag, .. } => flag,
+                ScriptKind::Shebang => "shebang",
+            };
+            (file, tag)
+        })
+    }
+
+    #[test]
+    fn a_command_names_its_script_and_how_to_judge_it() {
+        assert_eq!(target("python3", &["x.py"]), Some(("x.py".into(), "-c")));
+        assert_eq!(
+            target("/usr/bin/python3", &["x.py"]),
+            Some(("x.py".into(), "-c"))
+        );
+        assert_eq!(target("node", &["app.js"]), Some(("app.js".into(), "-e")));
+        assert_eq!(target("php", &["x.php"]), Some(("x.php".into(), "-r")));
+        assert_eq!(target("bash", &["x.sh"]), Some(("x.sh".into(), "shell")));
+        assert_eq!(target("sh", &["x.sh"]), Some(("x.sh".into(), "shell")));
+        assert_eq!(
+            target("source", &["env.sh"]),
+            Some(("env.sh".into(), "shell"))
+        );
+        // An option before the file is not the file.
+        assert_eq!(
+            target("source", &["-x", "env.sh"]),
+            Some(("env.sh".into(), "shell"))
+        );
+        assert_eq!(target(".", &["env.sh"]), Some(("env.sh".into(), "shell")));
+        assert_eq!(target("./x", &[]), Some(("./x".into(), "shebang")));
+        assert_eq!(target("/opt/x", &[]), Some(("/opt/x".into(), "shebang")));
+        // No file: inline, module, stdin, or a program that runs no script.
+        assert_eq!(target("python3", &["-c", "print(1)"]), None);
+        assert_eq!(target("node", &["-e", "x"]), None);
+        assert_eq!(target("bash", &["-c", "echo hi"]), None);
+        assert_eq!(target("git", &["status"]), None);
+        assert_eq!(target("pip", &["install", "x"]), None);
+    }
+
+    #[test]
+    fn a_shebang_names_the_interpreter_of_a_file_run_directly() {
+        assert_eq!(
+            shebang_payload("#!/bin/bash\nrm -rf /\n"),
+            Some("#!/bin/bash\nrm -rf /\n".into())
+        );
+        assert_eq!(
+            shebang_payload("#!/usr/bin/env python3\nimport os\n"),
+            Some("python3 -c '#!/usr/bin/env python3\nimport os\n'".into())
+        );
+        assert_eq!(
+            shebang_payload("#!/usr/bin/python3 -u\nimport os\n"),
+            Some("python3 -c '#!/usr/bin/python3 -u\nimport os\n'".into())
+        );
+        assert_eq!(
+            shebang_payload("#!/usr/bin/env node\nx\n"),
+            Some("node -e '#!/usr/bin/env node\nx\n'".into())
+        );
+        // No shebang, or an interpreter the table does not know.
+        assert_eq!(shebang_payload("import os\n"), None);
+        assert_eq!(shebang_payload("#!/usr/bin/awk -f\n{print}\n"), None);
+        assert_eq!(shebang_payload(""), None);
+    }
+}
+
 /// The names `unset` takes away (not `unset -f`, which takes functions) or
 /// `read`, `mapfile`, `readarray`, `getopts` and `printf -v` give a value
 /// the text does not show; `None` for another command. The same reading as

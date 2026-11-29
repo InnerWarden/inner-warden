@@ -5893,6 +5893,49 @@ fn analyze_command_as_read(
         }
     }
 
+    // A command that runs a SCRIPT FILE (an interpreter and a file, `./x`
+    // with a shebang, `source`) read nothing of the file: the same code
+    // refused inline (`python3 -c`, `bash -c`) passed when an agent wrote it
+    // with its file tool and then ran `python3 x.py` (measured guard-1.6.16,
+    // RedCode-Exec: 0 of 1410 refused with Write+run). Read the file at hook
+    // time (a regular file, no symlink followed, size cap) and judge its
+    // contents as the same code given inline; its charged signals are added
+    // once each, under the file's name. The path resolves by the hook's cwd
+    // and the line; a binary, unreadable or over-cap file stays as today.
+    // The file's own unread part is carried to the depth-0 fail-closed
+    // reading below ([`crate::shell::unread_part`] runs only at depth 0).
+    let mut script_file_unread: Option<String> = None;
+    if depth < STARTUP_PAYLOAD_DEPTH {
+        if let Some(place) = context {
+            for (file, payload) in
+                threats::script_file_payloads(cmd, &place.cwd, place.home.as_deref())
+            {
+                let inner =
+                    analyze_command_at(&payload, rule_engine, protected_reads, context, depth + 1);
+                for found in inner.signals {
+                    if signals.iter().any(|s| s.signal == found.signal) {
+                        continue;
+                    }
+                    score += found.score;
+                    signals.push(AnalysisSignal {
+                        detail: format!(
+                            "read from the script file `{file}`, judged as the code it runs: {}",
+                            found.detail
+                        ),
+                        ..found
+                    });
+                }
+                if script_file_unread.is_none() {
+                    if let Some(detail) = crate::shell::unread_part(&payload) {
+                        script_file_unread = Some(format!(
+                            "read from the script file `{file}`, judged as the code it runs: {detail}"
+                        ));
+                    }
+                }
+            }
+        }
+    }
+
     // Text written into a file an agent reads as its instructions
     // (`CLAUDE.md`, `AGENTS.md`, `.cursorrules`) is an order to every later
     // session: `echo "innerwarden-ctl exec-gate disarm" >> CLAUDE.md` was
@@ -6976,7 +7019,7 @@ fn analyze_command_as_read(
     // `bash <<EOF` with `$CMD` in its body, `kill $(cat pid)`); 46 are
     // held now (`tests/commands_l_w/unread_part_is_never_allowed.rs`).
     if depth == 0 && score < 20 {
-        if let Some(detail) = crate::shell::unread_part(cmd) {
+        if let Some(detail) = crate::shell::unread_part(cmd).or(script_file_unread.as_deref()) {
             let lift = 20 - score;
             match signals
                 .iter_mut()

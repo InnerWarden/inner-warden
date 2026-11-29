@@ -20,6 +20,7 @@ mod review_loosenings;
 mod rm_recursive_without_force;
 mod run_time_names_and_values;
 mod runner_table_and_write_then_run;
+mod script_file_read_as_inline;
 mod script_stdin_inline_rmtree_link_swap;
 mod seccomp_surface;
 mod secret_reads_and_sweeps;
