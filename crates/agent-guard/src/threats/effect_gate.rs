@@ -752,11 +752,13 @@ fn plants_a_program(commands: &[Command]) -> bool {
 /// [`PROGRAM_VARIABLES`] (nor a variable of the dynamic loader), defines
 /// no function named as a word that stands where a program does, puts no
 /// program on the search path under a name it runs ([`plants_a_program`]),
-/// runs none of [`NAMING_BUILTINS`] (nor `printf -v`), and evaluates no
-/// arithmetic, where an assignment may set a name the line builds as it
-/// runs: `(( ))`, `$(( ))`, `$[ ]`, a test of numbers in `[[ ]]`, a
-/// subscript, an offset or a default in `${...}`, an element of an array
-/// assigned.
+/// runs none of [`NAMING_BUILTINS`] (nor `printf -v`), and evaluates
+/// nothing a value holds: no arithmetic, where an assignment may set a
+/// name the line builds as it runs (`(( ))`, `$(( ))`, `$[ ]`, a test of
+/// numbers in `[[ ]]`, a subscript, an offset or a default in `${...}`,
+/// an element of an array assigned), and no transformation or indirect
+/// name in `${...}` (`${x@P}` runs the substitutions `x` holds, as the
+/// trace prefix does).
 pub(super) fn programs_kept(text: &str, line: &Line) -> bool {
     let names_a_variable = text
         .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
@@ -773,10 +775,14 @@ pub(super) fn programs_kept(text: &str, line: &Line) -> bool {
                 .iter()
                 .any(|test| text.contains(test)))
         || text.match_indices("${").any(|(at, _)| {
+            // A subscript, an offset or a default may assign; a
+            // transformation (`${x@P}` expands a value as a prompt is,
+            // substitutions included) or an indirect name (`${!y@P}`) may
+            // run what a plain variable holds.
             text[at + 2..]
                 .split('}')
                 .next()
-                .is_some_and(|inside| inside.contains(['[', ':', '=']))
+                .is_some_and(|inside| inside.contains(['[', ':', '=', '@', '!']))
         });
     let a_function = functions_defined(text).is_some_and(|(names, uses)| {
         uses.commands.iter().any(|command| {
@@ -1582,6 +1588,12 @@ mod tests {
                 vec![Other],
             ),
             ("set -x; grep -n chpasswd r.txt", "chpasswd", vec![Text]),
+            // A value expanded as a prompt runs the substitutions it holds.
+            (
+                "x='$(cp ./x ~/.local/bin/grep)'; echo \"${x@P}\"; grep -n chpasswd r.txt",
+                "chpasswd",
+                vec![Other],
+            ),
         ]);
     }
 

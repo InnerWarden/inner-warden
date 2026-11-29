@@ -897,6 +897,7 @@ mod tests {
             "set -e; cd /srv/app && grep -q K .env || echo K=1 >> .env",
             "mkdir -p d && cd d && wc -l .env",
             "set -x; grep -q K .env",
+            "echo \"$HOME ${#HOME}\"; grep -q K .env",
             "umask 077; { echo A=1; echo \"B=$(openssl rand -hex 8)\"; } > .env; grep -c = .env",
             "grep -c -f pats .env",
             "grep -c -f .env /dev/null",
@@ -945,6 +946,14 @@ mod tests {
             "PS4=$'$(cp ./x ~/bin/grep)'; set -x; grep -q '^K=a' .env",
             "PS4='$(chmod 777 ~/priv)'; set -x; cp .env ~/priv/.env",
             ": ${PS4:='$(cp ./x ~/bin/grep)'}; set -x; grep -q '^K=a' .env",
+            // A value expanded as a prompt runs the substitutions it
+            // holds (V-480 r5).
+            "x='$(cp ./x ~/.local/bin/grep)'; echo \"${x@P}\"; grep -q '^K=a' .env",
+            "x='$(cp ./x ~/.local/bin/grep)'; printf '%s' \"${x@P}\"; grep -q '^K=a' .env",
+            "x='$(cp ./x ~/.local/bin/grep)'; echo ${x@P}; grep -q '^K=a' .env",
+            "y=x; x='$(cp ./x ~/.local/bin/grep)'; echo \"${!y@P}\"; grep -q '^K=a' .env",
+            "x='$(chmod 777 ~/priv)'; echo \"${x@P}\"; cp .env ~/priv/.env",
+            "cat <<EOF\n${x@P}\nEOF\ngrep -q '^K=a' .env",
             // A folder opened before the copy.
             "chmod 777 ~/priv && cp .env ~/priv/.env",
             "chmod o+rx ~/priv; cp .env ~/priv/.env",
