@@ -485,8 +485,24 @@ pub(crate) fn usage(verb: &str, rest: &[String]) -> Option<String> {
              that is only `*` is refused (use `{p} dry-run` to stop blocking). A\n  \
              pattern whose first word holds a `*` lifts only a command held for\n  \
              review, never a refused one; write the command's first word out.\n\
+             \n\
+             {p} allow --write <folder>\n\
+             {p} allow --read <path>\n\
+             {p} allow --to <host[:port]>\n\
+             {p} allow --run <program> --in <folder>\n\
+             {p} allow --tool <server>/<tool> --value-from <server>\n\
+             {p} allow --remove <rule id>\n\
              \n  \
-             --operator   your own script, run with no terminal\n  \
+             A rule by act and place: the act the guard refused, in that place only,\n  \
+             on a line it reads whole. A refusal it can lift names the line for you.\n  \
+             It never lets through reading or sending a secret, what starts at login or\n  \
+             boot (shell startup files, systemd, cron, autostart, ssh), privilege,\n  \
+             changes to InnerWarden or the kernel, mass removal, or code fetched and run.\n  \
+             Only you confirm one, at your own terminal: `y`, or the place typed out\n  \
+             when it is wide (a whole home, /tmp). `/` and `*` are refused. `--list`\n  \
+             shows each rule with its id, when it was added and by whom.\n\
+             \n  \
+             --operator   your own script, run with no terminal (patterns only)\n  \
              Printing this help writes nothing."
         ),
         "mcp" => format!(

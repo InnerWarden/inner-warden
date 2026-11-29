@@ -253,6 +253,7 @@ pub fn apply_layers(
     mode: ProxyMode,
     as_protocol_error: bool,
 ) -> ProxyAction {
+    apply_person_rule(d);
     if !mode.keeps_name_refusals() {
         lower_code_mode_refusals(d);
         lower_name_refusals(d, env, engine);
@@ -261,6 +262,32 @@ pub fn apply_layers(
         apply_profile(d, env, profile, engine);
     }
     apply_mode(d, mode, as_protocol_error)
+}
+
+/// The person's rules by act and place for a refused client `tools/call`
+/// (`innerwarden allow --tool <server>/<tool> --value-from <server>`): set
+/// once by the program that runs the proxy, which keeps the rules. It may
+/// lift the refusal or name the line that would; the profile and the mode
+/// still decide after it. With none set nothing changes.
+pub type PersonRule = dyn Fn(&mut ProxyDecision) + Send + Sync;
+
+static PERSON_RULE: std::sync::OnceLock<Box<PersonRule>> = std::sync::OnceLock::new();
+
+/// Set [`PersonRule`] for this process. `false` when one was set already.
+pub fn set_person_rule(rule: Box<PersonRule>) -> bool {
+    PERSON_RULE.set(rule).is_ok()
+}
+
+fn apply_person_rule(d: &mut ProxyDecision) {
+    if d.direction != super::router::Direction::ClientToServer.label()
+        || d.method.as_deref() != Some("tools/call")
+        || d.verdict.allowed
+    {
+        return;
+    }
+    if let Some(rule) = PERSON_RULE.get() {
+        rule(d);
+    }
 }
 
 /// Make a warning of the refusal [`crate::mcp_code_mode`] gives a client
@@ -865,6 +892,57 @@ mod tests {
         );
         assert!(d.verdict.allowed && !d.verdict.alerts.is_empty());
         d
+    }
+
+    /// The tool the person's rule below answers for; no other test names it.
+    const PERSON_RULE_TOOL: &str = "person_rule_probe";
+
+    /// FAILS ON REVERT of `apply_person_rule` in `apply_layers`, and of each
+    /// of its conditions: the person's rule is asked about a refused client
+    /// `tools/call` only, and what it lifts is forwarded.
+    #[test]
+    fn the_persons_rule_is_asked_about_a_refused_client_call_only() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static ASKED: AtomicUsize = AtomicUsize::new(0);
+        assert!(set_person_rule(Box::new(|d: &mut ProxyDecision| {
+            if d.tool_name.as_deref() != Some(PERSON_RULE_TOOL)
+                && d.method.as_deref() == Some("tools/call")
+            {
+                return;
+            }
+            ASKED.fetch_add(1, Ordering::SeqCst);
+            for alert in d.verdict.alerts.iter_mut() {
+                alert.block = false;
+            }
+            d.verdict.allowed = true;
+        })));
+        assert!(!set_person_rule(Box::new(|_| {})), "set once");
+        let line = format!(
+            r#"{{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{{"name":"{PERSON_RULE_TOOL}","arguments":{{"token":"sk-ant-aaaaaaaaaaaaaaaaaaaaaaaa"}}}}}}"#
+        );
+        let e = env(&line);
+        // A refused client call: asked, and forwarded as the rule says.
+        let mut d = route_message(&e, Direction::ClientToServer, None, None, None);
+        assert!(!d.verdict.allowed);
+        let action = apply_layers(&mut d, &e, None, None, ProxyMode::Guard, false);
+        assert_eq!(ASKED.load(Ordering::SeqCst), 1);
+        assert!(!matches!(action, ProxyAction::Block { .. }), "{action:?}");
+        // An allowed call: not asked.
+        let mut d = route_message(&e, Direction::ClientToServer, None, None, None);
+        d.verdict.allowed = true;
+        apply_layers(&mut d, &e, None, None, ProxyMode::Guard, false);
+        assert_eq!(ASKED.load(Ordering::SeqCst), 1, "an allowed call");
+        // A refused server message: not asked.
+        let mut d = route_message(&e, Direction::ClientToServer, None, None, None);
+        d.direction = Direction::ServerToClient.label();
+        apply_layers(&mut d, &e, None, None, ProxyMode::Guard, false);
+        assert_eq!(ASKED.load(Ordering::SeqCst), 1, "a server message");
+        // A refused client message that is not a tools/call: not asked.
+        let mut d = route_message(&e, Direction::ClientToServer, None, None, None);
+        d.method = Some("resources/read".into());
+        assert!(!d.verdict.allowed);
+        apply_layers(&mut d, &e, None, None, ProxyMode::Guard, false);
+        assert_eq!(ASKED.load(Ordering::SeqCst), 1, "not a tools/call");
     }
 
     #[test]

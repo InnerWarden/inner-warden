@@ -69,6 +69,7 @@ mod setup_io;
 mod status;
 mod suppress;
 mod suppress_io;
+mod suppress_place;
 mod upgrade;
 mod upgrade_plan;
 mod upsell;
@@ -3182,6 +3183,9 @@ pub(crate) struct ShellScreened {
     pub posture: innerwarden_agent_guard::posture::Posture,
     /// The layer that decided, where per-agent profiles are in force.
     pub layer: Option<graph_io::LayerLabel>,
+    /// An argument of the line arrived in a tool result: no rule by act
+    /// and place lifts it, so none is offered.
+    pub held_for_provenance: bool,
 }
 
 /// What [`screen_shell`] made of one hook payload.
@@ -3343,6 +3347,12 @@ pub(crate) fn screen_shell(
         let verdict = suppressed.or(opinion).unwrap_or(rules);
         let verdict = apply_behaviour(verdict, behaviour.as_ref());
         let verdict = apply_taint(verdict, tainted.as_ref());
+        // The person's rules by act and place, at the end of the line's own
+        // verdict: a refusal made only of acts a rule covers, on a line read
+        // whole, is lifted. Never a line with an argument from a tool result.
+        let verdict =
+            suppress_io::consider_place(&command, verdict, tainted.is_some(), context.as_ref());
+        let held_for_provenance = tainted.is_some();
 
         let blocks_today = hook_blocks(&verdict, block_review);
         let (verdict, would_block_under_policy, deciding_layer) = match &profiles_state {
@@ -3411,6 +3421,7 @@ pub(crate) fn screen_shell(
             warned: false,
             posture,
             layer: deciding_layer,
+            held_for_provenance,
         };
         let stricter = match &strictest {
             None => true,
@@ -3425,6 +3436,7 @@ pub(crate) fn screen_shell(
         verdict,
         blocks: would_block_under_policy,
         layer: deciding_layer,
+        held_for_provenance,
         ..
     }) = strictest
     else {
@@ -3461,6 +3473,16 @@ pub(crate) fn screen_shell(
         } else {
             (verdict, warned)
         };
+    // A refusal, or a warning, that a rule by act and place may lift names
+    // the one line that does, for the person: in what the agent is told, in
+    // the record and in the alert. Not where the operator's profiles
+    // decided, nor for a line with an argument from a tool result: no rule
+    // of the person's lifts those.
+    let verdict = if (refused || warned) && deciding_layer.is_none() && !held_for_provenance {
+        suppress_io::with_place_suggestion(&command, verdict, context.as_ref())
+    } else {
+        verdict
+    };
 
     // Record EVERY screened command into the narrative graph (allow AND deny).
     // Persist recommendation and real outcome separately: monitor records a deny
@@ -3508,6 +3530,7 @@ pub(crate) fn screen_shell(
         warned,
         posture,
         layer: deciding_layer,
+        held_for_provenance,
     })
 }
 
@@ -5694,6 +5717,13 @@ fn cmd_proxy(rest: &[String]) -> std::process::ExitCode {
              memory only and the file is left as it is"
         );
     }
+    // The person's `--tool` rules, read at each refusal: a rule added while
+    // the proxy runs applies from the next call. The server is named by its
+    // pin id, the one name the proxy has for it.
+    let rule_server = innerwarden_agent_guard::mcp_proxy::pins::server_id(&server_cmd);
+    innerwarden_agent_guard::mcp_proxy::enforce::set_person_rule(Box::new(move |decision| {
+        suppress_io::consider_mcp(&rule_server, decision)
+    }));
     let cfg = ProxyConfig {
         server_cmd,
         mode,

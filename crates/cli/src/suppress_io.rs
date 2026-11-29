@@ -5,6 +5,7 @@
 use serde_json::Value;
 
 use crate::suppress::{apply, is_universal_pattern, SuppressConfig};
+use crate::suppress_place::{self, Breadth, PlaceRule, PlaceRules, Request};
 use innerwarden_agent_guard::threats::GUARD_OPERATOR_FLAG;
 
 /// What `IW_SUPPRESS_CONFIG` may name, in every build: no file at all. The
@@ -67,7 +68,10 @@ fn save(cfg: &SuppressConfig) -> Result<(), String> {
         let _ = std::fs::create_dir_all(dir);
     }
     let before = load();
-    std::fs::write(&path, cfg.to_toml()).map_err(|e| format!("writing {}: {e}", path.display()))?;
+    // The person's rules by act and place live in the same file, after the
+    // patterns: a change of the patterns keeps them as they are.
+    let rules = load_rules();
+    write_file(&path, cfg, &rules)?;
     let delta = suppression_delta(&before, cfg);
     for (action, pattern) in &delta {
         crate::graph_io::record_suppression_change(action, pattern, counts(cfg));
@@ -78,6 +82,65 @@ fn save(cfg: &SuppressConfig) -> Result<(), String> {
     if !delta.is_empty() {
         crate::notify_io::fire_text(&suppression_change_text(&delta, in_agent_shell()));
     }
+    Ok(())
+}
+
+/// The file: the patterns and mutes, then the `[[rule]]` tables.
+fn write_file(
+    path: &std::path::Path,
+    cfg: &SuppressConfig,
+    rules: &PlaceRules,
+) -> Result<(), String> {
+    let mut text = cfg.to_toml();
+    let tables = rules.to_toml();
+    if !tables.is_empty() {
+        if !text.is_empty() && !text.ends_with('\n') {
+            text.push('\n');
+        }
+        text.push('\n');
+        text.push_str(&tables);
+    }
+    std::fs::write(path, text).map_err(|e| format!("writing {}: {e}", path.display()))
+}
+
+/// The person's rules by act and place as they are applied ([`PlaceRules::load`]).
+fn load_rules() -> PlaceRules {
+    load_rules_reporting(false)
+}
+
+fn load_rules_reporting(warn: bool) -> PlaceRules {
+    let Some((rules, warnings)) = config_path()
+        .and_then(|p| std::fs::read_to_string(p).ok())
+        .map(|s| PlaceRules::load(&s))
+    else {
+        return PlaceRules::default();
+    };
+    if warn {
+        for warning in warnings {
+            let _ = std::io::Write::write_all(
+                &mut std::io::stderr(),
+                format!("innerwarden: {warning}\n").as_bytes(),
+            );
+        }
+    }
+    rules
+}
+
+/// Write the rules, keep the patterns and mutes, and report the change as
+/// every change of the file is reported: to the record and to the channels.
+fn save_rules(rules: &PlaceRules, action: &'static str, rule: &PlaceRule) -> Result<(), String> {
+    let path = config_path().ok_or("cannot resolve a config path (this account has no home)")?;
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let cfg = load();
+    write_file(&path, &cfg, rules)?;
+    let described = format!("{} {}", rule.id, rule.command_line());
+    crate::graph_io::record_suppression_change(action, &described, counts(&cfg));
+    crate::notify_io::fire_text(&suppression_change_text(
+        &[(action, described)],
+        in_agent_shell(),
+    ));
     Ok(())
 }
 
@@ -107,6 +170,8 @@ pub(crate) fn suppression_change_text(
                 "mute_rule_added" => "`innerwarden mute` muted the rule",
                 "mute_category_added" => "`innerwarden mute` muted the category",
                 "mute_rule_removed" => "`innerwarden mute --remove` unmuted the rule",
+                "rule_added" => "`innerwarden allow` added the rule",
+                "rule_removed" => "`innerwarden allow --remove` took back the rule",
                 _ => "`innerwarden mute --remove` unmuted the category",
             };
             format!("{what} \"{quoted}\"")
@@ -307,6 +372,9 @@ pub(crate) fn split_operator_flag(rest: &[String]) -> (Vec<String>, bool) {
 /// pattern the user trusts (the "stop bugging me about this" list).
 pub fn cmd_allow(rest: &[String]) -> std::process::ExitCode {
     let (rest, operator) = split_operator_flag(rest);
+    if suppress_place::is_place_request(&rest) {
+        return cmd_allow_place(&rest);
+    }
     let mut cfg = load_reporting(true);
     match rest.first().map(String::as_str) {
         None | Some("--list") => {
@@ -318,13 +386,44 @@ pub fn cmd_allow(rest: &[String]) -> std::process::ExitCode {
                     println!("  {p}");
                 }
             }
+            let rules = load_rules_reporting(true);
+            if rules.rules.is_empty() {
+                println!(
+                    "innerwarden allow - no rules by act and place. Add one: innerwarden allow \
+                     --write <folder> | --to <host[:port]> | --read <path> | --run <program> --in \
+                     <folder> | --tool <server>/<tool> --value-from <server>"
+                );
+            } else {
+                println!("innerwarden allow - rules by act and place:");
+                for rule in &rules.rules {
+                    println!("{}", rule_listing(rule));
+                }
+            }
             std::process::ExitCode::SUCCESS
         }
         Some("--remove") => {
             let Some(pat) = rest.get(1) else {
-                eprintln!("innerwarden allow --remove: needs a pattern");
+                eprintln!("innerwarden allow --remove: needs a pattern or a rule id");
                 return std::process::ExitCode::from(2);
             };
+            let mut rules = load_rules();
+            if let Some(at) = rules.rules.iter().position(|rule| &rule.id == pat) {
+                let rule = rules.rules.remove(at);
+                return match save_rules(&rules, "rule_removed", &rule) {
+                    Ok(()) => {
+                        println!(
+                            "innerwarden - removed rule {}: {}",
+                            rule.id,
+                            rule.command_line()
+                        );
+                        std::process::ExitCode::SUCCESS
+                    }
+                    Err(e) => {
+                        eprintln!("innerwarden: {e}");
+                        std::process::ExitCode::from(1)
+                    }
+                };
+            }
             let before = cfg.allow.len();
             cfg.allow.retain(|p| p != pat);
             if cfg.allow.len() == before {
@@ -355,6 +454,319 @@ pub fn cmd_allow(rest: &[String]) -> std::process::ExitCode {
         }
     }
 }
+
+/// One rule as `--list` shows it: its id, the line, when and by whom.
+fn rule_listing(rule: &PlaceRule) -> String {
+    format!(
+        "  {}  {}  (added {} by {})",
+        rule.id,
+        rule.command_line(),
+        if rule.added.is_empty() {
+            "?"
+        } else {
+            &rule.added
+        },
+        if rule.confirmed_by.is_empty() {
+            "?"
+        } else {
+            &rule.confirmed_by
+        }
+    )
+}
+
+/// `innerwarden allow --write <folder> | --read <path> | --to <host[:port]>
+/// | --run <program> --in <folder> | --tool <server>/<tool> --value-from
+/// <server>`: a rule by act and place ([`crate::suppress_place`]).
+///
+/// Only a person at a terminal adds one: it is shown what the rule lets
+/// through and what it never does, and confirms with `y`, or by typing the
+/// place when the place is wide. No operator flag and no `--yes` stand in
+/// for that, and an AI agent's shell is refused even where it has found a
+/// terminal. The agent's own call is refused by the guard before this runs.
+fn cmd_allow_place(args: &[String]) -> std::process::ExitCode {
+    if in_agent_shell() {
+        eprintln!(
+            "innerwarden allow: refused inside an AI agent's shell. A rule lets an AI agent do \
+             more, so it is added by the person, from their own terminal. Nothing was changed."
+        );
+        return std::process::ExitCode::from(1);
+    }
+    let home = match innerwarden_agent_guard::hook::home_dir() {
+        Ok(home) => home,
+        Err(e) => {
+            eprintln!("innerwarden allow: {e}");
+            return std::process::ExitCode::from(2);
+        }
+    };
+    let cwd = std::env::current_dir().unwrap_or_else(|_| home.clone());
+    let request = match suppress_place::parse_request(args, &cwd, &home) {
+        Ok(request) => request,
+        Err(why) => {
+            eprintln!("innerwarden allow: {why}");
+            return std::process::ExitCode::from(2);
+        }
+    };
+    let breadth = match suppress_place::breadth(&request, &home) {
+        Ok(breadth) => breadth,
+        Err(why) => {
+            eprintln!("innerwarden allow: refused, {why}. Nothing was changed.");
+            return std::process::ExitCode::from(1);
+        }
+    };
+    let mut rules = load_rules_reporting(true);
+    let same = |rule: &PlaceRule| {
+        rule.act == request.act
+            && rule.place == request.place
+            && rule.within == request.within
+            && rule.value_from == request.value_from
+    };
+    if let Some(rule) = rules.rules.iter().find(|rule| same(rule)) {
+        println!(
+            "innerwarden allow - already a rule: {}",
+            rule_listing(rule).trim()
+        );
+        return std::process::ExitCode::SUCCESS;
+    }
+    match confirm_place(&request, &breadth) {
+        Confirmed::Yes => {}
+        Confirmed::No => {
+            println!("innerwarden allow - not confirmed. Nothing was changed.");
+            return std::process::ExitCode::from(1);
+        }
+        Confirmed::NoTerminal => return refuse_without_terminal("allow"),
+    }
+    let rule = PlaceRule {
+        id: rules.next_id(),
+        act: request.act,
+        place: request.place,
+        within: request.within,
+        value_from: request.value_from,
+        added: chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+        confirmed_by: format!("{} at a terminal", person_name()),
+    };
+    rules.rules.push(rule.clone());
+    match save_rules(&rules, "rule_added", &rule) {
+        Ok(()) => {
+            println!(
+                "innerwarden - rule {} added: {}",
+                rule.id,
+                rule.command_line()
+            );
+            println!(
+                "  Take it back with: innerwarden allow --remove {}",
+                rule.id
+            );
+            std::process::ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("innerwarden: {e}");
+            std::process::ExitCode::from(1)
+        }
+    }
+}
+
+enum Confirmed {
+    Yes,
+    No,
+    NoTerminal,
+}
+
+/// Ask the person at the terminal (`/dev/tty`), never stdin: what the rule
+/// lets through, what it never does, then `y`, or the place typed out when
+/// it is wide. No terminal is no.
+fn confirm_place(request: &Request, breadth: &Breadth) -> Confirmed {
+    use std::io::{Read, Write};
+    let Ok(mut tty) = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open("/dev/tty")
+    else {
+        return Confirmed::NoTerminal;
+    };
+    let ask = match breadth {
+        Breadth::Narrow => "Add this rule? [y/N] ".to_string(),
+        Breadth::TypeToConfirm => format!(
+            "{} is a wide place. Type it to confirm: ",
+            request.within.as_deref().unwrap_or(&request.place)
+        ),
+    };
+    let prompt = format!("{}\n{ask}", suppress_place::confirmation_text(request));
+    if tty
+        .write_all(prompt.as_bytes())
+        .and_then(|()| tty.flush())
+        .is_err()
+    {
+        return Confirmed::NoTerminal;
+    }
+    let mut answer = Vec::new();
+    let mut byte = [0u8; 1];
+    while answer.len() < 4096 {
+        match tty.read(&mut byte) {
+            Ok(1) if byte[0] == b'\n' => break,
+            Ok(1) => answer.push(byte[0]),
+            _ => break,
+        }
+    }
+    let answer = String::from_utf8_lossy(&answer);
+    let answer = answer.trim();
+    let yes = match breadth {
+        Breadth::Narrow => matches!(answer, "y" | "Y" | "yes"),
+        Breadth::TypeToConfirm => answer == request.within.as_deref().unwrap_or(&request.place),
+    };
+    if yes {
+        Confirmed::Yes
+    } else {
+        Confirmed::No
+    }
+}
+
+/// The person confirming, for the record: the account that ran `sudo`, else
+/// this account's name. A name, never proof of who typed it.
+fn person_name() -> String {
+    let valid =
+        |name: String| innerwarden_agent_guard::profiles::is_person_name(&name).then_some(name);
+    std::env::var("SUDO_USER")
+        .ok()
+        .and_then(valid)
+        .or_else(|| std::env::var("USER").ok().and_then(valid))
+        .or_else(|| std::env::var("LOGNAME").ok().and_then(valid))
+        .unwrap_or_else(|| "this account".to_string())
+}
+
+/// The person's rules by act and place applied to one screened line, at the
+/// end of its verdict: the lifted verdict when a rule covers every act of
+/// the refusal, else the verdict as it was. A line with an argument that
+/// arrived in a tool result is never lifted here.
+pub fn consider_place(
+    command: &str,
+    verdict: Value,
+    tainted: bool,
+    context: Option<&innerwarden_agent_guard::mcp::WorkingContext>,
+) -> Value {
+    let flagged = matches!(
+        verdict.get("recommendation").and_then(Value::as_str),
+        Some("deny") | Some("review")
+    );
+    if tainted || !flagged {
+        return verdict;
+    }
+    let Some((cwd, home)) = place_of(context) else {
+        return verdict;
+    };
+    let rules = load_rules();
+    match suppress_place::lift(command, &verdict, &cwd, &home, &rules.rules) {
+        Some((lifted, _)) => lifted,
+        None => verdict,
+    }
+}
+
+/// The refusal with the one line that lets its act and place through,
+/// addressed to the person, when a rule may lift it.
+pub fn with_place_suggestion(
+    command: &str,
+    mut verdict: Value,
+    context: Option<&innerwarden_agent_guard::mcp::WorkingContext>,
+) -> Value {
+    let Some((cwd, home)) = place_of(context) else {
+        return verdict;
+    };
+    let Some(line) = suppress_place::suggestion(command, &verdict, &cwd, &home) else {
+        return verdict;
+    };
+    if let Some(obj) = verdict.as_object_mut() {
+        let base = obj
+            .get("explanation")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        obj.insert(
+            "explanation".into(),
+            format!(
+                "{base}. For the person, at their own terminal (an agent cannot run it): \
+                 `{line}` lets this act in this place through"
+            )
+            .into(),
+        );
+        obj.insert("person_rule_line".into(), line.into());
+    }
+    verdict
+}
+
+fn place_of(
+    context: Option<&innerwarden_agent_guard::mcp::WorkingContext>,
+) -> Option<(std::path::PathBuf, std::path::PathBuf)> {
+    let context = context?;
+    let home = context.home.as_deref()?;
+    Some((
+        std::path::PathBuf::from(&context.cwd),
+        std::path::PathBuf::from(home),
+    ))
+}
+
+/// The person's `--tool` rules applied to a tool call the MCP proxy for
+/// `server` refused: a call refused only because a value one of the
+/// server's results said goes back to one of its tools is forwarded when a
+/// rule lets that server's values reach that tool, with a note saying so.
+/// Otherwise the refusal names the one line that would.
+pub fn consider_mcp(
+    server: &str,
+    d: &mut innerwarden_agent_guard::mcp_proxy::router::ProxyDecision,
+) {
+    let Some(tool) = d.tool_name.clone() else {
+        return;
+    };
+    let findings: Vec<suppress_place::McpFinding<'_>> = d
+        .verdict
+        .alerts
+        .iter()
+        .map(|alert| suppress_place::McpFinding {
+            rule: &alert.rule,
+            block: alert.block,
+        })
+        .collect();
+    if !suppress_place::refused_for_provenance_only(&findings) {
+        return;
+    }
+    let rules = load_rules();
+    if let Some(rule) = suppress_place::tool_rule(server, &tool, &rules.rules) {
+        for alert in d.verdict.alerts.iter_mut() {
+            if alert.rule == "AG-TAINT" {
+                alert.block = false;
+            }
+        }
+        d.verdict.allowed = !d.verdict.alerts.iter().any(|alert| alert.block);
+        d.verdict
+            .alerts
+            .push(innerwarden_agent_guard::mcp::VerdictAlert {
+                rule: PERSON_RULE_FINDING.to_string(),
+                detail: format!(
+                    "forwarded: the person's rule {} lets values from {server} reach {tool}",
+                    rule.id
+                ),
+                block: false,
+                category: None,
+                owasp: None,
+                mitre: None,
+            });
+        return;
+    }
+    if let Some(line) = suppress_place::tool_suggestion(server, &tool) {
+        if let Some(alert) = d
+            .verdict
+            .alerts
+            .iter_mut()
+            .find(|alert| alert.block && alert.rule == "AG-TAINT")
+        {
+            alert.detail.push_str(&format!(
+                "; for the person, at their own terminal (an agent cannot run it): `{line}` lets \
+                 values from this server reach {tool}"
+            ));
+        }
+    }
+}
+
+/// The finding a call forwarded by the person's rule carries.
+pub const PERSON_RULE_FINDING: &str = "AG-PERSON-RULE";
 
 /// `innerwarden mute [<rule-id|category> | --list | --remove <x>]` - stop a specific
 /// ATR rule or category from counting against a command.
