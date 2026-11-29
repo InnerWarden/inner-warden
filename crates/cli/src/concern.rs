@@ -107,7 +107,6 @@ const SHORT_WORDS: &[(&str, &str)] = &[
         "local_credential_or_kernel_tamper",
         "session or kernel tampering",
     ),
-    ("named_not_acted_on", "named, not acted on"),
     ("obfuscated_command", "obfuscated command"),
     ("package_typosquat", "look-alike package name"),
     ("persistence_attempt", "runs again later"),

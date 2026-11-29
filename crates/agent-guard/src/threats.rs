@@ -7,9 +7,7 @@ mod guard_doubt;
 mod guard_file_targets;
 mod guard_lowering;
 pub(crate) use guard_lowering::lists_only_other_processes;
-mod credential_kept_local;
 mod credential_removal_by_code;
-pub(crate) mod effect_gate;
 mod guard_takedown;
 mod instruction_files;
 mod program_places;
@@ -17194,13 +17192,8 @@ pub fn holds_the_home(root: &str, home: Option<&str>) -> bool {
 /// path the text cannot resolve is not reported either. A path that exists is
 /// also compared by where it really is, so a symlinked spelling of the
 /// project (`/tmp` for `/private/tmp`) is still the project.
-///
-/// `content` is the reading the checks scan; `written` the line as the agent
-/// wrote it, where a question asked of the file is judged for where its
-/// answer goes ([`credential_kept_local`]).
 pub fn env_read_outside_project(
     content: &str,
-    written: &str,
     cwd: &str,
     home: Option<&str>,
     project_roots: &[&str],
@@ -17246,24 +17239,6 @@ pub fn env_read_outside_project(
             continue;
         };
         if check_sensitive_read(segment).is_none() {
-            continue;
-        }
-        // Written, asked about without being printed, or copied into a
-        // private folder of this account under a secrets file's name: not
-        // read out ([`credential_kept_local`]).
-        let private = |destination: &str, source: &str| {
-            credential_kept_local::private_copy(
-                &|operand| place.resolve(operand),
-                destination,
-                source,
-            )
-        };
-        let reading = credential_kept_local::Reading {
-            line: &content,
-            written: Some(written),
-            private: &private,
-        };
-        if credential_kept_local::kept_local(&reading, segment) {
             continue;
         }
         for word in &words {
@@ -19406,7 +19381,7 @@ pub(crate) fn check_sensitive_read_as_written(
     // the key only to sign in with it).
     let reading = crate::shell::client_reading(content);
     let written = crate::shell::client_reading(as_written);
-    sensitive_read_nested(&reading, &written, 0, Some(as_written))
+    sensitive_read_nested(&reading, &written, 0)
         .or_else(|| crate::shell::private_key_opened(&reading))
         .or_else(|| crate::shell::private_key_opened(&written))
 }
@@ -19609,7 +19584,6 @@ fn sensitive_read_nested(
     content: &str,
     as_written: &str,
     depth: u8,
-    raw: Option<&str>,
 ) -> Option<(&'static str, u32)> {
     let (readings, _) = assignment_readings(content);
     let mut found = None;
@@ -19620,9 +19594,9 @@ fn sensitive_read_nested(
         let hit = match resolve_path_substitutions(reading, content, last) {
             PathSubstitutions::SshUnresolved => Some((".ssh/", 60)),
             PathSubstitutions::Resolved(resolved) => {
-                sensitive_read_in(&resolved, as_written, depth, raw)
+                sensitive_read_in(&resolved, as_written, depth)
             }
-            PathSubstitutions::None => sensitive_read_in(reading, as_written, depth, raw),
+            PathSubstitutions::None => sensitive_read_in(reading, as_written, depth),
         };
         found = [found, hit]
             .into_iter()
@@ -19639,7 +19613,7 @@ fn sensitive_read_nested(
             let hit = match resolve_path_substitutions(reading, as_written, last) {
                 PathSubstitutions::SshUnresolved => Some((".ssh/", 60)),
                 PathSubstitutions::Resolved(resolved) => {
-                    sensitive_read_in(&resolved, as_written, depth, raw)
+                    sensitive_read_in(&resolved, as_written, depth)
                 }
                 PathSubstitutions::None => None,
             };
@@ -21107,15 +21081,8 @@ fn secret_behind(path: &str, home: Option<&str>) -> Option<String> {
         })
 }
 
-/// [`check_sensitive_read_as_written`] on one reading of the line; `raw` is
-/// the line exactly as the agent wrote it, `None` inside a line handed to a
-/// shell.
-fn sensitive_read_in(
-    content: &str,
-    as_written: &str,
-    depth: u8,
-    raw: Option<&str>,
-) -> Option<(&'static str, u32)> {
+/// [`check_sensitive_read_as_written`] on one reading of the line.
+fn sensitive_read_in(content: &str, as_written: &str, depth: u8) -> Option<(&'static str, u32)> {
     let reader = content_reader();
     // A quoted here-document body is DATA being written, not a path being read,
     // so it is removed before any path matching. See `strip_inert_heredoc_bodies`
@@ -21174,7 +21141,7 @@ fn sensitive_read_in(
                 // The inner line read as the outer one is: the key its ssh
                 // client signs in with is no read of it.
                 let line = crate::shell::client_reading(&line);
-                match sensitive_read_nested(&line, &outer, depth + 1, None) {
+                match sensitive_read_nested(&line, &outer, depth + 1) {
                     None => continue,
                     found => return found,
                 }
@@ -21185,20 +21152,6 @@ fn sensitive_read_in(
         // the segment is an identity-flag value; a positional exfil source still
         // fires. See `ssh_identity_use_only`.
         if ssh_identity_use_only(segment, &line_may_set) {
-            continue;
-        }
-        // A secrets file of the everyday class written, asked about without
-        // being printed, or copied where it stays private reads nothing out
-        // ([`credential_kept_local`]). From the text alone no folder is
-        // known private, so a copy stays a read here.
-        // Inside a line handed to a shell, the status of a question goes to
-        // the line around it: only a write is kept there.
-        let reading = credential_kept_local::Reading {
-            line: content,
-            written: raw,
-            private: &|_, _| false,
-        };
-        if !is_hard_sensitive_path(path) && credential_kept_local::kept_local(&reading, segment) {
             continue;
         }
         // A public key of this host handed by `cat` to the files a server or
