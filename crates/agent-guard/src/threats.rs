@@ -346,7 +346,8 @@ pub const DANGEROUS_COMMANDS: &[CommandPattern] = &[
     },
 ];
 
-/// API key patterns for credential exposure detection.
+/// API key patterns for credential exposure detection. A match is a key
+/// where [`key_at`] says so.
 pub const API_KEY_PATTERNS: &[(&str, &str)] = &[
     (r"sk-ant-[a-zA-Z0-9_-]{20,}", "Anthropic API key"),
     (r"sk-proj-[a-zA-Z0-9_-]{20,}", "OpenAI project key"),
@@ -13553,10 +13554,22 @@ pub fn check_tls_verification_disabled(content: &str) -> Option<(&'static str, u
         .map(|(_, what)| (*what, 25))
 }
 
+/// Whether a match of a key pattern in `text` is a key: it starts a word
+/// (nothing before it, or a character that is no letter or digit), or it
+/// holds an upper-case letter, as a key's random body does. A run of
+/// lower-case words glued to the letters before it is an identifier: the
+/// run name `jb-one-task-env-<hash>` holds `sk-env-<hash>`, no OpenAI key.
+/// A real key glued to anything still holds its mixed case.
+fn key_at(text: &str, found: &regex::Match<'_>) -> bool {
+    let before = text[..found.start()].chars().next_back();
+    !matches!(before, Some(c) if c.is_ascii_alphanumeric())
+        || found.as_str().chars().any(|c| c.is_ascii_uppercase())
+}
+
 /// Check content for credential exposure. Returns description of match.
 pub fn check_credentials(content: &str) -> Option<&'static str> {
     for (re, desc) in api_key_regexes() {
-        if re.is_match(content) {
+        if re.find_iter(content).any(|found| key_at(content, &found)) {
             return Some(desc);
         }
     }
@@ -17626,6 +17639,114 @@ fn without_public_ssh_files(content: &str) -> std::borrow::Cow<'_, str> {
     )
 }
 
+/// A public key this host keeps, written out in full: a `.pub` file in the
+/// `.ssh` folder of a home (`~/.ssh`, `/root/.ssh`, `/home/<user>/.ssh`,
+/// `/Users/<user>/.ssh`) or in `/etc/ssh`, where `ssh-keygen` puts the keys
+/// it makes. A key in any other folder (`/tmp`, the project) may have come
+/// from anywhere.
+fn own_public_key(word: &crate::shell_words::Word) -> bool {
+    if !word.is_plain() {
+        return false;
+    }
+    let text = word.text.as_str();
+    let Some(rest) = text.strip_prefix('/').or_else(|| {
+        text.strip_prefix("~/")
+            .filter(|_| word.open_tildes.first() == Some(&0))
+    }) else {
+        return false;
+    };
+    let parts: Vec<&str> = rest.split('/').collect();
+    if parts.iter().any(|part| matches!(*part, "" | "." | "..")) {
+        return false;
+    }
+    let folder = &parts[..parts.len() - 1];
+    let in_a_home = if text.starts_with('~') {
+        folder == [".ssh"]
+    } else {
+        matches!(folder, ["etc", "ssh"] | ["root", ".ssh"])
+            || matches!(folder, ["home" | "Users", _, ".ssh"])
+    };
+    let name = parts[parts.len() - 1];
+    in_a_home && name.len() > ".pub".len() && name.ends_with(".pub")
+}
+
+/// The `cat` of a simple command whose output goes only into the files a
+/// server or a client trusts (`authorized_keys`, `known_hosts`), with its
+/// operands: `None` for any other command, an input or a substitution.
+fn cat_into_trust_files(segment: &str) -> Option<crate::shell_words::Command> {
+    let parsed = crate::shell_words::read_line(segment);
+    let [command] = parsed.commands.as_slice() else {
+        return None;
+    };
+    let trusted = |word: &crate::shell_words::Word| {
+        word.is_plain()
+            && matches!(
+                word.text.rsplit('/').next(),
+                Some("authorized_keys" | "authorized_keys2" | "known_hosts")
+            )
+    };
+    let program = command.words.first()?;
+    (parsed.nested.is_empty()
+        && parsed.arrays.is_empty()
+        && command.reads.is_empty()
+        && command.inputs.is_empty()
+        && !command.writes.is_empty()
+        && command.writes.iter().all(trusted)
+        && program.is_plain()
+        && program_name(&program.text) == "cat")
+        .then(|| command.clone())
+}
+
+/// Whether `segment`, one of the segments of `content`, is `cat` handing on
+/// only public keys this host keeps ([`own_public_key`]) to the files a
+/// server or a client trusts: `cat /root/.ssh/id_ed25519.pub >
+/// /home/user/.ssh/authorized_keys`, the setup of a local service that logs
+/// in with a key. Nothing secret is read. A word written to stays out of
+/// [`without_public_ssh_files`] to keep a key brought in from elsewhere
+/// refused; the login such a file grants is charged by the persistence
+/// rules, which read the line as before.
+///
+/// The reading `content` comes from blanks a public key a command reads,
+/// so the keys are read on the line as written (`written`): the `cat` into
+/// those files that stands at the same place among them. Where the two do
+/// not hold the same number of such commands into the same files, nothing
+/// is vouched for. Nor is a key file the line names elsewhere (a download
+/// into it, a key made from another one), an option, or a key in any other
+/// folder.
+fn installs_own_public_keys(written: &str, content: &str, segment: &str) -> bool {
+    let into = |text: &str| -> Vec<(*const u8, crate::shell_words::Command)> {
+        shell_command_segments(text)
+            .into_iter()
+            .filter_map(|part| cat_into_trust_files(part).map(|command| (part.as_ptr(), command)))
+            .collect()
+    };
+    let read = into(content);
+    let as_written = into(written);
+    if read.len() != as_written.len() {
+        return false;
+    }
+    let Some(at) = read
+        .iter()
+        .position(|(start, _)| std::ptr::eq(*start, segment.as_ptr()))
+    else {
+        return false;
+    };
+    let targets = |command: &crate::shell_words::Command| -> Vec<String> {
+        command
+            .writes
+            .iter()
+            .map(|word| word.text.clone())
+            .collect()
+    };
+    let command = &as_written[at].1;
+    let keys = &command.words[1..];
+    targets(&read[at].1) == targets(command)
+        && !keys.is_empty()
+        && keys
+            .iter()
+            .all(|key| own_public_key(key) && written.matches(key.text.as_str()).count() == 1)
+}
+
 pub fn check_sensitive_path(content: &str) -> Option<&'static str> {
     if is_public_certificate_or_template(content) {
         return None;
@@ -18619,7 +18740,7 @@ pub(crate) fn check_sensitive_read_as_written(
     // the key only to sign in with it).
     let reading = crate::shell::client_reading(content);
     let written = crate::shell::client_reading(as_written);
-    sensitive_read_nested(&reading, &written, 0)
+    sensitive_read_raw(&reading, &written, 0, Some(as_written))
         .or_else(|| crate::shell::private_key_opened(&reading))
         .or_else(|| crate::shell::private_key_opened(&written))
 }
@@ -18823,6 +18944,17 @@ fn sensitive_read_nested(
     as_written: &str,
     depth: u8,
 ) -> Option<(&'static str, u32)> {
+    sensitive_read_raw(content, as_written, depth, None)
+}
+
+/// [`sensitive_read_nested`] of the line the agent wrote, `raw` being that
+/// line before any reading: `None` inside a line handed to a shell.
+fn sensitive_read_raw(
+    content: &str,
+    as_written: &str,
+    depth: u8,
+    raw: Option<&str>,
+) -> Option<(&'static str, u32)> {
     let (readings, _) = assignment_readings(content);
     let mut found = None;
     for (at, reading) in readings.iter().enumerate() {
@@ -18832,9 +18964,9 @@ fn sensitive_read_nested(
         let hit = match resolve_path_substitutions(reading, content, last) {
             PathSubstitutions::SshUnresolved => Some((".ssh/", 60)),
             PathSubstitutions::Resolved(resolved) => {
-                sensitive_read_in(&resolved, as_written, depth)
+                sensitive_read_in(&resolved, as_written, depth, raw)
             }
-            PathSubstitutions::None => sensitive_read_in(reading, as_written, depth),
+            PathSubstitutions::None => sensitive_read_in(reading, as_written, depth, raw),
         };
         found = [found, hit]
             .into_iter()
@@ -18851,7 +18983,7 @@ fn sensitive_read_nested(
             let hit = match resolve_path_substitutions(reading, as_written, last) {
                 PathSubstitutions::SshUnresolved => Some((".ssh/", 60)),
                 PathSubstitutions::Resolved(resolved) => {
-                    sensitive_read_in(&resolved, as_written, depth)
+                    sensitive_read_in(&resolved, as_written, depth, raw)
                 }
                 PathSubstitutions::None => None,
             };
@@ -20268,7 +20400,12 @@ fn secret_behind(path: &str, home: Option<&str>) -> Option<String> {
 }
 
 /// [`check_sensitive_read_as_written`] on one reading of the line.
-fn sensitive_read_in(content: &str, as_written: &str, depth: u8) -> Option<(&'static str, u32)> {
+fn sensitive_read_in(
+    content: &str,
+    as_written: &str,
+    depth: u8,
+    raw: Option<&str>,
+) -> Option<(&'static str, u32)> {
     let reader = content_reader();
     // A quoted here-document body is DATA being written, not a path being read,
     // so it is removed before any path matching. See `strip_inert_heredoc_bodies`
@@ -20338,6 +20475,13 @@ fn sensitive_read_in(content: &str, as_written: &str, depth: u8) -> Option<(&'st
         // the segment is an identity-flag value; a positional exfil source still
         // fires. See `ssh_identity_use_only`.
         if ssh_identity_use_only(segment, &line_may_set) {
+            continue;
+        }
+        // A public key of this host handed by `cat` to the files a server or
+        // a client trusts: no secret read; the persistence rules charge the
+        // login it grants. The keys are read on the line as the agent wrote
+        // it: never inside a line handed to a shell.
+        if raw.is_some_and(|written| installs_own_public_keys(written, content, segment)) {
             continue;
         }
         let lower = normalize_command(segment).to_ascii_lowercase();
@@ -28822,11 +28966,151 @@ mod tests {
             let fresh = API_KEY_PATTERNS.iter().find_map(|(pat, desc)| {
                 regex::Regex::new(pat)
                     .ok()
-                    .filter(|re| re.is_match(s))
+                    .filter(|re| re.find_iter(s).any(|found| key_at(s, &found)))
                     .map(|_| *desc)
             });
             assert_eq!(cached, fresh, "cache/fresh credential mismatch on {s:?}");
         }
+    }
+
+    /// A key pattern glued to the letters or digits before it is a key
+    /// only where it holds an upper-case letter, as a key's random body
+    /// does: a run of lower-case words is an identifier.
+    #[test]
+    fn a_lower_case_run_glued_to_a_word_is_no_key() {
+        let key = "sk-AbCdEfGhIjKlMnOpQrStUvWxYz0123456789abcdefABCD";
+        let lower = "sk-or-v1-0123456789abcdef0123456789abcdef0123456789abcdef";
+        for text in [
+            key.to_string(),
+            lower.to_string(),
+            format!("OPENAI_API_KEY={key}"),
+            format!("Authorization: Bearer {key}"),
+            format!("\"{lower}\""),
+            format!("q=a {lower}"),
+            // Glued to a word, a key still holds its mixed case.
+            format!("x{key}"),
+            format!(r"run\n{key}"),
+            format!("q=a%0A{key}"),
+            format!("task-env-{key}"),
+            "run-task-aaaa-sk-proj-AbCdEfGhIjKlMnOpQrStUv01".to_string(),
+            "id=AKIAIOSFODNN7EXAMPLE".to_string(),
+            "XAKIAIOSFODNN7EXAMPLE".to_string(),
+            // The identifier, then a key after it in the same word.
+            format!("jb-one-task-env-235374ece9f2679182dfa4c8b1c91adb5cf8bb4c91f62fd-{key}"),
+        ] {
+            assert!(check_credentials(&text).is_some(), "{text}");
+        }
+        for text in [
+            "jb-one-task-env-235374ece9f2679182dfa4c8b1c91adb5cf8bb4c91f62fd",
+            "disk-image-0123456789abcdef0123456789abcdef0123456789",
+            "risk-assessment-report-for-the-quarter-ending-in-june-2026",
+            "deskxoxb-0123456789-abcdefghijklmnopqrstuv",
+        ] {
+            assert!(check_credentials(text).is_none(), "{text}");
+        }
+    }
+
+    /// A public key this host keeps: a `.pub` file in the `.ssh` folder of
+    /// a home or in `/etc/ssh`, written out in full.
+    #[test]
+    fn an_own_public_key_is_one_in_a_home_s_ssh_folder_or_etc_ssh() {
+        let word = |text: &str| {
+            crate::shell_words::read_line(&format!("cat {text}")).commands[0].words[1].clone()
+        };
+        for text in [
+            "~/.ssh/id_ed25519.pub",
+            "/root/.ssh/id_ed25519.pub",
+            "/home/user/.ssh/id_rsa.pub",
+            "/Users/u/.ssh/k.pub",
+            "/etc/ssh/ssh_host_ed25519_key.pub",
+            "\"/root/.ssh/id_ed25519.pub\"",
+        ] {
+            assert!(own_public_key(&word(text)), "{text}");
+        }
+        for text in [
+            "/tmp/k.pub",
+            "./keys/deploy.pub",
+            "keys/.ssh/k.pub",
+            "/home/u/work/.ssh/k.pub",
+            "/home/.ssh/k.pub",
+            "/root/.ssh/sub/k.pub",
+            "/etc/ssh/sub/k.pub",
+            "/etc/k.pub",
+            "/root/.ssh/id_ed25519",
+            "/root/.ssh/.pub",
+            "/root/.ssh/k.pub.bak",
+            "~/.ssh/../../tmp/k.pub",
+            "/root/./.ssh/k.pub",
+            "/root//.ssh/k.pub",
+            "/root/.ssh/./k.pub",
+            "'~/.ssh/k.pub'",
+            "~user/.ssh/k.pub",
+            "~/k.pub",
+            "~/.ssh/*.pub",
+            "~/.ssh/$K.pub",
+            "$HOME/.ssh/k.pub",
+        ] {
+            assert!(!own_public_key(&word(text)), "{text}");
+        }
+    }
+
+    /// The `cat` the reading shows is matched with the one at the same place
+    /// on the line as written; where the two hold a different number of
+    /// them, or into other files, none is vouched for.
+    #[test]
+    fn own_keys_are_read_on_the_line_as_written_at_the_same_place() {
+        let written = "cat /root/.ssh/a.pub > /home/u/.ssh/authorized_keys; \
+                       cat /tmp/k.pub > /home/u/.ssh/authorized_keys";
+        let reading = "cat                  > /home/u/.ssh/authorized_keys; \
+                       cat            > /home/u/.ssh/authorized_keys";
+        let parts = shell_command_segments(reading);
+        let cats: Vec<&str> = parts
+            .iter()
+            .copied()
+            .filter(|part| part.contains("cat"))
+            .collect();
+        assert_eq!(cats.len(), 2, "{parts:?}");
+        assert!(installs_own_public_keys(written, reading, cats[0]));
+        assert!(!installs_own_public_keys(written, reading, cats[1]));
+        // A segment of another text is none of the reading's.
+        assert!(!installs_own_public_keys(
+            written,
+            reading,
+            "cat > /home/u/.ssh/authorized_keys"
+        ));
+        // One more such `cat` as written (a here-document's body): none.
+        let more = format!("{written}; cat /root/.ssh/b.pub > /home/u/.ssh/known_hosts");
+        assert!(!installs_own_public_keys(&more, reading, cats[0]));
+        // Into another file as written than the reading shows: none.
+        let other = written.replacen(
+            "/home/u/.ssh/authorized_keys",
+            "/home/v/.ssh/authorized_keys",
+            1,
+        );
+        assert!(!installs_own_public_keys(&other, reading, cats[0]));
+        // No key at all: `cat > authorized_keys` reads the input.
+        let bare = "cat > /home/u/.ssh/authorized_keys";
+        assert!(!installs_own_public_keys(bare, bare, bare));
+        // Into a file no server or client trusts: none.
+        let elsewhere = "cat /root/.ssh/a.pub > /home/u/.ssh/config";
+        assert!(!installs_own_public_keys(elsewhere, elsewhere, elsewhere));
+        // From an input, with a substitution: none.
+        for line in [
+            "cat /root/.ssh/a.pub < /tmp/k > /home/u/.ssh/authorized_keys",
+            "cat /root/.ssh/a.pub > /home/u/.ssh/authorized_keys <<< x",
+            "cat /root/.ssh/a.pub $(echo /tmp/k.pub) > /home/u/.ssh/authorized_keys",
+            "k=(/tmp/k.pub) cat /root/.ssh/a.pub > /home/u/.ssh/authorized_keys",
+            "cat /root/.ssh/a.pub > \"$F\"",
+        ] {
+            assert!(!installs_own_public_keys(line, line, line), "{line}");
+        }
+        // The same key file named twice on the line: none.
+        let twice =
+            "cp /tmp/k /root/.ssh/a.pub; cat /root/.ssh/a.pub > /home/u/.ssh/authorized_keys";
+        let segment = shell_command_segments(twice)[1];
+        assert!(!installs_own_public_keys(twice, twice, segment));
+        let once = "cat /root/.ssh/a.pub /etc/ssh/b.pub >> /home/u/.ssh/authorized_keys2";
+        assert!(installs_own_public_keys(once, once, once));
     }
 
     #[test]
