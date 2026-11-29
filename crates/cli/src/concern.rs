@@ -121,6 +121,7 @@ const SHORT_WORDS: &[(&str, &str)] = &[
         "shell_reading_over_budget",
         "too deep for the guard to read",
     ),
+    ("startup_command_hijack", "startup file replaces sudo/ssh"),
     ("tls_verification_disabled", "TLS checks off"),
     ("tmp_execution", "world-writable folder"),
     ("untrusted_software_source", "untrusted software source"),
