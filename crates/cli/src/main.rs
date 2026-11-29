@@ -3319,6 +3319,12 @@ pub(crate) fn screen_shell(
         let person_allowed = suppressed.is_some();
         let verdict = suppressed.or(opinion).unwrap_or(rules);
         let verdict = apply_behaviour(verdict, behaviour.as_ref());
+        // A line that only reads (`tail notes/T-107.md`) sends nothing,
+        // writes nothing and runs nothing: where its values came from is no
+        // step of the two-step attack, as for a read tool.
+        let tainted = tainted.filter(|_| {
+            !innerwarden_agent_guard::session::PersistedSession::command_only_reads(&command)
+        });
         let verdict = apply_taint(verdict, tainted.as_ref());
 
         let blocks_today = hook_blocks(&verdict, block_review);

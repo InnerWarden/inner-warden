@@ -13813,6 +13813,142 @@ fn next_code_argument(args: &[String], index: usize) -> CodeInput {
         .unwrap_or(CodeInput::None)
 }
 
+/// Builtins that only read for the shell, yet set or drop what later
+/// commands run with (a search path, a library to preload, the folder):
+/// never part of a line that only reads ([`line_only_reads`]).
+const SETS_THE_SHELL: &[&str] = &[
+    "export",
+    "declare",
+    "typeset",
+    "readonly",
+    "local",
+    "read",
+    "mapfile",
+    "readarray",
+    "let",
+    "unset",
+    "getopts",
+    "shift",
+];
+
+/// Whether a command line only reads, lists or prints what is already here
+/// (`ls notes; tail notes/T-107.md`, `grep -n x a.txt | head`): every
+/// program it runs, in a list, a pipe or a substitution, is one that only
+/// reads, prints or tests ([`unread_parts::only_reads`]), named by a word
+/// the line shows; no command sends what it prints to a file; nothing sets
+/// what later commands run with (an assignment, `export`, an array); and
+/// nothing reaches a host the line may name: no program that asks a server
+/// ([`ASKS_A_SERVER`]), no `< /dev/tcp/...`, no folder under `/net`
+/// ([`may_name_a_host_folder`]), no option that makes one of them write,
+/// run or set ([`stays_here`]). Nothing in such a line leaves the host, is
+/// written or runs: a value a tool result named is no step of an attack
+/// there.
+pub(crate) fn line_only_reads(text: &str) -> bool {
+    line_only_reads_at(text, 0)
+}
+
+/// [`line_only_reads`], `depth` substitutions deep: past four, no.
+fn line_only_reads_at(text: &str, depth: usize) -> bool {
+    if depth > 4 {
+        return false;
+    }
+    let line = crate::shell_words::read_line(text);
+    if line.commands.is_empty() || !line.arrays.is_empty() {
+        return false;
+    }
+    if !line
+        .nested
+        .iter()
+        .all(|nested| line_only_reads_at(nested, depth + 1))
+    {
+        return false;
+    }
+    line.commands.iter().all(|command| {
+        let Some((program, rest)) = command.words.split_first() else {
+            return false;
+        };
+        if command.writes_file || !program.is_plain() || program.text.contains('=') {
+            return false;
+        }
+        let name = normalized_command_name(&program.text);
+        if SETS_THE_SHELL.contains(&name.as_str()) || ASKS_A_SERVER.contains(&name.as_str()) {
+            return false;
+        }
+        if !command.reads.iter().all(reads_a_file_here) || rest.iter().any(may_name_a_host_folder) {
+            return false;
+        }
+        let words: Vec<String> = rest.iter().map(|word| word.text.clone()).collect();
+        let flags: Vec<bool> = rest.iter().map(|word| !word.is_plain()).collect();
+        stays_here(&name, &words) && unread_parts::only_reads(&name, &words, &flags)
+    })
+}
+
+/// Programs the read-only table holds that ask a server or a daemon, at an
+/// address the line may name (`kubectl --server=...`, `docker --host=...`,
+/// `gh api --hostname ...`): the host named there hears the line. Never
+/// part of a line that only reads ([`line_only_reads`]).
+const ASKS_A_SERVER: &[&str] = &["gh", "docker", "podman", "kubectl"];
+
+/// Whether the target of a `<` is a file of this host, named as written:
+/// not `/dev/tcp/<host>/<port>` or `/dev/udp/...`, which the shell opens
+/// as a connection, nor an expansion that may hold one.
+fn reads_a_file_here(target: &crate::shell_words::Word) -> bool {
+    target.is_plain()
+        && !target.text.starts_with("/dev/tcp/")
+        && !target.text.starts_with("/dev/udp/")
+}
+
+/// Whether a word may name a folder under `/net`, where the automounter
+/// looks the next component up as a host (macOS by default, Linux with
+/// autofs): an absolute path whose first folder is `net` or one the shell
+/// fills in (`/n*`, `/$d`), or a relative one whose first folder past `.`
+/// and `..` is `net` (`../../net/h`).
+fn may_name_a_host_folder(word: &crate::shell_words::Word) -> bool {
+    let chars: Vec<(char, crate::shell_words::Mark)> =
+        word.text.chars().zip(word.marks.iter().copied()).collect();
+    let absolute = chars.first().map(|&(c, _)| c) == Some('/');
+    let parts = chars.split(|&(c, mark)| c == '/' && mark == crate::shell_words::Mark::Plain);
+    for part in parts {
+        let text: String = part.iter().map(|&(c, _)| c).collect();
+        if text.is_empty() || text == "." || text == ".." {
+            continue;
+        }
+        let filled_in = part
+            .iter()
+            .any(|&(_, mark)| mark != crate::shell_words::Mark::Plain);
+        return text == "net" || (absolute && filled_in);
+    }
+    false
+}
+
+/// Whether a program of the read-only table, with these words, still only
+/// reads here: not git writing a file (`--output`, a commit, a tag, a
+/// reflog expired or deleted) or running a program it names
+/// (`grep -O<program>`), not `date` setting the clock, not `hostname`
+/// setting the name.
+fn stays_here(name: &str, words: &[String]) -> bool {
+    match name {
+        "git" => !words.iter().any(|word| {
+            word.starts_with("--output")
+                || word.starts_with("--open-files-in-pager")
+                || (word.starts_with("-O") && !word.starts_with("--"))
+                || matches!(word.as_str(), "commit" | "tag" | "expire" | "delete")
+        }),
+        "date" => !words.iter().any(|word| {
+            word.starts_with("--set")
+                || (word.starts_with('-') && !word.starts_with("--") && word.contains('s'))
+        }),
+        "hostname" => words.iter().all(|word| {
+            word.starts_with('-')
+                && !word.starts_with("-F")
+                && !word.starts_with("-b")
+                && !word.starts_with("--file")
+                && !word.starts_with("--boot")
+        }),
+        _ => true,
+    }
+}
+
 fn normalized_command_name(name: &str) -> String {
     basename(name)
         .chars()

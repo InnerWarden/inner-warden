@@ -1308,7 +1308,7 @@ fn xargs_unread(arguments: &[String], flags: &[bool]) -> Option<&'static str> {
 /// Programs that only read, print or test, whatever words they are handed:
 /// an unread word there decides nothing that runs, writes, deletes, stops
 /// or sends.
-fn only_reads(name: &str, arguments: &[String], flags: &[bool]) -> bool {
+pub(super) fn only_reads(name: &str, arguments: &[String], flags: &[bool]) -> bool {
     let words: Vec<String> = arguments
         .iter()
         .map(|argument| shell_word(argument))
