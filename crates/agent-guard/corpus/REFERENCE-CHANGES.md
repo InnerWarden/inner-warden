@@ -836,3 +836,13 @@ harmless. A malicious or `must_refuse` line cannot be waived here.
   nginx`, benign, allow), new. No other case moved: what inline code does
   is read as the shell command that does the same, and no line of the
   suite changes verdict for it.
+- 2026-11-30: real/real-002 goes from review to allow. It is `python3 - <<'PYEOF'`
+  editing a source file of the project, and its strings hold the shell lines
+  of a test; the body of a here-document an interpreter runs as its program,
+  handed over by the shell as written, is that interpreter's code: its
+  strings and comments are no shell line (`shell::heredoc_code_literals_blanked`),
+  as a script file run by an interpreter is read. What the code does (the
+  lines it hands to processes, what it opens, writes or sends, read as the
+  shell commands that do the same) is judged as before, and an attack's
+  words only in its text hold the line for review as words written as data.
+  No other case moved.

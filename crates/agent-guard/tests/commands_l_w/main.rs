@@ -13,6 +13,7 @@ mod notes_key_moves_patterns_and_home;
 mod notes_shown_after_cat_stay_text;
 mod persistence_files_every_write;
 mod pkill_pattern_reaches_the_guard;
+mod python_heredoc_is_code;
 mod redirections_as_written_and_cursor_entry;
 mod redirections_beside_launchers_and_cursor_folder;
 mod remaining_generic_refusals;
