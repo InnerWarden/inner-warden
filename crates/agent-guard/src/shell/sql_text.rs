@@ -108,6 +108,8 @@ const VALUE_PARENS: &[&str] = &[
     "length",
     "char_length",
     "replace",
+    "position",
+    "strpos",
     "substr",
     "substring",
     "left",

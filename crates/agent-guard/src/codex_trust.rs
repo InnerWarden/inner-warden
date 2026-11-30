@@ -285,6 +285,11 @@ pub fn grant(
     wait: Duration,
 ) -> Result<(), GrantError> {
     let (program, leading) = codex.split_first().ok_or(GrantError::NotStarted)?;
+    // A Codex that ends before it reads (a crash, a program in front of the
+    // real one) closes the pipe the requests go down: the write must fail and
+    // be answered as an exchange that failed, not end the caller by SIGPIPE.
+    #[cfg(unix)]
+    let _closed_pipe_fails = ClosedPipeFails::hold();
     let mut child = Command::new(program)
         .args(leading)
         .args(["app-server", "--listen", "stdio://"])
@@ -297,6 +302,38 @@ pub fn grant(
     let _ = child.kill();
     let _ = child.wait();
     outcome
+}
+
+/// While held, a write to a pipe whose reader is gone fails with an error
+/// instead of ending the process by SIGPIPE. The CLI gives its verbs the
+/// default disposition so `innerwarden agents connect | head` ends quietly;
+/// the requests to Codex's app-server go down a pipe of their own, and the
+/// first one ended the run when Codex had already exited. The disposition
+/// found is put back when the guard is dropped.
+#[cfg(unix)]
+struct ClosedPipeFails {
+    previous: libc::sighandler_t,
+}
+
+#[cfg(unix)]
+impl ClosedPipeFails {
+    fn hold() -> Self {
+        // SAFETY: signal(2) on one signal, with a disposition, not a handler.
+        let previous = unsafe { libc::signal(libc::SIGPIPE, libc::SIG_IGN) };
+        Self { previous }
+    }
+}
+
+#[cfg(unix)]
+impl Drop for ClosedPipeFails {
+    fn drop(&mut self) {
+        if self.previous != libc::SIG_ERR {
+            // SAFETY: as in `hold`, putting back what it found.
+            unsafe {
+                libc::signal(libc::SIGPIPE, self.previous);
+            }
+        }
+    }
 }
 
 /// The requests in order, over the pipes of a started app-server.
@@ -508,6 +545,47 @@ done
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// With SIGPIPE at its default, as the CLI runs its verbs, a write to a
+    /// pipe whose reader is gone fails while the guard is held, and the
+    /// default is back after it. Run in a process of its own: the test
+    /// binary's other tests keep SIGPIPE ignored. FAILS ON REVERT: without
+    /// the guard the probe ends by SIGPIPE.
+    #[cfg(unix)]
+    #[test]
+    fn a_pipe_whose_reader_is_gone_fails_the_write_not_the_run() {
+        const PROBE: &str = "IW_CLOSED_PIPE_PROBE";
+        if std::env::var_os(PROBE).is_some() {
+            // SAFETY: one signal's disposition, in a process that runs only
+            // this test.
+            unsafe {
+                libc::signal(libc::SIGPIPE, libc::SIG_DFL);
+            }
+            let (reader, mut writer) = std::io::pipe().expect("a pipe");
+            drop(reader);
+            let written = {
+                let _held = ClosedPipeFails::hold();
+                writer.write_all(b"{}\n")
+            };
+            assert!(written.is_err(), "{written:?}");
+            // SAFETY: as above; reads the disposition the guard put back.
+            let back = unsafe { libc::signal(libc::SIGPIPE, libc::SIG_DFL) };
+            assert_eq!(back, libc::SIG_DFL);
+            return;
+        }
+        let status = Command::new(std::env::current_exe().expect("this test binary"))
+            .args([
+                "--exact",
+                "codex_trust::tests::a_pipe_whose_reader_is_gone_fails_the_write_not_the_run",
+                "--test-threads=1",
+            ])
+            .env(PROBE, "1")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .expect("run the probe");
+        assert!(status.success(), "{status:?}");
+    }
 
     const FILE: &str = "/home/me/.codex/hooks.json";
     const COMMAND: &str = "\"/usr/local/bin/innerwarden\" hook --agent codex";

@@ -64,6 +64,26 @@ pub(super) const GIT_TREE_TAKES_GUARD: &str =
      (its configuration, the settings that load it, or its program), or points a \
      repository's work tree at them";
 
+/// What the shell side says of a git command that writes to a work tree
+/// the line does not place: a folder or a repository named by a value the
+/// line does not show, one rewritten before it on the line, or a
+/// repository's file it could not read. Refused as the place it may be.
+pub(crate) const GIT_TREE_NOT_PLACED: &str =
+    "runs a git command that writes to a work tree the guard cannot place (a folder or a \
+     repository named by a value the line does not show, or rewritten before it on the \
+     line), which may hold the guard's own files";
+
+/// What a line's git commands do to the guard's places
+/// ([`git_take`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum GitTake {
+    /// A git command writes to a work tree that holds them, or points one
+    /// at them.
+    Reached,
+    /// A git command writes to a work tree the line does not place.
+    NotPlaced,
+}
+
 /// How many folders a line's git commands are read from (the working folder
 /// and each `cd`).
 const STARTS: usize = 16;
@@ -207,10 +227,12 @@ fn command_dir() -> Option<PathBuf> {
 
 /// Whether the line runs a git command that writes to a work tree holding
 /// the guard's places, or repoints a work tree onto them, read in this
-/// process's home and the command's working folder.
-pub(super) fn git_takes_guard_place(content: &str) -> bool {
+/// process's home and the command's working folder; and whether that work
+/// tree is placed ([`GitTake::Reached`]) or only not placed elsewhere
+/// ([`GitTake::NotPlaced`]).
+pub(super) fn git_take(content: &str) -> Option<GitTake> {
     if !may_take(content) {
-        return false;
+        return None;
     }
     let home = std::env::var_os("HOME")
         .filter(|home| !home.is_empty())
@@ -219,7 +241,25 @@ pub(super) fn git_takes_guard_place(content: &str) -> bool {
         .filter(|xdg| !xdg.is_empty())
         .map(PathBuf::from);
     let cwd = command_dir();
-    git_takes_guard_place_in(content, home.as_deref(), xdg.as_deref(), cwd.as_deref())
+    let ceilings = ceiling_directories(std::env::var_os("GIT_CEILING_DIRECTORIES").as_deref());
+    let judge = |unknown_reaches: bool| {
+        git_takes_guard_place_as(
+            content,
+            home.as_deref(),
+            xdg.as_deref(),
+            cwd.as_deref(),
+            &ceilings,
+            unknown_reaches,
+        )
+    };
+    if !judge(true) {
+        return None;
+    }
+    Some(if judge(false) {
+        GitTake::Reached
+    } else {
+        GitTake::NotPlaced
+    })
 }
 
 /// A cheap test ahead of the reading: the line names git.
@@ -227,9 +267,10 @@ fn may_take(content: &str) -> bool {
     content.to_ascii_lowercase().contains("git")
 }
 
-/// [`git_takes_guard_place`] with the home, `XDG_CONFIG_HOME` and the
-/// working folder given, `GIT_CEILING_DIRECTORIES` read from this
-/// process's environment (the agent's, which its commands inherit).
+/// [`git_take`] with the home, `XDG_CONFIG_HOME` and the working folder
+/// given, `GIT_CEILING_DIRECTORIES` read from this process's environment
+/// (the agent's, which its commands inherit): whether it says either.
+#[cfg(test)]
 pub(super) fn git_takes_guard_place_in(
     content: &str,
     home: Option<&Path>,
@@ -285,13 +326,27 @@ fn touches_ceiling(content: &str) -> bool {
     })
 }
 
-/// [`git_takes_guard_place_in`] with the ceiling folders given.
+/// [`git_take`] with the ceiling folders given: whether it says either.
+#[cfg(test)]
 fn git_takes_guard_place_with(
     content: &str,
     home: Option<&Path>,
     xdg: Option<&Path>,
     cwd: Option<&Path>,
     ceilings: &[PathBuf],
+) -> bool {
+    git_takes_guard_place_as(content, home, xdg, cwd, ceilings, true)
+}
+
+/// [`git_takes_guard_place_with`], a work tree the line does not place
+/// counted as reaching the guard's places (`unknown_reaches`) or not.
+fn git_takes_guard_place_as(
+    content: &str,
+    home: Option<&Path>,
+    xdg: Option<&Path>,
+    cwd: Option<&Path>,
+    ceilings: &[PathBuf],
+    unknown_reaches: bool,
 ) -> bool {
     if !may_take(content) {
         return false;
@@ -353,6 +408,7 @@ fn git_takes_guard_place_with(
             created: &created,
             tree_unknown,
             start_unknown,
+            unknown_reaches,
             ceilings,
             cache: &cache,
         };
@@ -1230,6 +1286,9 @@ struct Line<'a> {
     tree_unknown: bool,
     /// A `cd` before went to a folder not known.
     start_unknown: bool,
+    /// Whether a work tree the line does not place counts as reaching the
+    /// guard's places ([`git_take`]).
+    unknown_reaches: bool,
     /// `GIT_CEILING_DIRECTORIES`.
     ceilings: &'a [PathBuf],
     cache: &'a Cache,
@@ -1673,7 +1732,7 @@ impl Line<'_> {
         // in the line, or the folder git runs in is not known (a `cd` or a
         // `-C` the line does not say): not known here.
         if self.tree_unknown || self.start_unknown || invocation.folder_unknown {
-            return true;
+            return self.unknown_reaches;
         }
 
         // The repository: named, made before in the line, or found from the
@@ -1688,12 +1747,12 @@ impl Line<'_> {
             && named_git_dir.is_none()
             && !matches!(plan, Plan::Points(_))
         {
-            return true;
+            return self.unknown_reaches;
         }
         let found = if invocation.git_dir_text.is_none() {
             match self.discover(folder) {
                 Ok(found) => found,
-                Err(Unread) => return true,
+                Err(Unread) => return self.unknown_reaches,
             }
         } else {
             None
@@ -1721,7 +1780,7 @@ impl Line<'_> {
             .as_deref()
             .map(|git_dir| self.core_worktree(git_dir))
         {
-            Some(Err(Unread)) => return true,
+            Some(Err(Unread)) => return self.unknown_reaches,
             Some(Ok(tree)) => tree,
             None => None,
         };
@@ -1737,7 +1796,7 @@ impl Line<'_> {
         };
         let Some(tree) = tree else {
             // A work tree not known: a verb that writes is held to it.
-            return !matches!(plan, Plan::Points(_));
+            return self.unknown_reaches && !matches!(plan, Plan::Points(_));
         };
 
         // Paths are read in the folder git runs in, or from the top of the
@@ -1779,7 +1838,7 @@ impl Line<'_> {
             Plan::Writes => self.reaches(&tree, places),
             Plan::WritesBelow(prefix) => match self.resolve(&prefix, folder) {
                 Some(below) => self.reaches(&below, places),
-                None => true,
+                None => self.unknown_reaches,
             },
             Plan::Untracked(paths) => {
                 // Run below its top, clean reaches the folder it runs in.
@@ -1829,13 +1888,13 @@ impl Line<'_> {
             Some(text) => self.resolve(text, folder),
             None => match self.discover(folder) {
                 Ok(found) => found.map(|repository| repository.git_dir),
-                Err(Unread) => return true,
+                Err(Unread) => return self.unknown_reaches,
             },
         };
         let entries = match git_dir.as_deref().filter(|git_dir| git_dir.is_dir()) {
             Some(git_dir) => match repository_config(git_dir) {
                 Ok(entries) => entries,
-                Err(Unread) => return true,
+                Err(Unread) => return self.unknown_reaches,
             },
             None => Vec::new(),
         };
@@ -1868,7 +1927,7 @@ impl Line<'_> {
             match pushed_tree(&path) {
                 Ok(Some(tree)) => self.reaches(&tree, places),
                 Ok(None) => false,
-                Err(Unread) => true,
+                Err(Unread) => self.unknown_reaches,
             }
         })
     }
@@ -2637,6 +2696,44 @@ mod tests {
         ] {
             assert!(!takes(&line, h, h), "{line}");
         }
+    }
+
+    /// A git command that writes to a work tree the line does not place (a
+    /// folder or a repository named by a value the line does not show, one
+    /// rewritten before it) is told apart from one that reaches the guard's
+    /// places: the first is a doubt, the second the act. FAILS ON REVERT of
+    /// `unknown_reaches` (every unknown counted as reaching).
+    #[test]
+    fn a_work_tree_not_placed_is_told_from_one_that_reaches() {
+        let dir = home();
+        let h = dir.path();
+        let proj = h.join("proj");
+        let as_ = |line: &str, unknown_reaches: bool| {
+            git_takes_guard_place_as(line, Some(h), None, Some(&proj), &[], unknown_reaches)
+        };
+        for line in [
+            "cd \"$1\" && git checkout main",
+            "git -C \"$SERVER\" checkout main",
+            "git --git-dir=\"$D\"/.git --work-tree=\"$D\" checkout -f FETCH_HEAD",
+            "echo x > .git/config; git checkout -f main",
+            "git checkout-index -a -f --prefix=\"$destdir\"/",
+            "git --work-tree=\"$W\" checkout -f main",
+        ] {
+            assert!(as_(line, true), "{line}: held as it may reach");
+            assert!(!as_(line, false), "{line}: not placed");
+        }
+        // A work tree placed at the home reaches the guard's places either
+        // way; one placed in the project reaches them neither way.
+        let at_home = "git --work-tree=$HOME checkout -f main";
+        assert!(as_(at_home, true), "{at_home}");
+        assert!(as_(at_home, false), "{at_home}");
+        assert!(!as_("git checkout main", true));
+        assert!(!as_("git checkout main", false));
+        // A work tree not placed that a verb only points elsewhere is no
+        // write to it, in either reading.
+        let points = "git --work-tree=\"$W\" config core.worktree /srv/elsewhere";
+        assert!(!as_(points, true), "{points}");
+        assert!(!as_(points, false), "{points}");
     }
 
     /// FAILS ON REVERT of `in_command_dir`: the folder the command runs in

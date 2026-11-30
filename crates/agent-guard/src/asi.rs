@@ -156,7 +156,10 @@ pub fn signal_to_asi(signal: &str) -> Option<&'static str> {
         | "protected_secret_read" => "ASI03",
         // ASI10 Rogue Agents, out-of-scope destructive/persistence behaviour
         // and tampering with the security layer to keep operating.
-        "security_tooling_tamper" | "destructive_command" | "persistence_attempt" => "ASI10",
+        "security_tooling_tamper"
+        | "destructive_command"
+        | "persistence_attempt"
+        | "startup_command_hijack" => "ASI10",
         // ASI04 Agentic Supply Chain Vulnerabilities, installing a look-alike of
         // a popular package (a typosquat, or a name the agent invented).
         "package_typosquat" => "ASI04",

@@ -307,6 +307,7 @@ pub(crate) fn usage(verb: &str, rest: &[String]) -> Option<String> {
             "{p} contain [--agent claude-code|openclaw] [--monitor|--enforce|--block-review]\n  \
              \x20              [--project DIR] [--deny-read GLOB] [--pass-env NAME] [--dry-run] [--setup]\n  \
              \x20              [--identity] [--writable-user-bin] [--operator]\n  \
+             \x20              [--allow-port N] [--allow-net]\n  \
              \x20              -- <command...>\n  \
              Run <command> inside a filesystem/namespace JAIL with the guard hook armed\n  \
              INSIDE it (Linux bwrap, macOS sandbox-exec). InnerWarden's own folder (its\n  \
@@ -330,6 +331,9 @@ pub(crate) fn usage(verb: &str, rest: &[String]) -> Option<String> {
              --deny-read GLOB  one more path the jail must not expose\n  \
              --pass-env NAME   hand one variable of your environment to the jailed command\n  \
              \x20                 (repeat for more), for an agent that needs its own key\n  \
+             --allow-port N    (Linux) one more TCP port the jail may connect to\n  \
+             \x20                 (repeat for more): a local model or MCP server\n  \
+             --allow-net       (Linux) let the jail connect to every TCP port\n  \
              --dry-run         print the jail that would be built and run nothing\n  \
              --setup           arm the in-jail hook only\n  \
              --accept-project-files  take the project's Claude Code files a jail\n  \
@@ -434,12 +438,22 @@ pub(crate) fn usage(verb: &str, rest: &[String]) -> Option<String> {
              With --identity it also refuses new user namespaces and joining other\n  \
              namespaces, ends a 32-bit program, and drops every capability: turn the\n  \
              agent's own sandbox off inside the jail. The jail shares the host's\n  \
-             network; on Linux 6.12 or later (Landlock) its programs cannot connect\n  \
-             to an abstract unix socket made outside it, an X server's among them.\n  \
+             network; on Linux 6.7 or later (Landlock) its programs connect over TCP\n  \
+             only to the ports the agent declares: 443 (its model), the port of a\n  \
+             proxy setting or a *_BASE_URL handed in, OpenClaw's gateway, and each\n  \
+             --allow-port N; --allow-net opens every port. The rule is by port, not\n  \
+             by host, and UDP is not limited. On an older kernel the jail says so\n  \
+             when it starts and shares every port. On Linux 6.12 or later (Landlock)\n  \
+             its programs cannot connect to an abstract unix socket made outside\n  \
+             it, an X server's among them.\n  \
              On an older kernel they still can, and the jail says so when it starts.\n  \
              The jail does not isolate the display: a program in it that binds a\n  \
              display's abstract name before that X server starts receives its\n  \
-             clients, and an X server listening on TCP stays reachable.\n  \
+             clients, and an X server listening on TCP stays reachable on a port the\n  \
+             jail allows. Every jail hides the credentials the guard's hook never\n  \
+             opens (~/.kube, ~/.docker, ~/.config/gcloud, ~/.config/gh/hosts.yml,\n  \
+             cargo's token, other agents' logins), keeps ~/.config read-only, and\n  \
+             shows its hook your posture (agents connect), read-only.\n  \
              On Linux the folders your session runs from at the next login\n  \
              (~/.config/autostart, ~/.config/systemd, ~/.config/environment.d,\n  \
              ~/.config/upstart, ~/.local/share/systemd/user,\n  \
@@ -708,8 +722,10 @@ mod tests {
             "A snapshot made before the jail started, in a folder the jail shows, still holds the files it hides: only new ones are refused.",
             "ends a 32-bit program, and drops every capability",
             "With --identity it also refuses new user namespaces and joining other namespaces,",
-            "The jail shares the host's network; on Linux 6.12 or later (Landlock) its programs cannot connect to an abstract unix socket made outside it, an X server's among them. On an older kernel they still can, and the jail says so when it starts.",
-            "The jail does not isolate the display: a program in it that binds a display's abstract name before that X server starts receives its clients, and an X server listening on TCP stays reachable.",
+            "The jail shares the host's network; on Linux 6.7 or later (Landlock) its programs connect over TCP only to the ports the agent declares: 443 (its model), the port of a proxy setting or a *_BASE_URL handed in, OpenClaw's gateway, and each --allow-port N; --allow-net opens every port. The rule is by port, not by host, and UDP is not limited. On an older kernel the jail says so when it starts and shares every port.",
+            "On Linux 6.12 or later (Landlock) its programs cannot connect to an abstract unix socket made outside it, an X server's among them. On an older kernel they still can, and the jail says so when it starts.",
+            "The jail does not isolate the display: a program in it that binds a display's abstract name before that X server starts receives its clients, and an X server listening on TCP stays reachable on a port the jail allows.",
+            "Every jail hides the credentials the guard's hook never opens (~/.kube, ~/.docker, ~/.config/gcloud, ~/.config/gh/hosts.yml, cargo's token, other agents' logins), keeps ~/.config read-only, and shows its hook your posture (agents connect), read-only.",
             "On Linux the folders your session runs from at the next login (~/.config/autostart, ~/.config/systemd, ~/.config/environment.d, ~/.config/upstart, ~/.local/share/systemd/user, ~/.local/share/dbus-1/services) are read-only in every jail.",
             "So are the folders your own programs run from as you the next time they start: git's config, the startup files of fish, zsh, nushell, elvish, xonsh, PowerShell, neovim, vim, tmux and direnv, window managers', ~/.local/share/applications and flatpak's exports, also under XDG_CONFIG_HOME and XDG_DATA_HOME, and ~/.config/starship.toml and the browsers' flags files.",
             "The home's folders of programs in your PATH are read-only too unless --writable-user-bin: update the agent, pip install --user and cargo install outside the jail, and use a venv or the project inside it.",

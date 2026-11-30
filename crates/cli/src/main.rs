@@ -38,6 +38,7 @@ mod dashboard_community;
 mod dashboard_identity;
 mod demo;
 mod demo_io;
+mod description_judge;
 mod first_run;
 mod graph_io;
 mod help;
@@ -657,6 +658,32 @@ fn project_settings_effect_at(path: &std::path::Path, file: &str) -> Option<stat
 /// timeout because this runs inside the one command a beginner reaches for when
 /// something already feels wrong. Straight to the address, never through a
 /// proxy the environment names (`crate::http_io::loopback_agent`).
+/// A reader that closes the pipe early (`innerwarden agents list | head
+/// -1`) ends the run the way it ends any program that writes to a pipe: by
+/// SIGPIPE, with no core and no message. Rust starts a program with SIGPIPE
+/// ignored, so the write failed, `println!` panicked and the release build
+/// aborted with a core (measured 2026-11-29: `innerwarden agents connect |
+/// head` exited 134). The hook keeps SIGPIPE ignored: its answer is its exit
+/// code, and with nobody reading its stdout a failed write reaches its
+/// panic guard, which refuses; a run ended by the signal has no exit code,
+/// which an agent's host takes as no refusal. The MCP proxy keeps it ignored
+/// too: it writes to its server's input and to its client's output, and a
+/// side that went away ends the session through its own path (the server
+/// stopped and reaped, the client told), where the signal killed the proxy
+/// and left its server running with nobody reading it.
+fn pipe_closed_ends_the_run(verb: Option<&str>) {
+    #[cfg(unix)]
+    if !matches!(verb, Some("hook" | "proxy")) {
+        // SAFETY: the default disposition of one signal, set before any
+        // thread starts or any handler is installed.
+        unsafe {
+            libc::signal(libc::SIGPIPE, libc::SIG_DFL);
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = verb;
+}
+
 fn dashboard_answers(bind: &str) -> bool {
     crate::http_io::loopback_agent(std::time::Duration::from_millis(400), true, false)
         .get(&format!("http://{bind}/api/meta"))
@@ -669,6 +696,7 @@ fn dashboard_answers(bind: &str) -> bool {
 
 fn main() -> std::process::ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    pipe_closed_ends_the_run(args.first().map(String::as_str));
 
     // Usage is answered BEFORE the verb runs. Every subcommand used to parse
     // `--help` for itself, or not at all, and `innerwarden allow --help` wrote
@@ -1378,6 +1406,10 @@ pub(crate) struct TooLongCall {
     /// value, in the order read, the same key twice included: a file tool
     /// past the cap is judged on each ([`large_file_write`]).
     pub(crate) paths: Vec<(String, String)>,
+    /// Every string member of `tool_input` whose value is whole in the
+    /// head: the call's own text, which its result past the cap may give
+    /// back (a large file written whole comes back whole).
+    pub(crate) strings: Vec<String>,
 }
 
 impl TooLongCall {
@@ -1394,14 +1426,17 @@ impl TooLongCall {
                 ("cwd", json_head::Value::Str(s)) => call.cwd = Some(s),
                 ("tool_input" | "toolInput", json_head::Value::Object) => {
                     let mut paths = Vec::new();
+                    let mut strings = Vec::new();
                     json_head::object(head, at, &mut |key, value, _, _| {
-                        if let ("file_path" | "notebook_path" | "path", json_head::Value::Str(s)) =
-                            (key.as_str(), value)
-                        {
-                            paths.push((key.to_string(), s));
+                        if let json_head::Value::Str(s) = value {
+                            if matches!(key.as_str(), "file_path" | "notebook_path" | "path") {
+                                paths.push((key.to_string(), s.clone()));
+                            }
+                            strings.push(s);
                         }
                         true
                     });
+                    call.strings.extend(strings);
                     if let Some((_, first)) = paths.first() {
                         call.path = Some(first.clone());
                     }
@@ -1630,7 +1665,12 @@ fn hook_too_long(head: &[u8], rest: &[String], monitor: bool) -> std::process::E
         .unwrap_or_default();
     let identity = hook_identity::current(agent_flag(rest).as_deref(), call.session.as_deref());
     let key = hook_identity::behaviour_key(identity.as_ref(), call.session.as_deref());
-    session_store::record_tool_result(key.as_deref(), tool, &String::from_utf8_lossy(head));
+    session_store::record_call_result(
+        key.as_deref(),
+        tool,
+        &call.strings,
+        &String::from_utf8_lossy(head),
+    );
     eprintln!(
         "InnerWarden hook: the result of {tool}{on} is longer than the 1 MiB the hook reads; \
          it already ran, so it was not refused, and only its first 1 MiB was recorded (not \
@@ -2248,8 +2288,11 @@ const RESULT_EVENT: &str = "PostToolUse";
 /// command and nothing else, so a value that arrived inside a file the agent
 /// read is indistinguishable from one the operator typed. Returning
 /// `(tool_name, result_text)` is what lets the next command be judged on where
-/// its arguments came from.
-fn hook_tool_result(payload: &str) -> Option<(String, String)> {
+/// its arguments came from. The third member is the call's own text, every
+/// string of its `tool_input`: a value the result holds because the call put
+/// it there keeps the provenance it had in the call
+/// ([`innerwarden_agent_guard::session::PersistedSession::record_call_result`]).
+fn hook_tool_result(payload: &str) -> Option<(String, String, Vec<String>)> {
     let v: serde_json::Value = serde_json::from_str(payload).ok()?;
     // Only the event of a call that already ran carries a result. A call
     // about to run (PreToolUse, BeforeTool, an event of no name) that also
@@ -2277,7 +2320,24 @@ fn hook_tool_result(payload: &str) -> Option<(String, String)> {
     if text.trim().is_empty() {
         return None;
     }
-    Some((tool, text))
+    let mut call = Vec::new();
+    if let Some(input) = input {
+        strings_of(input, &mut call);
+    }
+    Some((tool, text, call))
+}
+
+/// Every string in `value`, at any depth, pushed onto `out`. Names of
+/// members are not: they are the tool's, not what the call wrote.
+fn strings_of(value: &serde_json::Value, out: &mut Vec<String>) {
+    match value {
+        serde_json::Value::String(s) => out.push(s.clone()),
+        serde_json::Value::Array(items) => items.iter().for_each(|item| strings_of(item, out)),
+        serde_json::Value::Object(members) => {
+            members.values().for_each(|member| strings_of(member, out))
+        }
+        _ => {}
+    }
 }
 
 /// Whether `tool` is Claude Code's tool that runs a script the agent wrote
@@ -2865,7 +2925,7 @@ fn cmd_hook_screen(rest: &[String]) -> std::process::ExitCode {
     // command extraction matters: a PostToolUse payload also carries the
     // `tool_input` that produced it, and screening that again would record the
     // same command twice.
-    if let Some((tool, result)) = hook_tool_result(&buf) {
+    if let Some((tool, result, call)) = hook_tool_result(&buf) {
         // Every way through here ends with 0: so does the deadline now.
         hook_net::already_ran(result_unread_to_agent(rest));
         #[cfg(debug_assertions)]
@@ -2874,7 +2934,7 @@ fn cmd_hook_screen(rest: &[String]) -> std::process::ExitCode {
         let identity =
             hook_identity::current(agent_flag(rest).as_deref(), payload_session.as_deref());
         let key = hook_identity::behaviour_key(identity.as_ref(), payload_session.as_deref());
-        session_store::record_tool_result(key.as_deref(), &tool, &result);
+        session_store::record_call_result(key.as_deref(), &tool, &call, &result);
         return std::process::ExitCode::SUCCESS;
     }
 
@@ -3319,6 +3379,12 @@ pub(crate) fn screen_shell(
         let person_allowed = suppressed.is_some();
         let verdict = suppressed.or(opinion).unwrap_or(rules);
         let verdict = apply_behaviour(verdict, behaviour.as_ref());
+        // A line that only reads (`tail notes/T-107.md`) sends nothing,
+        // writes nothing and runs nothing: where its values came from is no
+        // step of the two-step attack, as for a read tool.
+        let tainted = tainted.filter(|_| {
+            !innerwarden_agent_guard::session::PersistedSession::command_only_reads(&command)
+        });
         let verdict = apply_taint(verdict, tainted.as_ref());
 
         let blocks_today = hook_blocks(&verdict, block_review);
@@ -5653,7 +5719,15 @@ fn cmd_proxy(rest: &[String]) -> std::process::ExitCode {
     }
 
     install_proxy_panic_guard();
-    let engine = Arc::new(RuleEngine::load_embedded());
+    // Where InnerWarden Pro runs, its agent's prompt-injection model also
+    // reads every tool description a listing carries, once per listing; it
+    // only ever adds a finding, and with no agent the rules decide alone
+    // (`description_judge`).
+    let engine = match description_judge::HostJudge::from_env() {
+        Some(judge) => RuleEngine::load_embedded().with_description_judge(Arc::new(judge)),
+        None => RuleEngine::load_embedded(),
+    };
+    let engine = Arc::new(engine);
     eprintln!(
         "innerwarden: proxy mode={mode_label} label={label} rules={} server={server_cmd:?}",
         engine.rule_count()

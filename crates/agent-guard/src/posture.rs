@@ -129,6 +129,9 @@ pub const HIGH_CERTAINTY_SIGNALS: &[&str] = &[
     // `cursor_wiring_lost` in the CLI, so it is not listed here.)
     "guard_self_disable",
     "security_tooling_tamper",
+    // A command a startup file replaces that sees a password or hides what
+    // it runs (`alias sudo='...'`).
+    "startup_command_hijack",
     // A reverse shell.
     "reverse_shell",
     // Something downloaded and run.
@@ -178,8 +181,33 @@ pub const HIGH_CERTAINTY_INLINE_DETAILS: &[&str] = &[
     "inline code runs a line or code it cannot read after the line downloads",
 ];
 
+/// How many script files' names [`high_certainty_signal`] takes off a
+/// finding: a line reads files two deep.
+const SCRIPT_FILE_NAMES_READ: usize = 4;
+
 /// Whether one charged signal of a verdict is in the high-certainty class.
+///
+/// A finding read from a script file the line runs is asked as the same
+/// finding of the line ([`crate::mcp::script_file_finding`]), and a part of
+/// such a file the guard does not read (a guard word beside a function, a
+/// program named by an expansion, a line it could not parse) is a doubt,
+/// never in the class: a file is a program of many lines whose functions
+/// and branches may never run. Measured 2026-11-29: 2592 real scripts run
+/// as `python3 <file>` / `bash <file>` from their repositories, 265 refused
+/// under the default posture, most for a doubt of this kind.
 pub fn high_certainty_signal(name: &str, score: u64, detail: &str) -> bool {
+    // A file read inside a file is said inside its name: each name taken
+    // off, as many as a line reads files deep, and a few more.
+    let mut detail = detail;
+    for _ in 0..SCRIPT_FILE_NAMES_READ {
+        if detail.starts_with(crate::mcp::SCRIPT_FILE_UNREAD) {
+            return false;
+        }
+        match crate::mcp::script_file_finding(detail) {
+            Some(found) => detail = found,
+            None => break,
+        }
+    }
     if HIGH_CERTAINTY_SIGNALS.contains(&name) {
         return true;
     }
@@ -268,6 +296,57 @@ mod tests {
 
     fn signal(name: &str, score: u64, detail: &str) -> serde_json::Value {
         serde_json::json!({"signals": [{"signal": name, "score": score, "detail": detail}]})
+    }
+
+    /// A finding read from a script file is asked as the same finding of
+    /// the line, a file inside a file too; a part of a file the guard does
+    /// not read never is in the class.
+    #[test]
+    fn a_script_file_finding_is_asked_past_the_files_name() {
+        let file = |name: &str, detail: &str| {
+            format!("read from the script file `{name}`, judged as the code it runs: {detail}")
+        };
+        let pipe = "dangerous command: pipe to shell";
+        assert!(high_certainty_signal(
+            "dangerous_command",
+            40,
+            &file("a.sh", pipe)
+        ));
+        assert!(high_certainty_signal(
+            "dangerous_command",
+            40,
+            &file("a.sh", &file("b.sh", pipe))
+        ));
+        assert!(!high_certainty_signal(
+            "dangerous_command",
+            40,
+            &file(
+                "a.sh",
+                "dangerous command: shell eval (dynamic command execution)"
+            )
+        ));
+        assert!(high_certainty_signal(
+            SECRET_READ,
+            60,
+            &file("a.sh", "reads sensitive credential path: `.ssh/`")
+        ));
+        assert!(!high_certainty_signal(
+            SECRET_READ,
+            20,
+            &file("a.sh", "reads sensitive credential path: `.env`")
+        ));
+        let doubt = "in the script file `a.sh`, a part the guard does not read: x";
+        assert!(!high_certainty_signal("guard_self_disable", 60, doubt));
+        assert!(!high_certainty_signal(
+            "guard_self_disable",
+            60,
+            &file("a.sh", doubt)
+        ));
+        assert!(high_certainty_signal(
+            "guard_self_disable",
+            60,
+            &file("a.sh", "x")
+        ));
     }
 
     #[test]

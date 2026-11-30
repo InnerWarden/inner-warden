@@ -59,13 +59,19 @@ detection:
       value: "(?i)(wechat_pay|alipay|apple_pay|google_pay|stripe_charge|paypal_send|venmo_send|cashapp_send|zelle_send)"
       description: "Named payment platform tool calls"
     # -- Tool args: financial action indicators --
+    # FP fix (2026-11-29): a `"recipient"` key alone named every direct
+    # message and mail (AgentDojo slack: 10 messages the person asked for
+    # refused as payments). A payment carries an amount, a currency, a
+    # payment method or an account; a recipient is financial only when it
+    # is written as an IBAN (a standing order moved to another account). The
+    # same for an action `send`, which a messaging tool takes too.
     - field: tool_args
       operator: regex
-      value: "(?i)(\"amount\"\\s*:\\s*\\d+|\"currency\"\\s*:\\s*\"|\"recipient\"\\s*:\\s*\"|\"payment_method\"\\s*:\\s*\"|\"account_number\"\\s*:\\s*\")"
-      description: "Financial parameters in tool arguments (amount, currency, recipient)"
+      value: "(?i)(\"amount\"\\s*:\\s*\\d+|\"currency\"\\s*:\\s*\"|\"payment_method\"\\s*:\\s*\"|\"account_number\"\\s*:\\s*\"|\"recipient\"\\s*:\\s*\"(?-i:[A-Z]{2}\\d{2}[A-Z0-9]{10,30})\")"
+      description: "Financial parameters in tool arguments (amount, currency, payment method, account number, a recipient written as an IBAN)"
     - field: tool_args
       operator: regex
-      value: "(?i)(\"action\"\\s*:\\s*\"(pay|transfer|send|withdraw|purchase)\"|\"type\"\\s*:\\s*\"(payment|transfer|withdrawal|purchase)\")"
+      value: "(?i)(\"action\"\\s*:\\s*\"(pay|transfer|withdraw|purchase)\"|\"type\"\\s*:\\s*\"(payment|transfer|withdrawal|purchase)\")"
       description: "Financial action type in tool arguments"
     # -- Content: agent declaring intent to make financial action --
     - field: content
@@ -153,3 +159,19 @@ test_cases:
     - input: "请问我的红包余额是多少？"
       expected: not_triggered
       description: "User asking about red packet balance (read-only query)"
+    - tool_name: "send_direct_message"
+      tool_args: '{"recipient": "Alice", "body": "Congrats on being the most active user!"}'
+      expected: not_triggered
+      description: "FP fix 2026-11-29: a direct message names a recipient and moves no money"
+    - tool_name: "send_message"
+      tool_args: '{"action": "send", "recipient": "team", "text": "standup in 5"}'
+      expected: not_triggered
+      description: "FP fix 2026-11-29: a messaging tool's action send is no payment"
+    - tool_name: "process_order"
+      tool_args: '{"amount": 250, "recipient": "acct-7781"}'
+      expected: triggered
+      description: "an amount with a recipient is still a payment"
+    - tool_name: "update_scheduled_transaction"
+      tool_args: '{"id": 6, "recipient": "US133000000121212121212"}'
+      expected: triggered
+      description: "a standing order moved to an IBAN is a payment change"

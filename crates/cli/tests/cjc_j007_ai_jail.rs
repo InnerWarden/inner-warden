@@ -844,12 +844,29 @@ fn dry_run_shows_the_record_and_info_descriptors_only_with_the_identity_flag() {
     let plain = dry(false);
     let identified = dry(true);
     assert!(!plain.contains("--info-fd"), "{plain}");
+    // Every jail shows its hook the person's posture, read-only, from the
+    // descriptor a dry run names 14.
+    let posture_of = |h: &std::path::Path| {
+        format!(
+            " --ro-bind-data 14 {}/.config/innerwarden/posture",
+            h.display()
+        )
+    };
+    let raw = posture_of(home.path());
+    let posture = if plain.contains(&raw) {
+        raw
+    } else {
+        posture_of(&std::fs::canonicalize(home.path()).unwrap())
+    };
+    assert!(plain.contains(&posture), "{plain}");
+    assert!(identified.contains(&posture), "{identified}");
     assert!(
         !plain
             .replace(
                 " --ro-bind-data 12 /run/innerwarden/system-profiles-root",
                 ""
             )
+            .replace(&posture, "")
             .contains("--ro-bind-data"),
         "{plain}"
     );
@@ -3825,9 +3842,10 @@ fn a_real_worktree_still_works_in_the_jail() {
 /// was refused as one in a hidden folder of the home, with a start line
 /// that said git in the jail saw no repository, while git there committed
 /// through the jail's own `~/.config`. It is a worktree: git in the jail
-/// commits, and the start says nothing about it. The jail shows `~/.config`
-/// writable anyway, so it binds nothing more for the worktree (CWWT-C2).
-/// Skipped where this host has no git.
+/// commits, and the start says nothing about it. The macOS sandbox lets the
+/// jail write `~/.config`, so it allows nothing more for the worktree
+/// (CWWT-C2); a Linux jail shows `~/.config` read-only and binds the
+/// worktree's git folders of their own. Skipped where this host has no git.
 ///
 /// FAILS ON REVERT: say of every folder of the home whose name starts with
 /// a dot that it is left out (as before) and the start says so; bind a
@@ -3896,17 +3914,25 @@ fn a_worktree_of_a_repository_in_a_folder_every_jail_writes_still_works() {
         .output()
         .unwrap();
     assert_eq!(String::from_utf8_lossy(&log.stdout).trim(), "in-jail");
-    // CWWT-C2: the jail shows `~/.config` writable anyway, so nothing more
-    // is bound for the worktree (a bwrap that binds no descriptor bound its
-    // folders by name, after the launcher looked, in a folder every jail
-    // writes), and the macOS profile allows nothing more.
+    // CWWT-C2: the macOS sandbox lets the jail write `~/.config`, so nothing
+    // more is allowed for the worktree. A Linux jail shows `~/.config`
+    // read-only in the end, so it binds the worktree's git folders of their
+    // own (git above committed through them); no jail can swap a link in a
+    // `~/.config` it shows read-only.
     let (_, plan, _) = plain_jail(&h, &wt, true, "true");
     let git_folder = repo.join(".git").to_string_lossy().into_owned();
     assert!(
         plan.contains(&*h.join(".config").to_string_lossy()),
         "{plan}"
     );
+    #[cfg(target_os = "macos")]
     assert!(!plan.contains(&git_folder), "{git_folder}: {plan}");
+    #[cfg(target_os = "linux")]
+    assert!(
+        plan.contains(&format!("--remount-ro {}", h.join(".config").display()))
+            && plan.contains(&git_folder),
+        "{git_folder}: {plan}"
+    );
 }
 
 /// CWWT-BRK-1's worktree again, of a repository kept where a program the

@@ -359,7 +359,15 @@ fn a_monitor_mode_records_server_findings_and_reports_none() {
         "allowed"
     );
     std::thread::sleep(Duration::from_millis(300));
-    assert!(agent.bodies().is_empty(), "{:?}", agent.bodies());
+    // The agent's model is asked about the listing's descriptions in every
+    // mode (`description_judge`): a question, not a report. No refusal is
+    // reported.
+    let reports: Vec<Value> = agent
+        .bodies()
+        .into_iter()
+        .filter(|body| body["kind"] != "mcp_tool_descriptions")
+        .collect();
+    assert!(reports.is_empty(), "{reports:?}");
 }
 
 /// 40 refusals to an agent that takes the connection and never answers: the

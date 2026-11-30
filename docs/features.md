@@ -125,6 +125,22 @@ list, with every limit.
   settings `HTTP_PROXY`, `HTTPS_PROXY`, `FTP_PROXY`, `ALL_PROXY` and
   `NO_PROXY`, in capitals or lowercase); `--pass-env NAME` hands in any other, and `contain` names every
   variable it kept out, never a value.
+  On Linux 6.7 or later (Landlock) the jail's programs connect over TCP only
+  to the ports the agent declares: 443 (its model), the port of a proxy
+  setting or of a `*_BASE_URL` handed in, OpenClaw's gateway for OpenClaw,
+  and each `--allow-port N`; `--allow-net` opens every port. The rule is by
+  port, not by host (another host on 443 is reached), UDP is not limited,
+  and a server on another port, the host's or the jail's own (a test
+  suite's local server, a local model), is out of reach until
+  `--allow-port` names it. On an older kernel the jail says so and shares
+  every port. Every jail hides the home's credentials by class, the same
+  folders and files the hook never opens (`~/.kube`, `~/.azure`,
+  `~/.gcloud`, `~/.config/gcloud`, `~/.docker`, `~/.config/gh/hosts.yml`,
+  `~/.cargo/credentials.toml`, `~/.git-credentials`, `~/.netrc`, other
+  agents' logins), where the jail shows them; on Linux `~/.config` is
+  read-only in it, and the hook inside runs in the posture you chose
+  (`agents connect`), shown read-only so a program in the jail cannot
+  change it.
   `--agent openclaw` (Linux) jails OpenClaw instead of Claude Code: the jail
   shows `~/.openclaw` writable (sessions, databases, workspace) and, read-only
   over it, every place OpenClaw 2026.9.7's documentation says it loads code
@@ -958,7 +974,9 @@ Also not seen today, and not promised for any date:
   InnerWarden Pro's kernel layer cover that case.
 - Everything the hook decides, from `innerwarden check`. `check` judges one
   line on its own. The hook also knows the agent's session (an argument that
-  came out of an earlier tool result) and the place the call reads, so some
+  came out of an earlier tool result; a value a result only gives back from
+  its own call, such as the path a write confirms or the command a stopped
+  task ran, keeps the origin it had in the call) and the place the call reads, so some
   verdicts depend on what a folder holds when the call is made, such as a
   read of the home. A download piped to a shell is refused by `check`
   when it is fetched over `http://` and held for review over `https://`,

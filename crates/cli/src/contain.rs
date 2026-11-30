@@ -68,6 +68,13 @@ pub struct ContainArgs {
     pub agent: String,
     pub mode: Mode,
     pub allow_net: bool,
+    /// `--allow-net`: a Linux jail's programs may connect to every port, as
+    /// before the factory profile limited them ([`connect_ports`]). OFF by
+    /// default.
+    pub any_port: bool,
+    /// `--allow-port N`: one more port a Linux jail's programs may connect
+    /// to over TCP, beside the ones the agent declares ([`connect_ports`]).
+    pub allow_ports: Vec<u16>,
     pub project: PathBuf,
     pub dry_run: bool,
     pub setup_only: bool,
@@ -463,7 +470,9 @@ pub const DEFAULT_DENY_READ: &[&str] = &[".env", ".env.*", "secrets/**"];
 pub fn parse_contain_args(argv: &[String]) -> Result<ContainArgs, ContainError> {
     let mut agent = String::from("claude-code");
     let mut mode = Mode::Monitor;
-    let mut allow_net = true;
+    let allow_net = true;
+    let mut any_port = false;
+    let mut allow_ports: Vec<u16> = Vec::new();
     let mut project = PathBuf::from(".");
     let mut dry_run = false;
     let mut setup_only = false;
@@ -493,7 +502,16 @@ pub fn parse_contain_args(argv: &[String]) -> Result<ContainArgs, ContainError> 
                 }
             }
             "--block-review" => mode = Mode::BlockReview,
-            "--allow-net" => allow_net = true,
+            "--allow-net" => any_port = true,
+            "--allow-port" => match it.next().and_then(|port| port.parse::<u16>().ok()) {
+                Some(port) if port != 0 => allow_ports.push(port),
+                _ => {
+                    return Err(ContainError::Unsupported(
+                        "--allow-port takes one TCP port from 1 to 65535, e.g. `--allow-port 11434`"
+                            .into(),
+                    ))
+                }
+            },
             "--no-net" => {
                 return Err(ContainError::Unsupported(
                     "--no-net (network lockdown) is a v2 feature; v1 shares the host network so the agent, the hook, and git keep working".into(),
@@ -546,6 +564,8 @@ pub fn parse_contain_args(argv: &[String]) -> Result<ContainArgs, ContainError> 
         agent,
         mode,
         allow_net,
+        any_port,
+        allow_ports,
         project,
         dry_run,
         setup_only,
@@ -1273,6 +1293,18 @@ fn home_folder_name(home: &Path, folder: &Path) -> Option<String> {
     Some(first.as_os_str().to_string_lossy().into_owned())
 }
 
+/// The home folder a Linux jail shows read-only at its end
+/// ([`config_read_only`]), though it binds it with the folders it writes
+/// ([`DOTDIR_RW`]): a worktree's folders there are bound read-write of
+/// their own ([`worktree_planned`]), so git in the jail still commits.
+pub const CONFIG_DIR: &str = ".config";
+
+/// Whether a jail of this build shows the home folder `name` read-only in
+/// the end though it binds it ([`CONFIG_DIR`] on Linux).
+fn read_only_at_the_end(name: &str) -> bool {
+    !cfg!(target_os = "macos") && name == CONFIG_DIR
+}
+
 /// Whether the home folder `name` is one every jail shows writable
 /// ([`home_folders_every_jail_writes`]), and no jail hides.
 fn every_jail_writes(name: &str) -> bool {
@@ -1332,9 +1364,13 @@ pub fn worktree_planned(input: &JailInputs) -> WorktreePlanned {
         return WorktreePlanned::Kept;
     };
     let folders = [&worktree.git_dir, &worktree.common_dir];
+    // A folder in `~/.config` is shown read-only by a Linux jail in the
+    // end: the worktree's own bind keeps it writable (and with `~/.config`
+    // read-only in every jail, no program in one can swap a link on its way).
     let anyway = folders.iter().all(|folder| {
         folder.starts_with(&input.args.project)
-            || home_folder_name(&input.home, folder).is_some_and(|name| every_jail_writes(&name))
+            || home_folder_name(&input.home, folder)
+                .is_some_and(|name| every_jail_writes(&name) && !read_only_at_the_end(&name))
     });
     let protected = protected_host_paths(input);
     for folder in folders {
@@ -2401,6 +2437,20 @@ pub struct JailInputs {
     ///
     /// [`SYSTEM_PROFILES_MARKER_PATH`]: crate::agent_profiles::SYSTEM_PROFILES_MARKER_PATH
     pub profiles_marker_fd: Option<i32>,
+    /// The descriptor bwrap reads the person's posture from and mounts,
+    /// read-only, at the posture file of the jail's home
+    /// ([`innerwarden_agent_guard::posture::POSTURE_FILE`], `--ro-bind-data`):
+    /// the word the person chose (`default` or `strict`), read and checked by
+    /// the launcher, or nothing where the person has none. The jail hides
+    /// InnerWarden's folder, so without it the hook in the jail ran strict
+    /// whatever the person chose. `None` binds an empty file there instead:
+    /// the hook runs strict, and a program in the jail still cannot put a
+    /// posture of its own in its place.
+    pub posture_fd: Option<i32>,
+    /// Linux: the ports the jail's programs may connect to over TCP
+    /// ([`connect_ports`]), handed to its first program
+    /// ([`crate::jail_scope::ENV_CONNECT_PORTS`]); `None` for every port.
+    pub connect_ports: Option<Vec<u16>>,
     /// The launcher's own records directory, as named and as resolved, and
     /// on Linux at every other place the jail shows it
     /// ([`other_jail_views`]), hidden inside an identified jail: the agent
@@ -2549,6 +2599,130 @@ impl JailInputs {
     fn jail_graph_file(&self) -> PathBuf {
         jail_graph_dir(&self.args.project).join(JAIL_GRAPH_NAME)
     }
+}
+
+/// The port of the model's endpoint every agent the jail runs reaches by
+/// default (HTTPS), and of most of what it fetches (a package registry, a
+/// git host over HTTPS).
+pub const HTTPS_PORT: u16 = 443;
+
+/// The port OpenClaw's gateway listens on unless its command says another
+/// (`--port`): its own programs reach it there.
+pub const OPENCLAW_GATEWAY_PORT: u16 = 18789;
+
+/// PURE. The TCP port of an endpoint's URL: the one it names, or its
+/// scheme's (`http` 80, `https` 443, `socks*` 1080). `None` for anything
+/// else.
+pub fn url_port(url: &str) -> Option<u16> {
+    let (scheme, rest) = url.trim().split_once("://")?;
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    let host_port = authority.rsplit('@').next().unwrap_or_default();
+    let named = match host_port.strip_prefix('[') {
+        Some(v6) => v6
+            .split_once(']')
+            .and_then(|(_, after)| after.strip_prefix(':')),
+        None => host_port.rsplit_once(':').map(|(_, port)| port),
+    };
+    if let Some(port) = named {
+        return port.parse::<u16>().ok().filter(|port| *port != 0);
+    }
+    match scheme.to_ascii_lowercase().as_str() {
+        "http" => Some(80),
+        "https" => Some(HTTPS_PORT),
+        "socks" | "socks4" | "socks4a" | "socks5" | "socks5h" => Some(1080),
+        _ => None,
+    }
+}
+
+/// PURE. The ports a Linux jail's programs may connect to over TCP, or
+/// `None` for every port (`--allow-net`). The factory profile: the ports
+/// of the endpoints the agent declares, and nothing else. That is HTTPS
+/// ([`HTTPS_PORT`], the model's endpoint), the port of each proxy setting
+/// and of each `*_BASE_URL` that goes into the jail (`env`, the variables
+/// handed in: a model or a proxy the agent is pointed at), OpenClaw's
+/// gateway for OpenClaw ([`OPENCLAW_GATEWAY_PORT`], or its `--port`), and
+/// each `--allow-port`.
+pub fn connect_ports(args: &ContainArgs, env: &[(String, String)]) -> Option<Vec<u16>> {
+    if args.any_port {
+        return None;
+    }
+    let mut ports = vec![HTTPS_PORT];
+    ports.extend(&args.allow_ports);
+    for (name, value) in env {
+        let upper = name.to_ascii_uppercase();
+        let endpoint = (PROXY_NAMES.contains(&upper.as_str()) && upper != "NO_PROXY")
+            || upper.ends_with("_BASE_URL");
+        if let Some(port) = endpoint.then(|| url_port(value)).flatten() {
+            ports.push(port);
+        }
+    }
+    if args.agent == OPENCLAW_AGENT {
+        ports.push(openclaw_gateway_port(&args.child));
+    }
+    ports.sort_unstable();
+    ports.dedup();
+    Some(ports)
+}
+
+/// PURE. The port OpenClaw's gateway listens on, by its command (`--port N`
+/// or `--port=N`), else [`OPENCLAW_GATEWAY_PORT`].
+fn openclaw_gateway_port(child: &[String]) -> u16 {
+    child
+        .iter()
+        .enumerate()
+        .find_map(|(at, word)| match word.strip_prefix("--port") {
+            Some("") => child.get(at + 1)?.parse().ok(),
+            Some(rest) => rest.strip_prefix('=')?.parse().ok(),
+            None => None,
+        })
+        .unwrap_or(OPENCLAW_GATEWAY_PORT)
+}
+
+/// The login files of the agent a jail runs, among the guard's secret files
+/// ([`innerwarden_agent_guard::file_tools::HOME_SECRETS`]), which its jail
+/// keeps as it would without them hidden: the agent signs in with them.
+/// Every other agent's login is hidden like any credential.
+pub fn own_login_files(agent: &str) -> &'static [&'static str] {
+    match agent {
+        "claude-code" => &[".claude/.credentials.json"],
+        _ => &[],
+    }
+}
+
+/// PURE. The credentials of `home` every jail hides, by class: the folders
+/// a tool keeps its credentials in and the files whose purpose is to hold a
+/// secret, the same the guard's hook never opens
+/// ([`innerwarden_agent_guard::file_tools::CREDENTIAL_FOLDERS`] and
+/// [`innerwarden_agent_guard::file_tools::HOME_SECRETS`]), each joined to
+/// `home`. Not the login of the agent the jail runs
+/// ([`own_login_files`]), and not a place the jail hides already
+/// ([`innerwarden_agent_guard::profiles::jail_hides_on`] on the same OS):
+/// `~/.config/gh/hosts.yml` (the GitHub CLI's token), `~/.config/gcloud`,
+/// `~/.cargo/credentials.toml`, `~/.kube`, `~/.docker` and the rest. The
+/// launcher hides each that is there, where the jail shows it
+/// ([`crate::contain_io`]); it never makes one that is not.
+pub fn credential_places(home: &Path, agent: &str, macos: bool) -> Vec<PathBuf> {
+    use innerwarden_agent_guard::file_tools::{CREDENTIAL_FOLDERS, HOME_SECRETS};
+    let hidden = innerwarden_agent_guard::profiles::jail_hides_on(home, macos);
+    let own = own_login_files(agent);
+    CREDENTIAL_FOLDERS
+        .iter()
+        .chain(HOME_SECRETS)
+        .filter(|name| !own.contains(name))
+        .map(|name| home.join(name))
+        .filter(|path| !hidden.iter().any(|place| path.starts_with(place)))
+        .collect()
+}
+
+/// What the jail's posture file holds ([`JailInputs::posture_fd`]): the
+/// word of the posture the person chose, read from the posture file under
+/// `home` as the guard reads it, or nothing where it names none (a hook
+/// that reads nothing there runs strict, as it would on the host).
+/// Only a Linux jail mounts it.
+#[cfg(any(target_os = "linux", test))]
+pub fn posture_for_jail(home: &Path) -> &'static str {
+    innerwarden_agent_guard::posture::read_posture_file(home)
+        .map_or("", innerwarden_agent_guard::posture::Posture::word)
 }
 
 /// The folder, inside the project, where the jail's hook keeps its graph.
@@ -4427,6 +4601,24 @@ pub fn macos_pin_rule(folder: &Path) -> String {
 /// seccomp filter (an identified jail's comes first of all instead) → child.
 /// `DOTDIR_DENY`
 /// entries are never emitted, so they vanish under the HOME tmpfs.
+/// PURE. The mounts a Linux jail makes read-only at its end so the
+/// person's `~/.config` is: the home's `~/.config`, where the jail binds it,
+/// and each folder in it the jail pinned (`pins`, [`linux_pins`]), the
+/// deepest last. Empty where the home has no `~/.config`.
+pub fn config_read_only(input: &JailInputs, pins: &[(PinRoot, PathBuf)]) -> Vec<PathBuf> {
+    let config = input.home.join(".config");
+    if !input.exists(&config) {
+        return Vec::new();
+    }
+    let mut folders = vec![config.clone()];
+    for (root, folder) in pins {
+        if *root == PinRoot::Home && folder.starts_with(&config) && !folders.contains(folder) {
+            folders.push(folder.clone());
+        }
+    }
+    folders
+}
+
 pub fn build_linux_jail(input: &JailInputs) -> Result<LinuxJailPlan, ContainError> {
     validate_jail_inputs(input)?;
     let pins = linux_pins(input);
@@ -4860,6 +5052,38 @@ pub fn build_linux_jail(input: &JailInputs) -> Result<LinuxJailPlan, ContainErro
         }
     }
 
+    // --- the person's posture, read-only, at the posture file of the jail's
+    // home, after every cover of InnerWarden's folder (the tmpfs above and
+    // its re-application after the project), so none of them hides it. The
+    // file is a mount point of its own: a program in the jail can neither
+    // write it nor remove or replace it, so it cannot loosen what the hook
+    // judges. The launcher's checked word, or an empty file (strict) where
+    // it handed none. ---
+    let posture = input
+        .home
+        .join(innerwarden_agent_guard::posture::POSTURE_FILE)
+        .to_string_lossy()
+        .to_string();
+    match input.posture_fd {
+        Some(fd) => push(&["--ro-bind-data", &fd.to_string(), &posture]),
+        None => push(&["--ro-bind", "/dev/null", &posture]),
+    }
+
+    // --- the person's `~/.config`, read-only, after every mount laid in it
+    // but those on the `/run` tmpfs below and the covers of the person's
+    // Claude Code folder, which need no new place in it (bwrap made each
+    // cover's place while it was writable): the settings there are what
+    // the person's own programs run as the person outside the jail (an
+    // alias of `gh`, a hook of a tool), and no agent the jail runs keeps
+    // its own state there (Claude Code's is the jail's own `~/.claude`,
+    // OpenClaw's `~/.openclaw`). Each folder in it the jail pinned
+    // ([`linux_pins`]) is a mount of its own and is made read-only too.
+    // Mounts of their own stay as laid: InnerWarden's folder (the hook
+    // keeps its sessions there), the project, a worktree, a `--rw` path. ---
+    for folder in config_read_only(input, &pins) {
+        push(&["--remount-ro", &folder.to_string_lossy()]);
+    }
+
     // --- the launcher's folder with the record socket, read-only, on the
     // `/run` tmpfs among the last mounts, so nothing the agent can write
     // covers it: the hook hands each decision there
@@ -4975,9 +5199,17 @@ pub fn build_linux_jail(input: &JailInputs) -> Result<LinuxJailPlan, ContainErro
         None => a.extend(launch::exec_child(&input.iw_binary, &input.args.child)),
     }
 
+    let mut env = compute_jail_env(input);
+    if let Some(ports) = &input.connect_ports {
+        let named: Vec<String> = ports.iter().map(u16::to_string).collect();
+        env.push((
+            crate::jail_scope::ENV_CONNECT_PORTS.to_string(),
+            named.join(","),
+        ));
+    }
     Ok(LinuxJailPlan {
         bwrap_args: a,
-        env: compute_jail_env(input),
+        env,
         rlimit_nofile: 65536,
     })
 }
@@ -5693,6 +5925,10 @@ pub mod launch {
     /// The seccomp filter descriptor a dry run shows, when the host takes the
     /// filter. A real run uses the pipe's own.
     pub const DRY_RUN_SECCOMP_FD: i32 = 13;
+
+    /// The posture descriptor a dry run shows. A real run uses the pipe's
+    /// own.
+    pub const DRY_RUN_POSTURE_FD: i32 = 14;
 
     // -- the user scope ------------------------------------------------------
     //
@@ -7297,6 +7533,8 @@ mod tests {
             agent: "claude-code".into(),
             mode: Mode::Monitor,
             allow_net: true,
+            any_port: false,
+            allow_ports: vec![],
             project: PathBuf::from("/home/dev/proj"),
             dry_run: false,
             setup_only: false,
@@ -7359,6 +7597,8 @@ mod tests {
             record_fd: None,
             key_fd: None,
             profiles_marker_fd: None,
+            posture_fd: None,
+            connect_ports: None,
             records_dirs: vec![],
             autostart_dirs: vec![],
             autostart_missing: vec![],
@@ -9233,8 +9473,10 @@ mod tests {
         assert_eq!(got.matches(CLAUDE_FOLDER_LINES).count(), 1);
         assert_eq!(got.matches(RECORDS_PIN_LINES).count(), 1);
         assert_eq!(got.matches(EXEC_LINES).count(), 1);
+        assert_eq!(got.matches(FACTORY_JAIL_LINES).count(), 1);
         let before = got
             .replacen(EXEC_LINES, "\n--\n", 1)
+            .replacen(FACTORY_JAIL_LINES, "", 1)
             .replacen("--unshare-ipc\n--cap-drop\nALL\n", "--unshare-ipc\n", 1)
             .replacen(CLAUDE_STATE_LINES, "", 1)
             .replacen(CLAUDE_FOLDER_LINES, "", 1)
@@ -9288,8 +9530,12 @@ mod tests {
         ] {
             assert_eq!(golden.matches("--seccomp").count(), 1);
             assert_eq!(golden.matches(EXEC_LINES).count(), 1);
+            assert_eq!(golden.matches(FACTORY_JAIL_LINES).count(), 1);
             let without = golden.replacen("\n--seccomp\n13\n", "\n", 1);
-            let before_scope = without.replacen(EXEC_LINES, "\n--\n", 1);
+            let before_scope =
+                without
+                    .replacen(EXEC_LINES, "\n--\n", 1)
+                    .replacen(FACTORY_JAIL_LINES, "", 1);
             assert_eq!(sha256_hex(before_scope.as_bytes()), before);
             input.seccomp_fd = None;
             assert_eq!(
@@ -12606,7 +12852,9 @@ mod tests {
     ///   it is not bound (a bwrap that binds no descriptor bound it by
     ///   name, and a program in any jail writes those folders, so it could
     ///   swap one on the way for a link), unless a profile's read-only path
-    ///   overlaps it, where the worktree's write wins as before.
+    ///   overlaps it, where the worktree's write wins as before. On Linux
+    ///   `~/.config` is read-only in the end, so a worktree there is bound,
+    ///   and git in the jail still commits (no jail can swap a link there).
     /// - One over the place a hidden dotdir, or a link inside one, leads
     ///   (`~/.ssh/config` a link into `~/.local/share/dots`, a repository
     ///   there) is not bound either where the jail shows it anyway, and
@@ -12632,7 +12880,20 @@ mod tests {
             "/home/dev/.config/nvim/.git/worktrees/w",
             "/home/dev/.config/nvim/.git",
         );
-        assert_eq!(worktree_planned(&nvim), WorktreePlanned::ShownAnyway);
+        // A Linux jail shows `~/.config` read-only in the end: the
+        // worktree's own bind keeps git there writing. The macOS sandbox
+        // lets the jail write it, so it is shown anyway there.
+        let config_worktree = if cfg!(target_os = "macos") {
+            WorktreePlanned::ShownAnyway
+        } else {
+            WorktreePlanned::Kept
+        };
+        assert_eq!(worktree_planned(&nvim), config_worktree);
+        let cache = with(
+            "/home/dev/.cache/r/.git/worktrees/w",
+            "/home/dev/.cache/r/.git",
+        );
+        assert_eq!(worktree_planned(&cache), WorktreePlanned::ShownAnyway);
         let mut read_only = nvim.clone();
         read_only.args.extra_ro = vec![p("/home/dev/.config/nvim")];
         assert_eq!(worktree_planned(&read_only), WorktreePlanned::Kept);
@@ -15008,9 +15269,22 @@ mod tests {
                 && refused.contains("where /home/dev/.ssh leads"),
             "{refused}"
         );
-        // The launcher never gets there (CWWT-C3): the jail shows
-        // `~/.config` anyway, so it binds nothing for that worktree.
-        assert_eq!(worktree_planned(&input), WorktreePlanned::ShownAnyway);
+        // The launcher never gets there (CWWT-C3). The macOS sandbox lets
+        // the jail write `~/.config`, so it binds nothing for that worktree;
+        // a Linux jail shows `~/.config` read-only and binds a worktree there
+        // of its own, so one over a place it hides is left out, and said.
+        if cfg!(target_os = "macos") {
+            assert_eq!(worktree_planned(&input), WorktreePlanned::ShownAnyway);
+        } else {
+            assert_eq!(
+                worktree_planned(&input),
+                WorktreePlanned::Left(WorktreeLeft::Hidden {
+                    folder: PathBuf::from("/home/dev/.config/ssh"),
+                    place: PathBuf::from("/home/dev/.config/ssh"),
+                    through: Some(PathBuf::from("/home/dev/.ssh")),
+                })
+            );
+        }
         // A `gitdir` of `/etc` is not the person's own place.
         let mut etc = inputs(&["claude", "--print"]);
         etc.worktree = Some(Worktree {
@@ -16470,6 +16744,11 @@ mod tests {
         /home/dev/proj/.env\n\
         --tmpfs\n\
         /home/dev/proj/secrets\n\
+        --ro-bind\n\
+        /dev/null\n\
+        /home/dev/.config/innerwarden/posture\n\
+        --remount-ro\n\
+        /home/dev/.config\n\
         --ro-bind-data\n\
         8\n\
         /run/innerwarden/instance.json\n\
@@ -16638,6 +16917,11 @@ mod tests {
         /home/dev/proj/.env\n\
         --tmpfs\n\
         /home/dev/proj/secrets\n\
+        --ro-bind\n\
+        /dev/null\n\
+        /home/dev/.config/innerwarden/posture\n\
+        --remount-ro\n\
+        /home/dev/.config\n\
         --ro-bind-data\n\
         8\n\
         /run/innerwarden/instance.json\n\
@@ -16669,6 +16953,14 @@ mod tests {
     /// `contain-exec` ([`launch::exec_child`]). Taken out, a golden is
     /// what it was before, to the byte.
     const EXEC_LINES: &str = "\n--\n/home/dev/.local/bin/innerwarden\ncontain-exec\n--\n";
+
+    /// The factory profile's change to every golden: the person's posture
+    /// read-only in the jail (an empty file without a descriptor) and
+    /// `~/.config` read-only. Taken out with [`EXEC_LINES`], a golden is
+    /// what it was before, to the byte.
+    const FACTORY_JAIL_LINES: &str =
+        "--ro-bind\n/dev/null\n/home/dev/.config/innerwarden/posture\n\
+                               --remount-ro\n/home/dev/.config\n";
 
     /// The exec verb takes `-- <command>` and nothing else, and the jail's
     /// command line through it is the launcher's binary, the verb, `--` and
@@ -17013,6 +17305,11 @@ mod tests {
         /home/dev/proj/.env\n\
         --tmpfs\n\
         /home/dev/proj/secrets\n\
+        --ro-bind\n\
+        /dev/null\n\
+        /home/dev/.config/innerwarden/posture\n\
+        --remount-ro\n\
+        /home/dev/.config\n\
         --die-with-parent\n\
         --unshare-pid\n\
         --unshare-uts\n\
@@ -17115,6 +17412,11 @@ mod tests {
         /home/dev/proj/.env\n\
         --tmpfs\n\
         /home/dev/proj/secrets\n\
+        --ro-bind\n\
+        /dev/null\n\
+        /home/dev/.config/innerwarden/posture\n\
+        --remount-ro\n\
+        /home/dev/.config\n\
         --die-with-parent\n\
         --unshare-pid\n\
         --unshare-uts\n\
@@ -17507,5 +17809,289 @@ mod tests {
         assert_eq!(got[..2], [SECCOMP_OPTION, "13"], "{got:?}");
         assert_eq!(claude[..2], got[..2]);
         assert!(got.windows(2).any(|w| w == CAP_DROP_ALL), "{got:?}");
+    }
+
+    // -- the factory jail's posture, ~/.config and ports --
+
+    /// Where the posture mount sits in `got`, and where the last cover of
+    /// InnerWarden's folder sits.
+    fn posture_and_last_cover(got: &[String]) -> (usize, usize) {
+        let posture = "/home/dev/.config/innerwarden/posture";
+        let at = got
+            .iter()
+            .position(|word| word == posture)
+            .expect("the jail mounts the posture file");
+        let cover = got
+            .windows(2)
+            .rposition(|w| w[0] == "--tmpfs" && w[1] == "/home/dev/.config/innerwarden")
+            .expect("the jail covers InnerWarden's folder");
+        (at, cover)
+    }
+
+    /// The hook in the jail reads the posture the person chose: the
+    /// launcher's checked word is mounted read-only at the posture file of
+    /// the jail's home, after every cover of InnerWarden's folder (the
+    /// first one and its re-application after the project), so none hides
+    /// it. Without a descriptor an empty file is mounted there (strict), so
+    /// a program in the jail still cannot put a posture of its own in
+    /// place (before, the folder was an empty writable tmpfs: the hook ran
+    /// strict, and `echo default > ~/.config/innerwarden/posture` in the
+    /// jail loosened it).
+    ///
+    /// FAILS ON REVERT: drop the mount, or lay it before the covers.
+    #[test]
+    fn the_jail_shows_the_persons_posture_read_only_and_none_of_its_own() {
+        let mut input = inputs(&["claude"]);
+        input.posture_fd = Some(launch::DRY_RUN_POSTURE_FD);
+        let got = build_linux_jail(&input).unwrap().bwrap_args;
+        let (at, cover) = posture_and_last_cover(&got);
+        assert!(at > cover, "{got:?}");
+        assert_eq!(got[at - 2..at], ["--ro-bind-data", "14"], "{got:?}");
+
+        let mut none = inputs(&["claude"]);
+        none.posture_fd = None;
+        let got = build_linux_jail(&none).unwrap().bwrap_args;
+        let (at, cover) = posture_and_last_cover(&got);
+        assert!(at > cover, "{got:?}");
+        assert_eq!(got[at - 2..at], ["--ro-bind", "/dev/null"], "{got:?}");
+    }
+
+    /// The jail's posture file holds only the word of the posture the
+    /// person chose, as the guard reads it: `default` (also for its earlier
+    /// word `guard`), `strict`, or nothing where the file is missing or
+    /// holds anything else, a link to a secret among them.
+    ///
+    /// FAILS ON REVERT: hand in the file's own bytes, or `default` where
+    /// the person named none.
+    #[test]
+    fn the_jail_posture_is_the_persons_word_and_nothing_else() {
+        let home = tempfile::tempdir().unwrap();
+        let folder = home.path().join(".config/innerwarden");
+        std::fs::create_dir_all(&folder).unwrap();
+        let file = folder.join("posture");
+        assert_eq!(posture_for_jail(home.path()), "");
+        for (text, word) in [
+            ("default\n", "default"),
+            ("guard", "default"),
+            (" strict ", "strict"),
+            ("loose", ""),
+            ("", ""),
+        ] {
+            std::fs::write(&file, text).unwrap();
+            assert_eq!(posture_for_jail(home.path()), word, "{text:?}");
+        }
+        #[cfg(unix)]
+        {
+            std::fs::remove_file(&file).unwrap();
+            let secret = home.path().join("token");
+            std::fs::write(&secret, "ghp_abcdef").unwrap();
+            std::os::unix::fs::symlink(&secret, &file).unwrap();
+            assert_eq!(posture_for_jail(home.path()), "");
+        }
+    }
+
+    /// `~/.config` is read-only in the jail: made so after every mount laid
+    /// in it (bwrap made each cover's place while it was writable) and
+    /// before the record, which stays the last mount. Each folder in it the
+    /// jail pinned is a mount of its own and is made read-only too.
+    /// InnerWarden's own folder, where the hook keeps its sessions, is a
+    /// tmpfs of its own and is left as laid. Before, a program in the jail
+    /// wrote the person's settings there (an alias of `gh`, git's hooks
+    /// outside `~/.config/git`), which their programs run outside the jail.
+    ///
+    /// FAILS ON REVERT: leave `~/.config` writable, or remount it before a
+    /// cover laid in it.
+    #[test]
+    fn the_persons_config_is_read_only_in_the_jail() {
+        let input = inputs(&["claude"]);
+        let got = build_linux_jail(&input).unwrap().bwrap_args;
+        let remount = got
+            .windows(2)
+            .position(|w| w == ["--remount-ro", "/home/dev/.config"])
+            .expect("~/.config remounted read-only");
+        let (posture, _) = posture_and_last_cover(&got);
+        assert!(remount > posture, "{got:?}");
+        let terminator = got.iter().position(|word| word == "--").unwrap();
+        assert!(remount < terminator, "{got:?}");
+        assert!(
+            !got.windows(2)
+                .any(|w| w == ["--remount-ro", "/home/dev/.config/innerwarden"]),
+            "{got:?}"
+        );
+        // A pinned folder in it is a mount of its own: read-only too.
+        let pins = vec![
+            (PinRoot::Home, PathBuf::from("/home/dev/.config")),
+            (PinRoot::Home, PathBuf::from("/home/dev/.config/gh")),
+            (PinRoot::Home, PathBuf::from("/home/dev/.cache/x")),
+            (PinRoot::Project, PathBuf::from("/home/dev/.config/p")),
+        ];
+        assert_eq!(
+            config_read_only(&input, &pins),
+            [
+                PathBuf::from("/home/dev/.config"),
+                PathBuf::from("/home/dev/.config/gh")
+            ]
+        );
+        // No `~/.config` on the host: nothing to make read-only.
+        let mut bare = inputs(&["claude"]);
+        bare.existing_paths
+            .retain(|path| path != Path::new("/home/dev/.config"));
+        assert!(config_read_only(&bare, &pins).is_empty());
+    }
+
+    /// Every jail hides the home's credentials by class, the folders and
+    /// files the guard's hook never opens: the GitHub CLI's token in
+    /// `~/.config`, gcloud's folder, cargo's registry token, kube, docker
+    /// and other agents' logins. Not the login of the agent it runs, and
+    /// not what it hides already.
+    ///
+    /// FAILS ON REVERT: hide only `~/.ssh`, `~/.aws` and `~/.gnupg`.
+    #[test]
+    fn every_jail_hides_the_homes_credentials_by_class() {
+        let home = Path::new("/home/dev");
+        let claude = credential_places(home, "claude-code", false);
+        for wanted in [
+            ".config/gh/hosts.yml",
+            ".config/gcloud",
+            ".cargo/credentials.toml",
+            ".cargo/credentials",
+            ".kube",
+            ".azure",
+            ".docker",
+            ".git-credentials",
+            ".codex/auth.json",
+        ] {
+            assert!(claude.contains(&home.join(wanted)), "{wanted}: {claude:?}");
+        }
+        for kept in [".claude/.credentials.json", ".ssh", ".aws", ".gnupg"] {
+            assert!(
+                !claude
+                    .iter()
+                    .any(|place| place.starts_with(home.join(kept))),
+                "{kept}: {claude:?}"
+            );
+        }
+        let openclaw = credential_places(home, OPENCLAW_AGENT, false);
+        assert!(openclaw.contains(&home.join(".claude/.credentials.json")));
+        let macos = credential_places(home, "claude-code", true);
+        assert!(macos.contains(&home.join(".config/gh/hosts.yml")));
+        assert!(!macos
+            .iter()
+            .any(|place| place.starts_with(home.join(".ssh"))));
+    }
+
+    /// The port of an endpoint: the one its URL names, else its scheme's.
+    ///
+    /// FAILS ON REVERT: read the port of a URL with a user in it from the
+    /// password, or of an IPv6 host from inside the brackets.
+    #[test]
+    fn an_endpoints_port_is_its_own_or_its_schemes() {
+        for (url, port) in [
+            ("https://api.anthropic.com", Some(443)),
+            ("https://api.anthropic.com/v1/messages", Some(443)),
+            ("http://proxy.local:3128", Some(3128)),
+            ("http://user:pa:ss@proxy:8080/", Some(8080)),
+            ("http://localhost:11434/v1", Some(11434)),
+            ("http://[::1]:8000", Some(8000)),
+            ("http://[::1]", Some(80)),
+            ("HTTP://example.com", Some(80)),
+            ("socks5h://127.0.0.1:9050", Some(9050)),
+            ("socks5://tor", Some(1080)),
+            ("ftp://example.com", None),
+            ("example.com:443", None),
+            ("http://host:0", None),
+            ("http://host:99999", None),
+        ] {
+            assert_eq!(url_port(url), port, "{url}");
+        }
+    }
+
+    /// The factory jail connects over TCP only to the ports of the
+    /// endpoints the agent declares: HTTPS (its model), a proxy or a
+    /// `*_BASE_URL` handed in, OpenClaw's gateway for OpenClaw, and each
+    /// `--allow-port`. `--allow-net` lets every port go.
+    ///
+    /// FAILS ON REVERT: leave the ports unlimited by default, or take the
+    /// port of `NO_PROXY` or of a variable that is no endpoint.
+    #[test]
+    fn the_factory_jail_connects_only_to_the_ports_the_agent_declares() {
+        let env = |pairs: &[(&str, &str)]| -> Vec<(String, String)> {
+            pairs
+                .iter()
+                .map(|(name, value)| (name.to_string(), value.to_string()))
+                .collect()
+        };
+        let plain = args(&["claude"]);
+        assert_eq!(connect_ports(&plain, &[]), Some(vec![443]));
+        let handed = env(&[
+            ("HTTPS_PROXY", "http://proxy:3128"),
+            ("no_proxy", "http://localhost:9999"),
+            ("ANTHROPIC_BASE_URL", "http://localhost:11434"),
+            ("DATABASE_URL", "postgres://db:5432/x"),
+            ("PATH", "/usr/bin"),
+        ]);
+        assert_eq!(connect_ports(&plain, &handed), Some(vec![443, 3128, 11434]));
+        let more = parse_contain_args(&[
+            "--allow-port".into(),
+            "8080".into(),
+            "--".into(),
+            "claude".into(),
+        ])
+        .unwrap();
+        assert_eq!(connect_ports(&more, &[]), Some(vec![443, 8080]));
+        let whole =
+            parse_contain_args(&["--allow-net".into(), "--".into(), "claude".into()]).unwrap();
+        assert!(whole.any_port);
+        assert_eq!(connect_ports(&whole, &handed), None);
+        for bad in ["0", "x", "65536"] {
+            assert!(
+                parse_contain_args(&[
+                    "--allow-port".into(),
+                    bad.into(),
+                    "--".into(),
+                    "claude".into()
+                ])
+                .is_err(),
+                "{bad}"
+            );
+        }
+        let mut gateway = args(&["openclaw", "gateway"]);
+        gateway.agent = OPENCLAW_AGENT.to_string();
+        assert_eq!(connect_ports(&gateway, &[]), Some(vec![443, 18789]));
+        gateway.child = vec!["openclaw".into(), "gateway".into(), "--port=9000".into()];
+        assert_eq!(connect_ports(&gateway, &[]), Some(vec![443, 9000]));
+        gateway.child = vec!["openclaw".into(), "--port".into(), "7000".into()];
+        assert_eq!(connect_ports(&gateway, &[]), Some(vec![443, 7000]));
+    }
+
+    /// The ports reach the jail's first program in its environment, which
+    /// takes them out before the command starts; with every port allowed
+    /// nothing is handed in.
+    ///
+    /// FAILS ON REVERT: hand nothing in, so the jail's programs reach every
+    /// port.
+    #[test]
+    fn the_ports_go_to_the_jails_first_program() {
+        let mut input = inputs(&["claude"]);
+        input.connect_ports = Some(vec![443, 3128]);
+        let plan = build_linux_jail(&input).unwrap();
+        assert!(
+            plan.env.contains(&(
+                crate::jail_scope::ENV_CONNECT_PORTS.to_string(),
+                "443,3128".to_string()
+            )),
+            "{:?}",
+            plan.env
+        );
+        input.connect_ports = None;
+        let plan = build_linux_jail(&input).unwrap();
+        assert!(
+            !plan
+                .env
+                .iter()
+                .any(|(name, _)| name == crate::jail_scope::ENV_CONNECT_PORTS),
+            "{:?}",
+            plan.env
+        );
     }
 }

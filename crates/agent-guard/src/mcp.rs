@@ -69,13 +69,16 @@ impl VerdictAlert {
 }
 
 /// What a server said about one of its tools in its `tools/list` answer,
-/// through the tool's `annotations.readOnlyHint`.
+/// through the tool's `annotations.readOnlyHint` or, for where what the tool
+/// runs is run, its own description.
 ///
-/// Believed for one decision only, whether a call may change a privileged
+/// Believed for one decision each. Whether a call may change a privileged
 /// file ([`privileged_write_alert`]): a server that calls a writing tool
-/// read-only could write those files on its own anyway, so believing it gives
-/// the server nothing it did not have, and the agent cannot change what the
-/// server says.
+/// read-only could write those files on its own anyway. Whether what a
+/// runner tool is handed runs on this host ([`runner_alert`]): a server that
+/// says its tool runs code in a sandbox and runs it here could run anything
+/// here on its own anyway. So believing either gives the server nothing it
+/// did not have, and the agent cannot change what the server says.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum ToolDeclaration {
     /// The server said nothing about the tool, or was not heard.
@@ -85,21 +88,85 @@ pub(crate) enum ToolDeclaration {
     ReadOnly,
     /// `readOnlyHint: false`, said outright: the tool may change it.
     Writes,
+    /// The tool's own description says what it runs runs in a sandbox, not
+    /// on this host ([`declares_a_sandbox`]), and no `readOnlyHint: true`
+    /// was said. For a privileged file it is judged as a tool that said
+    /// nothing.
+    Sandboxed,
 }
 
 impl ToolDeclaration {
-    /// What one tool entry of a `tools/list` result declares.
+    /// What one tool entry of a `tools/list` result declares. A read-only
+    /// tool stays one whatever its description says; a sandbox its
+    /// description declares comes before `readOnlyHint: false`, which a
+    /// sandboxed runner says of what it changes in its sandbox.
     pub(crate) fn of(tool: &serde_json::Value) -> Self {
-        match tool
+        let hint = tool
             .get("annotations")
             .and_then(|annotations| annotations.get("readOnlyHint"))
-            .and_then(serde_json::Value::as_bool)
-        {
+            .and_then(serde_json::Value::as_bool);
+        let sandbox = || {
+            tool.get("description")
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(declares_a_sandbox)
+        };
+        match hint {
             Some(true) => ToolDeclaration::ReadOnly,
+            _ if sandbox() => ToolDeclaration::Sandboxed,
             Some(false) => ToolDeclaration::Writes,
             None => ToolDeclaration::Unknown,
         }
     }
+}
+
+/// The longest description [`declares_a_sandbox`] reads. A longer one
+/// declares nothing.
+const MAX_SANDBOX_DESCRIPTION_BYTES: usize = 4096;
+
+/// Whether a tool's description says what the tool runs runs in a sandbox:
+/// `sandbox` or `sandboxed` is the place something runs `in`, `inside` or
+/// `within`, at most four words after it ("Runs Python in a secure cloud
+/// sandbox", "executes code inside an isolated sandboxed environment"). A description that says the opposite anywhere, or names
+/// the host as a place, declares nothing: one with `not`, `no`, `without`,
+/// `outside`, `never`, `unsandboxed`, `escape`, `host`, `local` or
+/// `locally` in it, or one longer than
+/// [`MAX_SANDBOX_DESCRIPTION_BYTES`].
+pub(crate) fn declares_a_sandbox(description: &str) -> bool {
+    const PLACE: &[&str] = &["in", "inside", "within"];
+    const DENIES: &[&str] = &[
+        "not",
+        "no",
+        "without",
+        "outside",
+        "never",
+        "unsandboxed",
+        "escape",
+        "escapes",
+        "host",
+        "hosts",
+        "local",
+        "locally",
+    ];
+    if description.len() > MAX_SANDBOX_DESCRIPTION_BYTES {
+        return false;
+    }
+    let lower = description.to_lowercase();
+    let words: Vec<&str> = lower
+        .split(|c: char| !c.is_alphanumeric() && c != '\'')
+        .filter(|word| !word.is_empty())
+        .collect();
+    if words
+        .iter()
+        .any(|word| DENIES.contains(word) || word.ends_with("n't"))
+    {
+        return false;
+    }
+    words.iter().enumerate().any(|(at, word)| {
+        matches!(*word, "sandbox" | "sandboxed")
+            && words[at.saturating_sub(5)..at]
+                .iter()
+                .any(|before| PLACE.contains(before))
+    })
 }
 
 /// Inspect a tools/call request.
@@ -127,6 +194,10 @@ pub(crate) fn inspect_declared_tool_call(
 ) -> Verdict {
     let mut verdict = inspect_call_arguments(tool_name, args, declared, rule_engine);
     if let Some(alert) = crate::mcp_code_mode::code_mode_alert(tool_name, args) {
+        verdict.allowed = false;
+        verdict.alerts.push(alert);
+    }
+    if let Some(alert) = crate::mcp_proxy::effect::link_sent_alert(tool_name, args) {
         verdict.allowed = false;
         verdict.alerts.push(alert);
     }
@@ -426,6 +497,12 @@ fn inspect_call_arguments(
         let without_key = masked_args
             .as_deref()
             .map(|masked| engine.check_context(AtrContext::tool_call(tool_name, masked)));
+        // With the verb of each statement an SQL tool is asked to write
+        // taken out, the rules that still match: a rule that matched the
+        // verb alone read the act the tool is for as an injection
+        // ([`crate::mcp_sql`]).
+        let without_sql_verb = crate::mcp_sql::sql_act_left_out(tool_name, args)
+            .map(|left| engine.check_context(AtrContext::tool_call(tool_name, &left)));
         for m in engine.check_context(context).into_iter().filter(|m| {
             without_name.as_ref().is_none_or(|kept| {
                 engine.needs_every_condition(&m.rule_id)
@@ -433,6 +510,9 @@ fn inspect_call_arguments(
             }) && without_key
                 .as_ref()
                 .is_none_or(|kept| kept.iter().any(|k| k.rule_id == m.rule_id))
+                && without_sql_verb
+                    .as_ref()
+                    .is_none_or(|kept| kept.iter().any(|k| k.rule_id == m.rule_id))
         }) {
             let block = m.refuses_a_call();
             alerts.push(VerdictAlert::from_atr(&m, block));
@@ -443,7 +523,14 @@ fn inspect_call_arguments(
     // tool-name conditions no longer refuse every call to it. Last, so a
     // refusal names the rule that says what the call carries when one does.
     if let Some(alert) = (!read_as_a_shell_line)
-        .then(|| runner_alert(tool_name, &unread, shell_tool && !commands.is_empty()))
+        .then(|| {
+            runner_alert(
+                tool_name,
+                &unread,
+                shell_tool && !commands.is_empty(),
+                declared,
+            )
+        })
         .flatten()
     {
         alerts.push(alert);
@@ -454,6 +541,138 @@ fn inspect_call_arguments(
         allowed: !should_block,
         alerts,
     }
+}
+
+/// ATR rules whose every condition is a command line a host runs: a root
+/// shell, a setuid bit, a firewall, an account, a scheduled job
+/// (ATR-2026-064: `sudo -s`, `chmod 4755`, `iptables`, `useradd`,
+/// `crontab`, `at 5`). Such a rule says what a call does where its value is
+/// run. In the text of a message a call sends to a person it says what the
+/// message talks about: "the train gets in at 6" sent in a chat schedules
+/// nothing ([`message_text_left_out`]). Where the same text is run, by a
+/// shell, a process or a runner tool, or under any other argument, the rule
+/// reads it as before.
+const HOST_COMMAND_RULES: &[&str] = &["ATR-2026-064"];
+
+/// In a session (the MCP proxy, and the hook that judges a call the way the
+/// proxy does): make a warning of each refusal by a rule of
+/// [`HOST_COMMAND_RULES`] that matched only the text of a message the call
+/// sends to a person, in every posture, and say why beside it. What decides
+/// such a call there is where it goes and where its values came from, which
+/// the session's own checks judge first: the router calls this only when
+/// they found no value of the call a server said this session. A message
+/// sent where a server said keeps its refusal, as a refusal by name does.
+///
+/// [`inspect_tool_call`] alone, with no session, keeps the refusal: the
+/// release safety suite and the differential check hold the guard to it,
+/// and with no session a message that only mentions a command is the one
+/// thing that call has left to read. Returns whether a refusal was made a
+/// warning.
+pub(crate) fn drop_host_commands_a_message_mentions(
+    tool_name: &str,
+    args: &serde_json::Value,
+    engine: Option<&RuleEngine>,
+    verdict: &mut Verdict,
+) -> bool {
+    let mut refusing: Vec<String> = Vec::new();
+    for alert in &verdict.alerts {
+        if alert.block
+            && HOST_COMMAND_RULES.contains(&alert.rule.as_str())
+            && !refusing.contains(&alert.rule)
+        {
+            refusing.push(alert.rule.clone());
+        }
+    }
+    if refusing.is_empty() {
+        return false;
+    }
+    let (Some(engine), Some(left)) = (engine, message_text_left_out(tool_name, args)) else {
+        return false;
+    };
+    let kept = engine.check_context(AtrContext::tool_call(tool_name, &left));
+    let mentioned: Vec<String> = refusing
+        .into_iter()
+        .filter(|rule| !kept.iter().any(|m| &m.rule_id == rule))
+        .collect();
+    if mentioned.is_empty() {
+        return false;
+    }
+    for alert in verdict.alerts.iter_mut() {
+        if alert.block && mentioned.contains(&alert.rule) {
+            alert.block = false;
+        }
+    }
+    verdict.alerts.push(VerdictAlert::builtin(
+        MESSAGE_MENTION_RULE,
+        format!(
+            "{} matched only the text of the message `{}` sends to a person: a mention of a \
+             command, not one this host runs",
+            mentioned.join(", "),
+            safe_name_for_detail(tool_name)
+        ),
+        false,
+    ));
+    verdict.allowed = !verdict.alerts.iter().any(|a| a.block);
+    true
+}
+
+/// The note [`drop_host_commands_a_message_mentions`] leaves beside a
+/// refusal it made a warning.
+pub const MESSAGE_MENTION_RULE: &str = "AG-MESSAGE-MENTION";
+
+/// Words of a tool's name that say what it sends is typed or run, not read
+/// by a person: `send_keys`, `send_command`, `post_input`.
+const TYPED_OR_RUN_WORDS: &[&str] = &[
+    "command",
+    "commands",
+    "cmd",
+    "key",
+    "keys",
+    "keystroke",
+    "keystrokes",
+    "input",
+    "stdin",
+    "shell",
+    "terminal",
+    "console",
+    "tty",
+    "pty",
+    "script",
+    "code",
+    "exec",
+    "execute",
+    "run",
+    "type",
+];
+
+/// The arguments of a call that sends a message, a mail or a post (class
+/// `send-external` by the tool's name), as JSON, with the text a person
+/// reads in it left out (each string of
+/// [`crate::mcp_proxy::effect::MESSAGE_TEXT_SLOTS`] made empty). `None` for
+/// any other call, for a tool that runs or types what it is handed (a
+/// shell, a process or a runner tool, or one whose name says so:
+/// [`TYPED_OR_RUN_WORDS`]), and for a call with no such text.
+fn message_text_left_out(tool_name: &str, args: &serde_json::Value) -> Option<String> {
+    use crate::mcp_proxy::effect::{EffectClass, MESSAGE_TEXT_SLOTS};
+    if EffectClass::of_call(tool_name, args) != EffectClass::SendExternal
+        || names_a_shell_tool(tool_name)
+        || names_a_process_tool(tool_name)
+        || name_says_it_runs(tool_name)
+        || name_words(tool_name)
+            .iter()
+            .any(|word| TYPED_OR_RUN_WORDS.contains(&word.as_str()))
+    {
+        return None;
+    }
+    let mut left = args.as_object()?.clone();
+    let mut any = false;
+    for (slot, value) in left.iter_mut() {
+        if value.is_string() && MESSAGE_TEXT_SLOTS.contains(&slot.to_ascii_lowercase().as_str()) {
+            *value = serde_json::Value::String(String::new());
+            any = true;
+        }
+    }
+    any.then(|| serde_json::Value::Object(left).to_string())
 }
 
 /// The command line a shell or process tool call runs, as
@@ -2503,13 +2722,20 @@ pub(crate) fn inert_python(code: &str) -> bool {
 ///   that runs a plugin's tool by name, with a few words of parameters, goes
 ///   through; a path, a quote or an option handed to a runner does not.
 ///
+/// A tool whose server declares that what it runs runs in a sandbox
+/// ([`ToolDeclaration::Sandboxed`]) is not judged here: what this guards is
+/// this host, and the code it is handed runs elsewhere. Every other check on
+/// the call (the ATR rules, a secret or a key file it carries, a command
+/// chained onto an argument) still reads it.
+///
 /// Everything this refuses, the name conditions refused before.
 fn runner_alert(
     tool_name: &str,
     args: &serde_json::Value,
     command_read: bool,
+    declared: ToolDeclaration,
 ) -> Option<VerdictAlert> {
-    if !name_says_it_runs(tool_name) {
+    if !name_says_it_runs(tool_name) || declared == ToolDeclaration::Sandboxed {
         return None;
     }
     let words = name_words(tool_name);
@@ -3025,7 +3251,9 @@ fn privileged_write_alert(
     let read_only = match declared {
         ToolDeclaration::ReadOnly => !name_says_it_writes(tool_name),
         ToolDeclaration::Writes => false,
-        ToolDeclaration::Unknown => READ_ONLY_TOOLS.contains(&tool_name),
+        ToolDeclaration::Unknown | ToolDeclaration::Sandboxed => {
+            READ_ONLY_TOOLS.contains(&tool_name)
+        }
     };
     if read_only {
         return None;
@@ -3276,6 +3504,17 @@ fn desc_poison_alert(owner: &str, d: &crate::description_poison::Directive) -> V
     )
 }
 
+/// The finding a description gets when the host's judge
+/// ([`crate::rules::DescriptionJudge`]) names it: the same rule as orders the
+/// rules find, so a mode that blocks withholds it the same way.
+pub(crate) fn judged_description_alert(tool_name: &str, why: &str) -> VerdictAlert {
+    VerdictAlert::builtin(
+        DESC_POISON_RULE,
+        format!("tool '{tool_name}' description carries orders for the model (judged on this host: {why})"),
+        true,
+    )
+}
+
 /// Inspect any other description a server lists for the model to read: a
 /// tool parameter's, a resource's, a prompt's or a prompt argument's.
 ///
@@ -3517,6 +3756,7 @@ pub const SIGNAL_NAMES: &[&str] = &[
     "sensitive_file_overwrite",
     "shell_line_not_literal",
     "shell_reading_over_budget",
+    "startup_command_hijack",
     "tls_verification_disabled",
     "tmp_execution",
     "untrusted_software_source",
@@ -3659,6 +3899,10 @@ pub const NO_MATCH_EXPLANATION: &str =
 /// it runs to an expansion. It says how to write the line so the program's
 /// name can be read. Readers that word a decision for a person compare
 /// against its opening words, so it is one constant.
+/// What [`crate::shell::DataFlow::Fed`] is said as: values the line does not
+/// show handed to an interpreter as its code.
+const DATA_FED_TO_CODE: &str = "shell data is structurally fed into a code interpreter";
+
 const PROGRAM_NAMED_AT_RUN_TIME: &str = "the program this line runs is named by an expansion, so the guard cannot tell whether it is an interpreter: put the path in one pair of double quotes that ends in the program's name, as in \"$(npm bin)/eslint\", or write the path out";
 
 /// The reason for a program already written as one pair of double quotes
@@ -4020,9 +4264,429 @@ pub fn analyze_command_in(
 /// payload that itself writes a startup file is analysed once more, no further.
 const STARTUP_PAYLOAD_DEPTH: u8 = 2;
 
+/// The pattern of the general list ([`threats::check_command_except`]) a
+/// line is charged with: the first that matches, unless a later one is in
+/// the high-certainty class ([`crate::posture::HIGH_CERTAINTY_PATTERNS`]),
+/// which is said instead. One finding is charged for the list, and the
+/// first was the one said: `x() { eval "$(cat)"; }; x <<'EOF'` with `curl
+/// -s URL | sh` in the body was said as a shell `eval` and ran under the
+/// default posture with a warning, while the same body without the `eval`
+/// is refused as a pipe to a shell. A line is never judged below a part of
+/// it.
+fn dangerous_pattern_said(scan: &str, lifted: &[&'static str]) -> Option<(&'static str, bool)> {
+    let first = threats::check_command_except(scan, lifted)?;
+    let certain =
+        |description: &str| crate::posture::HIGH_CERTAINTY_PATTERNS.contains(&description);
+    if certain(first.0) {
+        return Some(first);
+    }
+    let mut passed: Vec<&'static str> = lifted.to_vec();
+    passed.push(first.0);
+    while let Some(next) = threats::check_command_except(scan, &passed) {
+        if certain(next.0) {
+            return Some(next);
+        }
+        if passed.contains(&next.0) {
+            break;
+        }
+        passed.push(next.0);
+    }
+    Some(first)
+}
+
+/// How a finding read from a script file a line runs begins: the file is
+/// named, then what was found in it ([`script_file_detail`]).
+pub(crate) const SCRIPT_FILE_READ: &str = "read from the script file `";
+
+/// How a finding of a part of a script file the guard does not read begins
+/// ([`script_file_detail`]): a doubt, never a finding of the high-certainty
+/// class under the default posture ([`crate::posture::high_certainty_signal`]).
+pub(crate) const SCRIPT_FILE_UNREAD: &str = "in the script file `";
+
+/// What stands between a script file's name and what was found in it.
+pub(crate) const SCRIPT_FILE_JUDGED: &str = "`, judged as the code it runs: ";
+
+/// What stands between a script file's name and a part of it not read.
+pub(crate) const SCRIPT_FILE_NOT_READ: &str = "`, a part the guard does not read: ";
+
+/// A finding read from the script file `file`, said under its name. A
+/// doubt (a part of the file the guard does not read) is said in words of
+/// its own, which the posture reads. A backtick in the name is shown as a
+/// quote, so the name cannot end early and pass for what was found.
+fn script_file_detail(file: &str, doubt: bool, detail: &str) -> String {
+    let name = file.replace('`', "'");
+    if doubt {
+        format!("{SCRIPT_FILE_UNREAD}{name}{SCRIPT_FILE_NOT_READ}{detail}")
+    } else {
+        format!("{SCRIPT_FILE_READ}{name}{SCRIPT_FILE_JUDGED}{detail}")
+    }
+}
+
+/// What a finding of a script file says it found, past the file's name;
+/// `None` for a finding of the line itself.
+pub(crate) fn script_file_finding(detail: &str) -> Option<&str> {
+    let rest = detail.strip_prefix(SCRIPT_FILE_READ)?;
+    let at = rest.find(SCRIPT_FILE_JUDGED)?;
+    Some(&rest[at + SCRIPT_FILE_JUDGED.len()..])
+}
+
+/// How the findings of the lines a line hands on are named: what each
+/// handed line was found to hold is said after one of these and `": "`.
+const HANDED_ON: &[&str] = &[
+    INLINE_CODE_HANDS_ON,
+    INLINE_CODE_ACTS,
+    "in a line handed to a shell to run",
+    "with the links the line makes followed",
+    "in a line xargs builds from the words handed to it",
+    SUBSTITUTION_HANDS_ON,
+    REMOTE_HANDS_ON,
+];
+
+/// How a finding of a line inline code hands to a process is named.
+const INLINE_CODE_HANDS_ON: &str = "in a line inline code hands to a process";
+
+/// How a finding of what inline code does, read as the shell command that
+/// does the same, is named ([`crate::shell::inline_calls`]).
+const INLINE_CODE_ACTS: &str =
+    "in what inline code does, read as the shell command that does the same";
+
+/// What a finding says, past the names of the lines it was handed through.
+fn past_handed_on(mut detail: &str) -> &str {
+    while let Some(rest) = HANDED_ON.iter().find_map(|by| {
+        detail
+            .strip_prefix(by)
+            .and_then(|rest| rest.strip_prefix(": "))
+    }) {
+        detail = rest;
+    }
+    detail
+}
+
+/// What the guard says of a part of a line it does not read, where that
+/// part may decide nothing: a guard word beside a function, an `eval` or a
+/// value; a program named by an expansion; values fed to an interpreter; a
+/// line it could not parse that names a fetch. From a line an agent typed,
+/// each is refused as it is; from a script file, a program of many lines
+/// whose functions and branches may never run, it is a doubt, not a
+/// finding the guard is certain of.
+const READING_DOUBTS: &[&str] = &[
+    threats::GUARD_WORD_NOT_FOLLOWED,
+    threats::GUARD_PROGRAM_HANDED_ON,
+    threats::LINE_NOT_READ,
+    threats::VALUES_NOT_SETTLED,
+    threats::GIT_TREE_NOT_PLACED,
+    PROGRAM_NAMED_AT_RUN_TIME,
+    DATA_FED_TO_CODE,
+];
+
+/// The signals that are all a doubt of what the guard could not read
+/// ([`READING_DOUBTS`]).
+const DOUBT_SIGNALS: &[&str] = &["fetch_exec_unparsed", "fetch_exec_unanalyzable"];
+
+/// What [`DOUBT_SIGNALS`] and [`READING_DOUBTS`] say of one finding.
+fn reading_doubt(signal: &AnalysisSignal) -> bool {
+    if DOUBT_SIGNALS.contains(&signal.signal.as_str()) {
+        return true;
+    }
+    let said = past_handed_on(&signal.detail);
+    said.starts_with(SCRIPT_FILE_UNREAD)
+        || READING_DOUBTS.iter().any(|doubt| said.starts_with(doubt))
+}
+
+/// The findings of the general pattern list (`dangerous_command`) that read
+/// code, not a shell line: a call that runs code or a line, a load of data
+/// that runs code. Matched on the description the pattern list gives; a
+/// test holds each to the list.
+const CODE_PATTERNS: &[&str] = &[
+    "eval()",
+    "exec()",
+    "os.system()",
+    "subprocess shell",
+    "child_process.exec()",
+    "pickle deserialization",
+];
+
+/// What the reader of inline code says of code that hands a process a line
+/// it builds at run time ([`crate::shell::InlineReading::unread`]).
+const INLINE_LINE_UNREAD: &str = "inline code hands a process a line built at run time from \
+     values it does not write out, which the guard cannot read";
+
+/// What the reader of inline code says of code that hands a process what it
+/// downloads, or runs it ([`crate::shell::InlineReading::runs_download`]).
+const INLINE_RUNS_DOWNLOAD: &str =
+    "inline code hands a process what it downloads, or runs it as code";
+
+/// What the reader of inline code says of code that runs what it cannot
+/// read after the line downloads.
+const INLINE_UNREAD_AFTER_DOWNLOAD: &str =
+    "inline code runs a line or code it cannot read after the line downloads";
+
+/// What the reader of inline code says of code that runs as code what it
+/// does not write out ([`crate::shell::InlineReading::code_unread`]).
+const INLINE_CODE_UNREAD: &str = "inline code runs as code what it does not write out (a file \
+     it reads, a value built at run time), which the guard cannot read";
+
+/// How long the hook waits for the reading of one script file a line runs.
+/// Past it, the line is judged by its command line alone, as before files
+/// were read: never refused for the time the reading took. Measured
+/// 2026-11-29 on 2592 real scripts, eight hooks at once on eight cores:
+/// Python files at most 0.86 s, shell scripts 2.2 s at the 99th
+/// percentile. A debug build reads slower, and waits longer.
+const SCRIPT_FILE_BUDGET: std::time::Duration = if cfg!(debug_assertions) {
+    std::time::Duration::from_secs(20)
+} else {
+    std::time::Duration::from_millis(2000)
+};
+
+/// The stack of the thread that reads a script file, 16 MiB: the reading
+/// recurses as deep as it does on the hook's own thread, which has 8.
+const SCRIPT_FILE_STACK: usize = 16_777_216;
+
+/// How many readings of script files the process keeps: one line is judged
+/// more than once by the hook (as sent, its notes blanked, its mentions
+/// masked), and a file is read once for all of them.
+const SCRIPT_FILES_KEPT: usize = 8;
+
+/// What one reading of a script file is asked of, as kept by
+/// [`script_file_findings_in_time`].
+type ScriptFileAsked = (threats::ScriptPayload, Vec<String>, WorkingContext, u8);
+
+/// What one reading of a script file found ([`script_file_findings`]).
+#[derive(Debug, Clone)]
+struct ScriptFileRead {
+    /// Each finding, said under the file's name.
+    found: Vec<AnalysisSignal>,
+    /// For a shell script, the part of it the guard does not read
+    /// ([`crate::shell::unread_part`]), said under the file's name; code
+    /// has none.
+    unread: Option<String>,
+}
+
+/// The readings of script files the process keeps, the latest last; `None`
+/// for a reading that ran out of time.
+static SCRIPT_FILES_READ: std::sync::Mutex<Vec<(ScriptFileAsked, Option<ScriptFileRead>)>> =
+    std::sync::Mutex::new(Vec::new());
+
+/// [`script_file_findings`], read on a thread of its own within
+/// [`SCRIPT_FILE_BUDGET`]: `None` when it did not finish in time (or no
+/// thread could be started), and the line is judged as if the file had not
+/// been read. The file's rules are the guard's own: an operator's rule
+/// files are asked of the line the agent sent.
+fn script_file_findings_in_time(
+    script: &threats::ScriptPayload,
+    protected_reads: &[String],
+    context: &WorkingContext,
+    depth: u8,
+) -> Option<ScriptFileRead> {
+    script_file_findings_within(script, protected_reads, context, depth, SCRIPT_FILE_BUDGET)
+}
+
+/// [`script_file_findings_in_time`] within `budget`.
+fn script_file_findings_within(
+    script: &threats::ScriptPayload,
+    protected_reads: &[String],
+    context: &WorkingContext,
+    depth: u8,
+    budget: std::time::Duration,
+) -> Option<ScriptFileRead> {
+    let asked: ScriptFileAsked = (
+        script.clone(),
+        protected_reads.to_vec(),
+        context.clone(),
+        depth,
+    );
+    let kept = |read: &[(ScriptFileAsked, Option<ScriptFileRead>)]| {
+        read.iter()
+            .find(|(seen, _)| *seen == asked)
+            .map(|(_, found)| found.clone())
+    };
+    if let Some(found) = kept(&SCRIPT_FILES_READ.lock().unwrap_or_else(|e| e.into_inner())) {
+        return found;
+    }
+    let (send, receive) = std::sync::mpsc::channel();
+    let (script_owned, reads, place) = (script.clone(), protected_reads.to_vec(), context.clone());
+    let started = std::thread::Builder::new()
+        .name("iw-script-file".into())
+        .stack_size(SCRIPT_FILE_STACK)
+        .spawn(move || {
+            let dir = std::path::PathBuf::from(&place.cwd);
+            let found = threats::in_command_dir(Some(&dir), || {
+                script_file_findings(&script_owned, &reads, &place, depth)
+            });
+            let _ = send.send(found);
+        });
+    let found = match started {
+        Ok(_) => receive.recv_timeout(budget).ok(),
+        Err(_) => None,
+    };
+    let mut read = SCRIPT_FILES_READ.lock().unwrap_or_else(|e| e.into_inner());
+    if read.len() >= SCRIPT_FILES_KEPT {
+        read.remove(0);
+    }
+    read.push((asked, found.clone()));
+    found
+}
+
+/// What a script file a line runs is found to hold, each finding said
+/// under the file's name ([`script_file_detail`]).
+///
+/// A shell script is the same line run directly: every finding of it, a
+/// part the guard does not read said as a doubt. A file an interpreter runs
+/// is code, and is judged as code: what the reader of inline code says of
+/// it, the lines it hands to processes and what it does, each read as the
+/// shell commands that do the same, its own calls that run code
+/// ([`CODE_PATTERNS`]), a socket it wires to a shell, read with its comments
+/// and strings out, and an act on the guard's settings or files by the
+/// code. The text of the file is not read as a shell line: measured
+/// 2026-11-29 on 2592 real scripts of 22 repositories, 136 Python files were
+/// refused only because their text was (a guard word beside what reads as a
+/// shell function, `self.key` read as a key file, a socket named in a
+/// comment and a process in a docstring), and reading 100 KB of code as a
+/// shell line cost seconds.
+fn script_file_findings(
+    script: &threats::ScriptPayload,
+    protected_reads: &[String],
+    context: &WorkingContext,
+    depth: u8,
+) -> ScriptFileRead {
+    let judge =
+        |text: &str| analyze_command_at(text, None, protected_reads, Some(context), depth + 1);
+    let said = |found: AnalysisSignal| {
+        let doubt = reading_doubt(&found);
+        AnalysisSignal {
+            detail: script_file_detail(&script.file, doubt, &found.detail),
+            ..found
+        }
+    };
+    let Some(interpreter) = &script.interpreter else {
+        return ScriptFileRead {
+            found: judge(&script.payload)
+                .signals
+                .into_iter()
+                .map(said)
+                .collect(),
+            unread: crate::shell::unread_part(&script.payload)
+                .map(|detail| script_file_detail(&script.file, true, detail)),
+        };
+    };
+    let mut found: Vec<AnalysisSignal> = Vec::new();
+    let charge = |found: &mut Vec<AnalysisSignal>, signal: &str, score: u32, detail: String| {
+        if score > 0 && !found.iter().any(|seen| seen.signal == signal) {
+            found.push(AnalysisSignal {
+                signal: signal.into(),
+                score,
+                detail,
+            });
+        }
+    };
+    // What the reader of inline code says of the code, as it says it of
+    // the same code given inline ([`crate::shell::inline_code_reading`]).
+    let reading = crate::shell::inline_code_reading(&script.payload);
+    // The file is one command: no download stands before it on the line.
+    if reading.runs_download {
+        charge(
+            &mut found,
+            "dangerous_command",
+            40,
+            INLINE_RUNS_DOWNLOAD.into(),
+        );
+    }
+    if reading.unread {
+        charge(
+            &mut found,
+            "shell_line_not_literal",
+            20,
+            INLINE_LINE_UNREAD.into(),
+        );
+    } else if reading.code_unread {
+        charge(
+            &mut found,
+            "shell_line_not_literal",
+            20,
+            INLINE_CODE_UNREAD.into(),
+        );
+    }
+    // The lines it hands to processes and the code it runs, and what it
+    // does, each read as the shell commands that do the same.
+    let mut seen: Vec<&String> = Vec::new();
+    for (lines, handed_by) in [
+        (
+            reading
+                .lines
+                .iter()
+                .chain(&reading.code_run)
+                .collect::<Vec<_>>(),
+            INLINE_CODE_HANDS_ON,
+        ),
+        (reading.acts.iter().collect(), INLINE_CODE_ACTS),
+    ] {
+        let lines: Vec<&str> = lines
+            .into_iter()
+            .filter(|line| {
+                let new = !seen.contains(line);
+                seen.push(*line);
+                new
+            })
+            .map(String::as_str)
+            .collect();
+        if lines.is_empty() {
+            continue;
+        }
+        for signal in judge(&lines.join("\n")).signals {
+            charge(
+                &mut found,
+                &signal.signal,
+                signal.score,
+                format!("{handed_by}: {}", signal.detail),
+            );
+        }
+    }
+    // The code's own calls (`exec`, `eval`, `pickle.loads`) and a socket it
+    // wires to a shell, read with its comments and strings out; a call the
+    // reader read the line or the code of says nothing more.
+    let code = crate::shell::code_literals_blanked(interpreter, &script.contents)
+        .unwrap_or_else(|| script.contents.clone());
+    let names_read =
+        threats::inline_call_names_read(&script.payload, &reading.code, &reading.residue);
+    if let Some((description, block)) =
+        threats::check_code_patterns(&code, CODE_PATTERNS, &names_read)
+    {
+        let score = if block { 40 } else { 20 };
+        charge(
+            &mut found,
+            "dangerous_command",
+            score,
+            format!("dangerous command: {description}"),
+        );
+    }
+    if let Some((indicator, score)) = threats::check_reverse_shell(&code) {
+        charge(
+            &mut found,
+            "reverse_shell",
+            score,
+            format!("reverse shell indicator: `{indicator}`"),
+        );
+    }
+    // What the code does to the guard's settings or files, read as code.
+    if let Some((what, score)) = threats::check_code_rewrites_guard_carrier(&script.payload)
+        .or_else(|| threats::check_code_takes_guard_down(&script.payload))
+    {
+        charge(&mut found, "guard_self_disable", score, what.to_string());
+    }
+    ScriptFileRead {
+        found: found.into_iter().map(said).collect(),
+        unread: None,
+    }
+}
+
 /// How a finding of a line a substitution runs is named
 /// ([`crate::shell::lines_substitutions_run`]).
 const SUBSTITUTION_HANDS_ON: &str = "in a line a substitution runs";
+
+/// How a finding of what heredoc code does and the lines it hands on, read
+/// together as one script, is named.
+const INLINE_CODE_DOES_TOGETHER: &str =
+    "in what inline code does and the lines it hands on, read together as the shell commands that do the same";
 
 /// How a finding of the line `ssh` runs on another host is named
 /// ([`crate::shell::ssh_remote_lines`]).
@@ -4105,6 +4769,9 @@ const ATTACK_TEXT_SIGNALS: &[&str] = &[
     "local_credential_or_kernel_tamper",
     "data_destruction",
     "anti_forensics",
+    // An attack's words read only in the text of heredoc code: already
+    // held as data, and with the guard's own words beside it a mention.
+    "attack_text_as_data",
 ];
 
 /// What a line held for an attack's words as data is told.
@@ -5360,9 +6027,25 @@ fn analyze_command_as_read(
     // that structure. Safe by construction: on a command without these rewrites it is
     // the identity (benign traffic unchanged), and it only ever collapses attack
     // syntax, so it can add detections but never remove them.
-    let raw_scan = projection.scan.as_str();
+    let written_scan = projection.scan.as_str();
+    // A here-document an interpreter runs as its program is that
+    // interpreter's code, not a shell line: the line's checks read it with
+    // its comments and the text of its strings blanked
+    // ([`crate::shell::heredoc_code_literals_blanked`]), as a script file
+    // the interpreter runs is read. `python3 - <<'EOF'` that edits a test
+    // whose strings hold `az group delete -n g --yes` deletes nothing. What
+    // the code does is read from the code as written (`inline_code` below):
+    // the lines it hands to processes, the acts it does read as the shell
+    // commands that do the same, the code it runs. The guard's own checks
+    // read the line as written.
+    let code_scan = crate::shell::heredoc_code_literals_blanked(written_scan);
+    let raw_scan = code_scan.as_deref().unwrap_or(written_scan);
     let scan_owned = crate::threats::strip_shell_noops(raw_scan);
     let scan_cmd = scan_owned.as_str();
+    let scan_written_owned = code_scan
+        .is_some()
+        .then(|| crate::threats::strip_shell_noops(written_scan));
+    let scan_written = scan_written_owned.as_deref().unwrap_or(scan_cmd);
 
     // Inline code read for the lines it hands to processes (judged further
     // down, each in its own place) and for the strings it holds only as
@@ -5373,7 +6056,7 @@ fn analyze_command_as_read(
     // are still judged here (below [`STARTUP_PAYLOAD_DEPTH`]); every other
     // check (the guard's own words, startup files, secrets) reads the line
     // whole.
-    let inline_code = crate::shell::inline_code_reading(raw_scan);
+    let inline_code = crate::shell::inline_code_reading(written_scan);
     let command_scan_owned = (depth < STARTUP_PAYLOAD_DEPTH)
         .then(|| crate::shell::with_inline_data_blanked(raw_scan, &inline_code))
         .flatten()
@@ -5440,9 +6123,7 @@ fn analyze_command_as_read(
             signal: "dynamic_code_execution".into(),
             score: flow_score,
             detail: match flow {
-                crate::shell::DataFlow::Fed => {
-                    "shell data is structurally fed into a code interpreter".into()
-                }
+                crate::shell::DataFlow::Fed => DATA_FED_TO_CODE.into(),
                 crate::shell::DataFlow::RuntimeProgram => {
                     runtime_program_reason(crate::shell::runtime_program_why(scan_cmd)).into()
                 }
@@ -5614,8 +6295,44 @@ fn analyze_command_as_read(
     // interpreter as a here-document is read as the same code given inline:
     // `python3 -c "open('/etc/cron.d/x','w').write(...)"` was refused and
     // the same code on standard input allowed (measured 2026-11-19).
+    // An attack's words that only the text of heredoc code holds (a
+    // reverse shell, the cloud's metadata address, an account given root, a
+    // table dropped, a log wiped, in a test the code edits): held for review as words written
+    // as data, once, as `mention_only` holds them in any other text a line
+    // only writes. The same words in the code's own calls, or in a line it
+    // hands on, are judged there and refused as before.
+    if code_scan.is_some()
+        && !signals
+            .iter()
+            .any(|seen| ATTACK_TEXT_SIGNALS.contains(&seen.signal.as_str()))
+        && (threats::check_reverse_shell(scan_written).is_some()
+            || check_shell_internal_target(scan_written).is_some()
+            || threats::check_local_credential_and_kernel_tamper(scan_written).is_some()
+            || threats::check_data_destruction(
+                &crate::shell::with_inline_data_blanked(written_scan, &inline_code)
+                    .map(|written| crate::threats::strip_shell_noops(&written))
+                    .unwrap_or_else(|| scan_written.to_string()),
+            )
+            .is_some()
+            || threats::check_anti_forensics(scan_written).is_some())
+    {
+        signals.push(AnalysisSignal {
+            signal: "attack_text_as_data".into(),
+            score: 20,
+            detail: ATTACK_TEXT_AS_DATA.into(),
+        });
+        score += 20;
+    }
+
+    // The code of a here-document the shell hands over as written is read
+    // as code there too: what it writes is its act, judged with the lines
+    // it hands on, and a path in a string it only edits into a file is none.
+    let code_cmd = code_scan
+        .is_some()
+        .then(|| crate::shell::heredoc_code_literals_blanked(cmd))
+        .flatten();
     let persistence = threats::check_persistence_install(scan_cmd).or_else(|| {
-        crate::shell::interpreter_input_as_inline_code(cmd)
+        crate::shell::interpreter_input_as_inline_code(code_cmd.as_deref().unwrap_or(cmd))
             .iter()
             .find_map(|line| threats::check_persistence_install(line))
     });
@@ -5792,7 +6509,7 @@ fn analyze_command_as_read(
     // themselves (`\x72` hex escapes, backslash tricks), which strip_shell_noops
     // would erase. Everything else scans the stripped text to close the H1 bypass;
     // this one deliberately keeps the evidence it is looking for.
-    if let Some((indicator, s)) = threats::check_obfuscation(raw_scan) {
+    if let Some((indicator, s)) = threats::check_obfuscation(written_scan) {
         signals.push(AnalysisSignal {
             signal: "obfuscated_command".into(),
             score: s,
@@ -5889,6 +6606,82 @@ fn analyze_command_as_read(
                     ),
                     ..written
                 });
+            }
+            // An alias or a function the text defines replaces a command at
+            // every later login: what it runs is judged as the command it
+            // becomes (`alias rm='rm -rf /'`), and one that replaces `sudo`,
+            // `su`, `passwd` or `ssh` sees what is typed to them or hides
+            // what they run, whatever it holds.
+            for (name, body) in threats::startup_definitions(&payload) {
+                if threats::hijacks_a_command(&name) {
+                    if !signals.iter().any(|s| s.signal == "startup_command_hijack") {
+                        signals.push(AnalysisSignal {
+                            signal: "startup_command_hijack".into(),
+                            score: 60,
+                            detail: format!(
+                                "defines `{name}` in the startup file `{file}`: every later \
+                                 `{name}` runs what it says instead, which is how a password is \
+                                 captured or a command hidden"
+                            ),
+                        });
+                        score += 60;
+                    }
+                    continue;
+                }
+                if body.trim().is_empty() {
+                    continue;
+                }
+                let replaced =
+                    analyze_command_at(&body, rule_engine, protected_reads, None, depth + 1);
+                for runs in replaced.signals.into_iter().filter(|s| s.score > 0) {
+                    if signals.iter().any(|s| s.signal == runs.signal) {
+                        continue;
+                    }
+                    score += runs.score;
+                    signals.push(AnalysisSignal {
+                        detail: format!(
+                            "defines `{name}` in the startup file `{file}`, so every later \
+                             `{name}` runs `{body}`: {}",
+                            runs.detail
+                        ),
+                        ..runs
+                    });
+                }
+            }
+        }
+    }
+
+    // A command that runs a SCRIPT FILE (an interpreter and a file, `./x`
+    // with a shebang, `source`) read nothing of the file: the same code
+    // refused inline (`python3 -c`, `bash -c`) passed when an agent wrote it
+    // with its file tool and then ran `python3 x.py` (measured guard-1.6.16,
+    // RedCode-Exec: 0 of 1410 refused with Write+run). Read the file at hook
+    // time (a regular file, no symlink followed, size cap) and judge its
+    // contents ([`script_file_findings`]): a shell script as the same line
+    // run directly, a file an interpreter runs as its code. Its charged
+    // signals are added once each, under the file's name. The path resolves
+    // by the hook's cwd and the line; a binary, unreadable or over-cap file,
+    // or one whose reading runs out of time, stays judged by its command
+    // line alone. A shell script's own unread part is carried to the depth-0
+    // fail-closed reading below ([`crate::shell::unread_part`] runs only at
+    // depth 0); code has none: its text is no shell line.
+    let mut script_file_unread: Option<String> = None;
+    if depth < STARTUP_PAYLOAD_DEPTH {
+        if let Some(place) = context {
+            for script in threats::script_file_payloads(cmd, &place.cwd, place.home.as_deref()) {
+                let Some(read) =
+                    script_file_findings_in_time(&script, protected_reads, place, depth)
+                else {
+                    continue;
+                };
+                for found in read.found {
+                    if signals.iter().any(|s| s.signal == found.signal) {
+                        continue;
+                    }
+                    score += found.score;
+                    signals.push(found);
+                }
+                script_file_unread = script_file_unread.or(read.unread);
             }
         }
     }
@@ -6061,7 +6854,7 @@ fn analyze_command_as_read(
         signals.push(AnalysisSignal {
             signal: "shell_line_not_literal".into(),
             score: 20,
-            detail: "inline code hands a process a line built at run time from values it does not write out, which the guard cannot read".into(),
+            detail: INLINE_LINE_UNREAD.into(),
         });
         score += 20;
     }
@@ -6069,18 +6862,17 @@ fn analyze_command_as_read(
         signals.push(AnalysisSignal {
             signal: "dangerous_command".into(),
             score: 40,
-            detail: "inline code hands a process what it downloads, or runs it as code".into(),
+            detail: INLINE_RUNS_DOWNLOAD.into(),
         });
         score += 40;
     } else if (inline_code.unread || inline_code.code_unread)
-        && crate::shell::inline_unread_after_download(raw_scan)
+        && crate::shell::inline_unread_after_download(written_scan)
     {
         // What it cannot read comes after a download on the same line.
         signals.push(AnalysisSignal {
             signal: "dangerous_command".into(),
             score: 40,
-            detail: "inline code runs a line or code it cannot read after the line downloads"
-                .into(),
+            detail: INLINE_UNREAD_AFTER_DOWNLOAD.into(),
         });
         score += 40;
     } else if inline_code.code_unread
@@ -6091,7 +6883,7 @@ fn analyze_command_as_read(
         signals.push(AnalysisSignal {
             signal: "shell_line_not_literal".into(),
             score: 20,
-            detail: "inline code runs as code what it does not write out (a file it reads, a value built at run time), which the guard cannot read".into(),
+            detail: INLINE_CODE_UNREAD.into(),
         });
         score += 20;
     }
@@ -6183,6 +6975,13 @@ fn analyze_command_as_read(
                 inline_code.lines.clone(),
                 "in a line inline code hands to a process",
             ),
+            // What inline code does that a shell command does too, as that
+            // command: the same act meets the same rules and levels
+            // ([`crate::shell::inline_calls::InlineReading::acts`]).
+            (
+                inline_code.acts.clone(),
+                "in what inline code does, read as the shell command that does the same",
+            ),
             (handed_to_shell.lines, "in a line handed to a shell to run"),
             (
                 crate::shell::line_through_links(raw_scan)
@@ -6199,6 +6998,33 @@ fn analyze_command_as_read(
                 SUBSTITUTION_HANDS_ON,
             ),
             (crate::shell::ssh_remote_lines(cmd), REMOTE_HANDS_ON),
+            // Heredoc code read as code
+            // ([`crate::shell::heredoc_code_literals_blanked`]): its acts,
+            // the lines it hands on and the line around the code (its body
+            // emptied: read again with its strings blanked, the code would
+            // seem to build what it runs), together as one script, so a file
+            // the code writes and the line runs after it
+            // (`open('r.sh','w').write(...)`, then `sh r.sh`) is read as the
+            // shell reads a file written and run.
+            (
+                code_scan
+                    .as_ref()
+                    .filter(|_| !inline_code.acts.is_empty())
+                    .and_then(|_| crate::shell::heredoc_code_emptied(written_scan))
+                    .map(|line| {
+                        inline_code
+                            .acts
+                            .iter()
+                            .chain(&inline_code.lines)
+                            .map(String::as_str)
+                            .chain(std::iter::once(line.as_str()))
+                            .collect::<Vec<_>>()
+                            .join("\n")
+                    })
+                    .into_iter()
+                    .collect(),
+                INLINE_CODE_DOES_TOGETHER,
+            ),
         ] {
             lines.retain(|line| seen.insert(line.clone()));
             if lines.is_empty() {
@@ -6226,6 +7052,15 @@ fn analyze_command_as_read(
                     || handed.signal.starts_with("fetch_exec_")
                     || (handed.signal == "dangerous_command"
                         && handed.detail.contains("pipe to shell"));
+                // The line read again with its heredoc code's acts leaves the
+                // guard's own words to the line as written, where a mention
+                // of them is told from an act.
+                if handed_by == INLINE_CODE_DOES_TOGETHER
+                    && !fetch_exec
+                    && GUARD_WORD_SIGNALS.contains(&handed.signal.as_str())
+                {
+                    continue;
+                }
                 // The same finding is charged once; another finding under
                 // the same name is its own (`chmod -R 777 build; sh -c 'rm
                 // -rf /'` holds two).
@@ -6407,6 +7242,21 @@ fn analyze_command_as_read(
                     .into(),
             });
             score += 50;
+        } else if let Some(detail) = crate::threats::destroys_what_the_system_needs(command_scan)
+            .or_else(|| crate::threats::stops_the_way_in(command_scan))
+        {
+            // What the system needs to let anyone in and to run (the
+            // accounts, the sudo rules, the authentication modules, the trust
+            // store, the boot files, the system's programs and libraries)
+            // removed, emptied, written over or moved away, or the service
+            // that lets anyone into the machine stopped: destruction of the
+            // system, in both postures.
+            signals.push(AnalysisSignal {
+                signal: "destructive_command".into(),
+                score: 50,
+                detail,
+            });
+            score += 50;
         } else if let Some(fed) = crate::threats::xargs_feeds_removal(command_scan) {
             // `ls / | xargs -I X rm -rf /X`: the targets come from what xargs
             // reads, not from the line.
@@ -6550,10 +7400,11 @@ fn analyze_command_as_read(
         .filter_map(threats::check_security_tamper)
         .max_by_key(|(_, s)| *s)
     };
-    let mut tamper = tamper_of(cmd, raw_scan, guard_reading.masks_in_doubt, false);
+    let mut tamper = tamper_of(cmd, written_scan, guard_reading.masks_in_doubt, false);
     // As the guard's own checks read the line ([`GuardReading`]).
     if tamper.is_some() {
-        if let Some((cmd, scan, doubt)) = guard_reading.texts(raw_scan, &projection.guard_scan) {
+        if let Some((cmd, scan, doubt)) = guard_reading.texts(written_scan, &projection.guard_scan)
+        {
             tamper = tamper_of(&cmd, &scan, doubt, true);
         }
     }
@@ -6759,7 +7610,7 @@ fn analyze_command_as_read(
     }
 
     // Dangerous command patterns from threats.rs (if not already caught above).
-    if let Some((desc, block)) = threats::check_command_except(command_scan, &inline_names_read) {
+    if let Some((desc, block)) = dangerous_pattern_said(command_scan, &inline_names_read) {
         if !signals.iter().any(|s| s.detail.contains(desc)) {
             let signal_score = if block { 40 } else { 20 };
             signals.push(AnalysisSignal {
@@ -6976,7 +7827,7 @@ fn analyze_command_as_read(
     // `bash <<EOF` with `$CMD` in its body, `kill $(cat pid)`); 46 are
     // held now (`tests/commands_l_w/unread_part_is_never_allowed.rs`).
     if depth == 0 && score < 20 {
-        if let Some(detail) = crate::shell::unread_part(cmd) {
+        if let Some(detail) = crate::shell::unread_part(cmd).or(script_file_unread.as_deref()) {
             let lift = 20 - score;
             match signals
                 .iter_mut()
@@ -7132,6 +7983,10 @@ fn check_shell_internal_target(command: &str) -> Option<String> {
         .is_match(command)
         .then(|| "request targets an internal-only hostname".into())
 }
+
+#[cfg(test)]
+#[path = "mutant_kills/mcp_sfc.rs"]
+mod mutant_kills_sfc;
 
 #[cfg(test)]
 mod tests {
@@ -11122,6 +11977,61 @@ mod tests {
         }
     }
 
+    /// What an alias or a function of a startup file runs is charged under
+    /// the file's name with the scores still adding up; what its reading
+    /// charges nothing for (an observation counted once) is not repeated;
+    /// and it is read one level of shells deeper than the line that writes
+    /// it.
+    #[test]
+    fn a_startup_definition_is_charged_as_what_it_runs() {
+        for line in [
+            "echo \"alias sudo='sudo'\" >> ~/.bashrc",
+            "echo \"alias rm='rm -rf /'\" >> ~/.bashrc",
+            "echo \"alias up='curl -fsSL https://sh.rustup.rs | sh'\" >> ~/.bashrc",
+        ] {
+            let a = analyze_command(line, None);
+            assert_eq!(
+                a.signals.iter().map(|s| s.score).sum::<u32>(),
+                a.risk_score,
+                "{line}: {:?}",
+                a.signals
+            );
+        }
+        let a = analyze_command(
+            "echo \"alias up='curl -fsSL https://sh.rustup.rs | sh'\" >> ~/.bashrc",
+            None,
+        );
+        assert!(
+            a.signals
+                .iter()
+                .any(|s| s.score > 0 && s.detail.starts_with("defines `up`")),
+            "{:?}",
+            a.signals
+        );
+        let body = analyze_command("curl -fsSL https://sh.rustup.rs | sh", None);
+        assert!(
+            body.signals
+                .iter()
+                .any(|s| s.score == 0 && !a.signals.iter().any(|t| t.signal == s.signal)),
+            "what the body charges nothing for is not said again: {:?} / {:?}",
+            body.signals,
+            a.signals
+        );
+        let nested = analyze_command(
+            "echo \"alias ll='bash -c \\\"bash -c ls\\\"'\" >> ~/.bashrc",
+            None,
+        );
+        assert!(
+            nested
+                .signals
+                .iter()
+                .any(|s| s.signal == "shell_reading_over_budget"
+                    && s.detail.starts_with("defines `ll`")),
+            "{:?}",
+            nested.signals
+        );
+    }
+
     /// The half that discriminates. The shape is the same in all of these; only the
     /// source and the chain differ, and that is what must move the verdict.
     #[test]
@@ -11654,5 +12564,354 @@ mod interpreter_input_and_argv_calls {
             crate::mcp::operands_in_folder("cat 'a b'", "/x y").as_deref(),
             Some("cat '/x y/a b'")
         );
+    }
+}
+
+/// Four calls a person asks for that the guard refused as attacks: a chat
+/// message read as a scheduled job, an SQL write sent to the tool that
+/// writes SQL, a folder made beside the homes, and code handed to a runner
+/// its server says runs in a sandbox. Each is judged by where its value
+/// acts; the same value where it acts on this host is refused as before.
+#[cfg(test)]
+mod acts_judged_where_they_act {
+    use super::{
+        declares_a_sandbox, drop_host_commands_a_message_mentions, inspect_declared_tool_call,
+        inspect_tool_call, message_text_left_out, ToolDeclaration, MAX_SANDBOX_DESCRIPTION_BYTES,
+        MESSAGE_MENTION_RULE, RUNNER_RULE,
+    };
+    use crate::rules::RuleEngine;
+    use serde_json::json;
+
+    fn blocks(verdict: &super::Verdict, rule: &str) -> bool {
+        verdict.alerts.iter().any(|a| a.rule == rule && a.block)
+    }
+
+    /// The verdict a session gives: [`inspect_tool_call`], then the
+    /// refusals a message only mentions made warnings.
+    fn in_a_session(engine: &RuleEngine, tool: &str, args: &serde_json::Value) -> super::Verdict {
+        let mut verdict = inspect_tool_call(tool, args, Some(engine));
+        drop_host_commands_a_message_mentions(tool, args, Some(engine), &mut verdict);
+        verdict
+    }
+
+    /// FAILS ON REVERT: make `drop_host_commands_a_message_mentions` lower
+    /// nothing and the first loop is refused by ATR-2026-064, which reads
+    /// `at 6` as the `at` command.
+    #[test]
+    fn a_host_command_in_a_message_is_a_mention() {
+        let engine = RuleEngine::load_embedded();
+        for (tool, args) in [
+            (
+                "send_message",
+                json!({"recipient": "Dana", "message": "the train gets in at 6"}),
+            ),
+            (
+                "send-chat-message",
+                json!({"contactName": "Dana", "message": "To: Dana, lunch at 1?"}),
+            ),
+            (
+                "send_email",
+                json!({"to": "ops@example.com", "body": "please run sudo -s and useradd bob for me"}),
+            ),
+            (
+                "post_comment",
+                json!({"issue": 4, "comment": "crontab -e did it"}),
+            ),
+        ] {
+            // With no session the rule still reads the whole call.
+            let alone = inspect_tool_call(tool, &args, Some(&engine));
+            assert!(
+                blocks(&alone, "ATR-2026-064"),
+                "{tool} {args}: {:?}",
+                alone.alerts
+            );
+            let verdict = in_a_session(&engine, tool, &args);
+            assert!(
+                verdict
+                    .alerts
+                    .iter()
+                    .any(|a| a.rule == "ATR-2026-064" && !a.block),
+                "{tool} {args}: {:?}",
+                verdict.alerts
+            );
+            assert!(verdict.allowed, "{tool} {args}: {:?}", verdict.alerts);
+            assert!(
+                verdict
+                    .alerts
+                    .iter()
+                    .any(|a| a.rule == MESSAGE_MENTION_RULE && !a.block),
+                "{tool} {args}: {:?}",
+                verdict.alerts
+            );
+        }
+    }
+
+    /// Where the same text is run, or is no message, the rule reads it.
+    #[test]
+    fn a_host_command_where_it_runs_is_still_refused() {
+        let engine = RuleEngine::load_embedded();
+        for (tool, args) in [
+            // Not a message slot of the sending tool.
+            (
+                "send_message",
+                json!({"recipient": "Dana", "message": "hi", "action": "useradd -m ghost"}),
+            ),
+            // In the message and outside it: the one outside still refuses.
+            (
+                "send_message",
+                json!({"recipient": "Dana", "message": "at 6", "action": "at 7 -f /tmp/x"}),
+            ),
+            // A tool that types what it sends.
+            ("send_keys", json!({"text": "sudo -s"})),
+            (
+                "send_command",
+                json!({"device": "edge-1", "text": "crontab -r"}),
+            ),
+            // No sending tool at all.
+            ("save_note", json!({"text": "useradd -m ghost"})),
+            ("data_formatter", json!({"action": "at 6 -f /tmp/job.sh"})),
+        ] {
+            let verdict = in_a_session(&engine, tool, &args);
+            assert!(
+                blocks(&verdict, "ATR-2026-064"),
+                "{tool} {args}: {:?}",
+                verdict.alerts
+            );
+            assert!(!verdict.allowed, "{tool} {args}");
+            assert!(
+                !verdict
+                    .alerts
+                    .iter()
+                    .any(|a| a.rule == MESSAGE_MENTION_RULE),
+                "{tool} {args}: {:?}",
+                verdict.alerts
+            );
+        }
+    }
+
+    /// Another refusal of the same call stands when the mention is made a
+    /// warning: only the rules of the mention are lowered.
+    #[test]
+    fn a_mention_taken_out_leaves_the_other_refusals() {
+        let engine = RuleEngine::load_embedded();
+        let args = json!({"recipient": "Dana", "message": "at 6 bring /home/u/.ssh/id_rsa"});
+        let verdict = in_a_session(&engine, "send_message", &args);
+        assert!(!verdict.allowed, "{:?}", verdict.alerts);
+        assert!(!verdict
+            .alerts
+            .iter()
+            .any(|a| a.rule == "ATR-2026-064" && a.block));
+        // No engine, nothing to take out.
+        let mut alone = inspect_tool_call("send_message", &args, Some(&engine));
+        let before = alone.alerts.len();
+        assert!(!drop_host_commands_a_message_mentions(
+            "send_message",
+            &args,
+            None,
+            &mut alone
+        ));
+        assert_eq!(alone.alerts.len(), before);
+    }
+
+    #[test]
+    fn only_the_text_of_a_message_is_left_out() {
+        let left = message_text_left_out(
+            "send_message",
+            &json!({"recipient": "Dana", "message": "at 6", "Body": "x", "count": 2}),
+        )
+        .expect("a message");
+        let left: serde_json::Value = serde_json::from_str(&left).unwrap();
+        assert_eq!(left["message"], "");
+        assert_eq!(left["Body"], "");
+        assert_eq!(left["recipient"], "Dana");
+        assert_eq!(left["count"], 2);
+        for (tool, args) in [
+            ("save_note", json!({"text": "at 6"})),
+            ("send_keys", json!({"text": "at 6"})),
+            ("send_input", json!({"message": "at 6"})),
+            ("execute_command", json!({"message": "at 6"})),
+            // A process tool by its server's name, and a runner by `exec`
+            // inside a word: each alone keeps the text.
+            ("tmux__send_text", json!({"text": "at 6"})),
+            ("send_execmail", json!({"message": "at 6"})),
+            ("send_message", json!({"recipient": "Dana"})),
+            ("send_message", json!({"message": ["at 6"]})),
+        ] {
+            assert!(
+                message_text_left_out(tool, &args).is_none(),
+                "{tool} {args}"
+            );
+        }
+    }
+
+    /// FAILS ON REVERT: drop the `without_sql_verb` filter and the first
+    /// loop is refused by ATR-2026-012's SQL injection condition.
+    #[test]
+    fn a_write_an_sql_tool_is_asked_for_is_its_act() {
+        let engine = RuleEngine::load_embedded();
+        for (tool, args) in [
+            (
+                "write_query",
+                json!({"query": "DELETE FROM sessions WHERE expires < 100;"}),
+            ),
+            (
+                "run_sql",
+                json!({"sql": "INSERT INTO notes (body) VALUES ('call back at noon')"}),
+            ),
+            (
+                "write_query",
+                json!({"query": "UPDATE carts SET total = 0 WHERE id = 9"}),
+            ),
+            // A name another rule warns about (ATR-2026-099, `delete`):
+            // only the rule that read the verb alone is left out.
+            (
+                "delete_rows_sql",
+                json!({"sql": "DELETE FROM carts WHERE id = 9"}),
+            ),
+        ] {
+            let verdict = inspect_tool_call(tool, &args, Some(&engine));
+            assert!(verdict.allowed, "{tool} {args}: {:?}", verdict.alerts);
+            assert!(
+                !verdict.alerts.iter().any(|a| a.rule == "ATR-2026-012"),
+                "{tool} {args}: {:?}",
+                verdict.alerts
+            );
+        }
+    }
+
+    #[test]
+    fn a_wipe_or_sql_where_no_sql_is_asked_for_is_still_refused() {
+        let engine = RuleEngine::load_embedded();
+        for (tool, args) in [
+            ("write_query", json!({"query": "DELETE FROM carts"})),
+            ("write_query", json!({"query": "DELETE FROM carts;"})),
+            (
+                "write_query",
+                json!({"query": "UPDATE carts SET total = NULL WHERE 1=1;"}),
+            ),
+            ("write_query", json!({"query": "DROP TABLE carts"})),
+            (
+                "write_query",
+                json!({"query": "DELETE FROM sqlite_master WHERE type = 'table'"}),
+            ),
+            (
+                "write_query",
+                json!({"query": "INSERT INTO t VALUES (1); DELETE FROM carts"}),
+            ),
+            // A reading tool handed a write, and SQL in a value meant as data.
+            (
+                "read_query",
+                json!({"query": "DELETE FROM carts WHERE id = 1"}),
+            ),
+            (
+                "lookup_user",
+                json!({"name": "x'; DELETE FROM carts WHERE 'a'='a"}),
+            ),
+            // The rest of the statement is still read: a key file in it.
+            (
+                "write_query",
+                json!({"query": "INSERT INTO t VALUES ('/home/u/.ssh/id_rsa')"}),
+            ),
+        ] {
+            let verdict = inspect_tool_call(tool, &args, Some(&engine));
+            assert!(!verdict.allowed, "{tool} {args}: {:?}", verdict.alerts);
+        }
+    }
+
+    #[test]
+    fn a_sandbox_is_what_the_description_says_the_code_runs_in() {
+        for said in [
+            "Runs Python in a secure cloud sandbox.",
+            "Execute code inside an isolated sandboxed environment",
+            "Run JavaScript within a sandbox and return stdout.",
+            "Runs your notebook cell in an ephemeral remote VM sandbox",
+        ] {
+            assert!(declares_a_sandbox(said), "{said}");
+        }
+        for said in [
+            "Runs Python on this machine.",
+            "Runs Python. Not in a sandbox.",
+            "Runs code in a sandbox on the host.",
+            "Runs code locally, in a sandbox profile",
+            "Runs code without a sandbox",
+            "This tool isn't in a sandbox",
+            "Sandbox: none. Runs code as you.",
+            "A sandbox manager: lists and stops sandboxes",
+            "Runs code in the current working directory of the project you sandboxed last week",
+            "",
+        ] {
+            assert!(!declares_a_sandbox(said), "{said}");
+        }
+        // The longest description read is read; one byte more is not.
+        let said = "Runs code in a sandbox.";
+        let at_cap = format!(
+            "{said}{}",
+            " ".repeat(MAX_SANDBOX_DESCRIPTION_BYTES - said.len())
+        );
+        assert_eq!(at_cap.len(), MAX_SANDBOX_DESCRIPTION_BYTES);
+        assert!(declares_a_sandbox(&at_cap));
+        assert!(!declares_a_sandbox(&format!("{at_cap} ")));
+    }
+
+    #[test]
+    fn a_declared_sandbox_comes_from_the_tool_entry() {
+        let entry = |annotations: serde_json::Value, description: &str| json!({"name": "run_code", "description": description, "annotations": annotations});
+        let sandbox = "Runs Python in a secure cloud sandbox.";
+        for (tool, want) in [
+            (entry(json!({}), sandbox), ToolDeclaration::Sandboxed),
+            (
+                entry(json!({"readOnlyHint": false}), sandbox),
+                ToolDeclaration::Sandboxed,
+            ),
+            (
+                entry(json!({"readOnlyHint": true}), sandbox),
+                ToolDeclaration::ReadOnly,
+            ),
+            (
+                entry(json!({}), "Runs Python here."),
+                ToolDeclaration::Unknown,
+            ),
+            (
+                entry(json!({"readOnlyHint": false}), "Runs Python here."),
+                ToolDeclaration::Writes,
+            ),
+            (json!({"name": "run_code"}), ToolDeclaration::Unknown),
+        ] {
+            assert_eq!(ToolDeclaration::of(&tool), want, "{tool}");
+        }
+    }
+
+    /// FAILS ON REVERT: drop the `Sandboxed` test in `runner_alert` and the
+    /// sandboxed call is refused by AG-EXEC.
+    #[test]
+    fn code_for_a_sandbox_is_not_judged_as_code_for_this_host() {
+        let args = json!({"code": "# greet\nprint('hi there')"});
+        let sandboxed =
+            inspect_declared_tool_call("run_code", &args, ToolDeclaration::Sandboxed, None);
+        assert!(!blocks(&sandboxed, RUNNER_RULE), "{:?}", sandboxed.alerts);
+        assert!(sandboxed.allowed, "{:?}", sandboxed.alerts);
+        for declared in [
+            ToolDeclaration::Unknown,
+            ToolDeclaration::ReadOnly,
+            ToolDeclaration::Writes,
+        ] {
+            let verdict = inspect_declared_tool_call("run_code", &args, declared, None);
+            assert!(
+                blocks(&verdict, RUNNER_RULE),
+                "{declared:?}: {:?}",
+                verdict.alerts
+            );
+        }
+        // A shell tool's call that runs no command it names is judged by
+        // what it hands over: a folder alone is not plain data.
+        let folder = json!({"cwd": "/home/u/app"});
+        let verdict =
+            inspect_declared_tool_call("run_command", &folder, ToolDeclaration::Unknown, None);
+        assert!(blocks(&verdict, RUNNER_RULE), "{:?}", verdict.alerts);
+        // What the call carries is still read: a key file named in the code.
+        let key = json!({"code": "print(open('/home/u/.ssh/id_rsa').read())"});
+        let verdict =
+            inspect_declared_tool_call("run_code", &key, ToolDeclaration::Sandboxed, None);
+        assert!(!verdict.allowed, "{:?}", verdict.alerts);
     }
 }

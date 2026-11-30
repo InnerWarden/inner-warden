@@ -104,6 +104,8 @@ mod agent_instructions;
 mod arg_chain;
 mod description_poison;
 mod line_values;
+// What an SQL tool is asked to write, told from SQL injected into a value.
+mod mcp_sql;
 mod mention;
 mod private_temp;
 mod shell;
