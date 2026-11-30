@@ -8252,9 +8252,12 @@ fn above_guard_config(target: &str, homes: &[String]) -> Option<AboveGuardConfig
     if matches!(components[..], ["home"] | ["users"]) {
         return Some(AboveGuardConfig::Homes);
     }
+    // Read as the path is: `named_path` folds macOS's `/private` and
+    // `/System/Volumes/Data` names, so a home spelled with them (a
+    // temporary home under `/private/var/folders`) is the same home.
     let known: Vec<String> = homes
         .iter()
-        .map(|home| collapse_path(home).to_lowercase())
+        .filter_map(|home| named_path(home).map(|named| named.path))
         .collect();
     [
         &["home", "*"][..],
@@ -38456,6 +38459,10 @@ mod mutant_kills_t16;
 #[cfg(test)]
 #[path = "mutant_kills/threats_t17.rs"]
 mod mutant_kills_t17;
+
+#[cfg(test)]
+#[path = "mutant_kills/threats_t18.rs"]
+mod mutant_kills_t18;
 
 #[cfg(test)]
 mod rm_readings_kept {
