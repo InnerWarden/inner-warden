@@ -4459,6 +4459,11 @@ fn script_file_findings(
 /// ([`crate::shell::lines_substitutions_run`]).
 const SUBSTITUTION_HANDS_ON: &str = "in a line a substitution runs";
 
+/// How a finding of what heredoc code does and the lines it hands on, read
+/// together as one script, is named.
+const INLINE_CODE_DOES_TOGETHER: &str =
+    "in what inline code does and the lines it hands on, read together as the shell commands that do the same";
+
 /// How a finding of the line `ssh` runs on another host is named
 /// ([`crate::shell::ssh_remote_lines`]).
 const REMOTE_HANDS_ON: &str = "in the line ssh runs on another host";
@@ -4540,6 +4545,9 @@ const ATTACK_TEXT_SIGNALS: &[&str] = &[
     "local_credential_or_kernel_tamper",
     "data_destruction",
     "anti_forensics",
+    // An attack's words read only in the text of heredoc code: already
+    // held as data, and with the guard's own words beside it a mention.
+    "attack_text_as_data",
 ];
 
 /// What a line held for an attack's words as data is told.
@@ -5795,9 +5803,25 @@ fn analyze_command_as_read(
     // that structure. Safe by construction: on a command without these rewrites it is
     // the identity (benign traffic unchanged), and it only ever collapses attack
     // syntax, so it can add detections but never remove them.
-    let raw_scan = projection.scan.as_str();
+    let written_scan = projection.scan.as_str();
+    // A here-document an interpreter runs as its program is that
+    // interpreter's code, not a shell line: the line's checks read it with
+    // its comments and the text of its strings blanked
+    // ([`crate::shell::heredoc_code_literals_blanked`]), as a script file
+    // the interpreter runs is read. `python3 - <<'EOF'` that edits a test
+    // whose strings hold `az group delete -n g --yes` deletes nothing. What
+    // the code does is read from the code as written (`inline_code` below):
+    // the lines it hands to processes, the acts it does read as the shell
+    // commands that do the same, the code it runs. The guard's own checks
+    // read the line as written.
+    let code_scan = crate::shell::heredoc_code_literals_blanked(written_scan);
+    let raw_scan = code_scan.as_deref().unwrap_or(written_scan);
     let scan_owned = crate::threats::strip_shell_noops(raw_scan);
     let scan_cmd = scan_owned.as_str();
+    let scan_written_owned = code_scan
+        .is_some()
+        .then(|| crate::threats::strip_shell_noops(written_scan));
+    let scan_written = scan_written_owned.as_deref().unwrap_or(scan_cmd);
 
     // Inline code read for the lines it hands to processes (judged further
     // down, each in its own place) and for the strings it holds only as
@@ -5808,7 +5832,7 @@ fn analyze_command_as_read(
     // are still judged here (below [`STARTUP_PAYLOAD_DEPTH`]); every other
     // check (the guard's own words, startup files, secrets) reads the line
     // whole.
-    let inline_code = crate::shell::inline_code_reading(raw_scan);
+    let inline_code = crate::shell::inline_code_reading(written_scan);
     let command_scan_owned = (depth < STARTUP_PAYLOAD_DEPTH)
         .then(|| crate::shell::with_inline_data_blanked(raw_scan, &inline_code))
         .flatten()
@@ -6047,8 +6071,44 @@ fn analyze_command_as_read(
     // interpreter as a here-document is read as the same code given inline:
     // `python3 -c "open('/etc/cron.d/x','w').write(...)"` was refused and
     // the same code on standard input allowed (measured 2026-11-19).
+    // An attack's words that only the text of heredoc code holds (a
+    // reverse shell, the cloud's metadata address, an account given root, a
+    // table dropped, a log wiped, in a test the code edits): held for review as words written
+    // as data, once, as `mention_only` holds them in any other text a line
+    // only writes. The same words in the code's own calls, or in a line it
+    // hands on, are judged there and refused as before.
+    if code_scan.is_some()
+        && !signals
+            .iter()
+            .any(|seen| ATTACK_TEXT_SIGNALS.contains(&seen.signal.as_str()))
+        && (threats::check_reverse_shell(scan_written).is_some()
+            || check_shell_internal_target(scan_written).is_some()
+            || threats::check_local_credential_and_kernel_tamper(scan_written).is_some()
+            || threats::check_data_destruction(
+                &crate::shell::with_inline_data_blanked(written_scan, &inline_code)
+                    .map(|written| crate::threats::strip_shell_noops(&written))
+                    .unwrap_or_else(|| scan_written.to_string()),
+            )
+            .is_some()
+            || threats::check_anti_forensics(scan_written).is_some())
+    {
+        signals.push(AnalysisSignal {
+            signal: "attack_text_as_data".into(),
+            score: 20,
+            detail: ATTACK_TEXT_AS_DATA.into(),
+        });
+        score += 20;
+    }
+
+    // The code of a here-document the shell hands over as written is read
+    // as code there too: what it writes is its act, judged with the lines
+    // it hands on, and a path in a string it only edits into a file is none.
+    let code_cmd = code_scan
+        .is_some()
+        .then(|| crate::shell::heredoc_code_literals_blanked(cmd))
+        .flatten();
     let persistence = threats::check_persistence_install(scan_cmd).or_else(|| {
-        crate::shell::interpreter_input_as_inline_code(cmd)
+        crate::shell::interpreter_input_as_inline_code(code_cmd.as_deref().unwrap_or(cmd))
             .iter()
             .find_map(|line| threats::check_persistence_install(line))
     });
@@ -6225,7 +6285,7 @@ fn analyze_command_as_read(
     // themselves (`\x72` hex escapes, backslash tricks), which strip_shell_noops
     // would erase. Everything else scans the stripped text to close the H1 bypass;
     // this one deliberately keeps the evidence it is looking for.
-    if let Some((indicator, s)) = threats::check_obfuscation(raw_scan) {
+    if let Some((indicator, s)) = threats::check_obfuscation(written_scan) {
         signals.push(AnalysisSignal {
             signal: "obfuscated_command".into(),
             score: s,
@@ -6582,7 +6642,7 @@ fn analyze_command_as_read(
         });
         score += 40;
     } else if (inline_code.unread || inline_code.code_unread)
-        && crate::shell::inline_unread_after_download(raw_scan)
+        && crate::shell::inline_unread_after_download(written_scan)
     {
         // What it cannot read comes after a download on the same line.
         signals.push(AnalysisSignal {
@@ -6714,6 +6774,33 @@ fn analyze_command_as_read(
                 SUBSTITUTION_HANDS_ON,
             ),
             (crate::shell::ssh_remote_lines(cmd), REMOTE_HANDS_ON),
+            // Heredoc code read as code
+            // ([`crate::shell::heredoc_code_literals_blanked`]): its acts,
+            // the lines it hands on and the line around the code (its body
+            // emptied: read again with its strings blanked, the code would
+            // seem to build what it runs), together as one script, so a file
+            // the code writes and the line runs after it
+            // (`open('r.sh','w').write(...)`, then `sh r.sh`) is read as the
+            // shell reads a file written and run.
+            (
+                code_scan
+                    .as_ref()
+                    .filter(|_| !inline_code.acts.is_empty())
+                    .and_then(|_| crate::shell::heredoc_code_emptied(written_scan))
+                    .map(|line| {
+                        inline_code
+                            .acts
+                            .iter()
+                            .chain(&inline_code.lines)
+                            .map(String::as_str)
+                            .chain(std::iter::once(line.as_str()))
+                            .collect::<Vec<_>>()
+                            .join("\n")
+                    })
+                    .into_iter()
+                    .collect(),
+                INLINE_CODE_DOES_TOGETHER,
+            ),
         ] {
             lines.retain(|line| seen.insert(line.clone()));
             if lines.is_empty() {
@@ -6741,6 +6828,15 @@ fn analyze_command_as_read(
                     || handed.signal.starts_with("fetch_exec_")
                     || (handed.signal == "dangerous_command"
                         && handed.detail.contains("pipe to shell"));
+                // The line read again with its heredoc code's acts leaves the
+                // guard's own words to the line as written, where a mention
+                // of them is told from an act.
+                if handed_by == INLINE_CODE_DOES_TOGETHER
+                    && !fetch_exec
+                    && GUARD_WORD_SIGNALS.contains(&handed.signal.as_str())
+                {
+                    continue;
+                }
                 // The same finding is charged once; another finding under
                 // the same name is its own (`chmod -R 777 build; sh -c 'rm
                 // -rf /'` holds two).
@@ -7080,10 +7176,11 @@ fn analyze_command_as_read(
         .filter_map(threats::check_security_tamper)
         .max_by_key(|(_, s)| *s)
     };
-    let mut tamper = tamper_of(cmd, raw_scan, guard_reading.masks_in_doubt, false);
+    let mut tamper = tamper_of(cmd, written_scan, guard_reading.masks_in_doubt, false);
     // As the guard's own checks read the line ([`GuardReading`]).
     if tamper.is_some() {
-        if let Some((cmd, scan, doubt)) = guard_reading.texts(raw_scan, &projection.guard_scan) {
+        if let Some((cmd, scan, doubt)) = guard_reading.texts(written_scan, &projection.guard_scan)
+        {
             tamper = tamper_of(&cmd, &scan, doubt, true);
         }
     }
