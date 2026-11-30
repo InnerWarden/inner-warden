@@ -666,10 +666,14 @@ fn project_settings_effect_at(path: &std::path::Path, file: &str) -> Option<stat
 /// head` exited 134). The hook keeps SIGPIPE ignored: its answer is its exit
 /// code, and with nobody reading its stdout a failed write reaches its
 /// panic guard, which refuses; a run ended by the signal has no exit code,
-/// which an agent's host takes as no refusal.
+/// which an agent's host takes as no refusal. The MCP proxy keeps it ignored
+/// too: it writes to its server's input and to its client's output, and a
+/// side that went away ends the session through its own path (the server
+/// stopped and reaped, the client told), where the signal killed the proxy
+/// and left its server running with nobody reading it.
 fn pipe_closed_ends_the_run(verb: Option<&str>) {
     #[cfg(unix)]
-    if verb != Some("hook") {
+    if !matches!(verb, Some("hook" | "proxy")) {
         // SAFETY: the default disposition of one signal, set before any
         // thread starts or any handler is installed.
         unsafe {

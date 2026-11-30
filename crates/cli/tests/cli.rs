@@ -757,6 +757,55 @@ fn a_proxy_told_to_stop_stops_its_server_and_exits() {
     }
 }
 
+/// A server that stops reading its input while it keeps running: the next
+/// message the proxy forwards goes down a pipe with no reader. The verbs of
+/// the CLI end by SIGPIPE when their own reader goes; the proxy must not, or
+/// it dies with its server left running and nobody told. FAILS ON REVERT:
+/// with the proxy given the default disposition it ends by signal 13.
+#[cfg(unix)]
+#[test]
+fn a_server_that_stops_reading_does_not_kill_the_proxy() {
+    use std::os::unix::process::ExitStatusExt;
+
+    let dir = tempfile::TempDir::new().unwrap();
+    let pid_file = dir.path().join("server.pid");
+    let mut proxy = cli()
+        .args(["proxy", "--mode", "advisory", "--label", "e2e", "--"])
+        .args([
+            "sh",
+            "-c",
+            r#"echo $$ > "$1"; exec 0<&-; exec sleep 30"#,
+            "sh",
+        ])
+        .arg(&pid_file)
+        .env("IW_GRAPH_FILE", dir.path().join("graph.json"))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn the proxy");
+    let server = fixture_pid(&pid_file);
+    // The server wrote its pid before it closed its input; give the close
+    // its moment so the forward below meets a pipe with no reader.
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    let mut client = proxy.stdin.take().expect("the proxy's input");
+    let _ = client.write_all(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}\n");
+    let _ = client.flush();
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    drop(client);
+    let status = exits_within(&mut proxy, std::time::Duration::from_secs(10))
+        .expect("the proxy ends its session when its client closes");
+    assert_eq!(
+        status.signal(),
+        None,
+        "the proxy was killed by a signal: {status:?}"
+    );
+    assert!(
+        !process_runs(server),
+        "the proxy exited and left its server running"
+    );
+}
+
 #[cfg(unix)]
 #[test]
 fn a_hangup_the_client_chose_to_ignore_does_not_end_the_session() {
