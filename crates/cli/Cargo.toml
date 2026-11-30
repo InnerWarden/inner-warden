@@ -67,7 +67,7 @@ chrono = { version = "0.4", features = ["serde"] }
 # One-way hook event fingerprints make repeated delivery idempotent without
 # persisting provider tool-use identifiers in the local decision graph.
 sha2 = "0.11"
-ed25519-dalek = { version = "2", default-features = false, features = ["std"] }
+ed25519-dalek = { version = "3", default-features = false, features = ["alloc"] }
 base64 = "0.23"
 # Pure-Rust, no-TLS HTTP server for the optional `serve` mode (loopback only).
 tiny_http = "0.12"
