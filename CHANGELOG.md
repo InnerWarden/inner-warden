@@ -3,6 +3,53 @@
 All notable changes to InnerWarden are documented here. This project
 follows semantic versioning.
 
+## 1.6.17 - 2026-11-30
+
+A script file a line runs is read and judged as the code it runs. A file a
+Python, Node, Ruby, Perl, PHP or Lua interpreter runs is read as code: its
+acts as the shell commands that do the same, its comments and strings as
+text. In the default posture what is read from a file refuses only in the
+high-certainty classes, and a file the hook cannot read in its time is
+judged by its line, never refused for the time. A here-document an
+interpreter runs is read as its code too, so the text in its strings and
+comments is data. The acts of inline code are the shell's acts: a removal, a
+write, a signal, a fetch or an upload in Python, Node, Ruby, Perl, PHP or
+Lua is judged as the shell command that does the same. Destroying what the
+system needs is refused in both postures: the accounts and passwords, the
+sudo rules, the authentication modules, the trust store, `fstab`, `/boot`
+and the system's programs, stopping `sshd`, and a startup alias or function
+that replaces `sudo`, `su`, `passwd` or `ssh`. A cloud resource destroyed is
+refused, and an attack's words written as data are held for review.
+
+The guard's own checks read a line as the shell runs it: text that speaks of
+the guard is no act on it, and the guard's name in a folder, a package or a
+message is not the guard. The ssh client's own configuration and the key it
+signs in with are its use, and the line ssh runs on another host is judged
+as that line. `uvx` and `uv tool run` with `python` name uv's own
+interpreter.
+
+The MCP proxy judges a call by where its values came from. A value the
+person typed, or one a call carries for an act the prompt names, runs with a
+warning where the hook warns; a link an answer named, read back by a tool
+that only reads, is an alert; a payment, a message or a share is told apart
+by where it goes. A message that names a time, a SQL write with a condition
+on its rows, a folder made under a home and a code runner whose own
+description says it runs in a sandbox are judged by where they act. Where
+InnerWarden Pro runs on the same host, the proxy also asks its model about
+the tool descriptions a server lists. The hook keeps the origin a value had
+in the call when a tool's result gives it back (a path written, a text
+edited, a task stopped), and a REPL result is not tainted by the agent's own
+script.
+
+`innerwarden contain`'s factory jail keeps the person's posture, hides the
+home's credentials by class with `~/.config` read-only, and opens outgoing
+TCP only to the ports the agent declares: 443, the port of a proxy setting
+or a `*_BASE_URL`, OpenClaw's gateway and each `--allow-port N`;
+`--allow-net` opens every port. A verb whose output reader goes away ends
+quietly, while the hook, the MCP proxy and the talk with Codex keep their
+answers. The guard never opens a file of a folder of credentials. Release
+signatures are verified on `curve25519-dalek` 5.1.
+
 ## 1.6.16 - 2026-11-26
 
 Cursor and the Antigravity CLI are screened through their own hooks, and MCP
