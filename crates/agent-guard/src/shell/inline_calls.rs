@@ -7466,7 +7466,7 @@ mod tests {
         assert!(literals_blanked(Lang::Python, "f\"{x}\" + 'y'").is_some_and(|b| b.contains("{x}")));
         assert_eq!(literals_blanked(Lang::Python, "x = 'open"), None);
         // Non-ASCII text in a string is blanked whole.
-        let wide = "s = 'caf\u{e9} \u{2014}'\nrun(s)\n";
+        let wide = "s = 'caf\u{e9} \u{fc}'\nrun(s)\n";
         let blanked = literals_blanked(Lang::Python, wide).expect("told apart");
         assert!(
             blanked.contains("run(s)") && blanked.is_ascii(),
