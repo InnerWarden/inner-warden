@@ -2442,7 +2442,6 @@ static HOOK_ANSWERED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicB
 /// The guard's reason for a refusal, for an agent that reads it in JSON.
 static HOOK_REFUSAL: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
 
-
 /// Keep the reason of a refusal for [`cursor_answer`].
 fn note_refusal(reason: String) {
     if let Ok(mut slot) = HOOK_REFUSAL.lock() {
@@ -2626,7 +2625,10 @@ fn antigravity_unknown_tool(
             "InnerWarden does not read the Antigravity tool {tool}, so it did not screen this call"
         ),
     );
-    if warn_agent(Some(innerwarden_agent_guard::antigravity_hook::AGENT), &line) {
+    if warn_agent(
+        Some(innerwarden_agent_guard::antigravity_hook::AGENT),
+        &line,
+    ) {
         HOOK_ANSWERED.store(true, std::sync::atomic::Ordering::SeqCst);
     }
     std::process::ExitCode::SUCCESS
@@ -3352,23 +3354,22 @@ pub(crate) fn screen_shell(
     // this reading runs with a warning too, the warning said and recorded is
     // the stronger of the two, never the weaker. Only the words and the
     // record change: what refuses is decided above.
-    let (verdict, warned) =
-        if !monitor && !refused && runs_with_a_warning(warned, &verdict) {
-            let stronger = MCP_PENDING.lock().ok().and_then(|mut slot| {
-                let Some(McpPending::Warning { explanation, .. }) = slot.as_ref() else {
-                    return None;
-                };
-                let raised = raised_to_mcp_warning(&verdict, explanation)?;
-                slot.take();
-                Some(raised)
-            });
-            match stronger {
-                Some(raised) => (raised, true),
-                None => (verdict, warned),
-            }
-        } else {
-            (verdict, warned)
-        };
+    let (verdict, warned) = if !monitor && !refused && runs_with_a_warning(warned, &verdict) {
+        let stronger = MCP_PENDING.lock().ok().and_then(|mut slot| {
+            let Some(McpPending::Warning { explanation, .. }) = slot.as_ref() else {
+                return None;
+            };
+            let raised = raised_to_mcp_warning(&verdict, explanation)?;
+            slot.take();
+            Some(raised)
+        });
+        match stronger {
+            Some(raised) => (raised, true),
+            None => (verdict, warned),
+        }
+    } else {
+        (verdict, warned)
+    };
 
     // Record EVERY screened command into the narrative graph (allow AND deny).
     // Persist recommendation and real outcome separately: monitor records a deny
