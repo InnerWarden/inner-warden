@@ -138,11 +138,12 @@ impl Host {
     }
 }
 
-/// The hook's verdict as an agent reads it: 2 refuses, 0 with `ask` asks.
+/// The hook's verdict as an agent reads it: 2 refuses, 0 with a warning ran
+/// a review.
 fn hook_verdict(answer: &HookAnswer) -> &'static str {
     match answer.code {
         Some(2) => "deny",
-        Some(0) if answer.stdout.contains("\"ask\"") => "review",
+        Some(0) if answer.stdout.contains("InnerWarden warning (review") => "review",
         Some(0) => "allow",
         _ => "other",
     }

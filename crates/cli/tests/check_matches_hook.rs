@@ -101,8 +101,11 @@ impl Host {
             .expect("write the payload");
         let out = child.wait_with_output().expect("wait for the hook");
         let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
         match out.status.code() {
             Some(2) => "refuse",
+            // Hermes shows a hook's words in its log: the warning is on stderr.
+            Some(0) if stdout.trim().is_empty() && stderr.contains("InnerWarden warning") => "warn",
             Some(0) if stdout.trim().is_empty() => "allow",
             Some(0) => {
                 let answer: Value = serde_json::from_str(stdout.trim()).expect("JSON answer");
@@ -151,8 +154,8 @@ impl Host {
 /// Lines where the two used to part: a review the hook always refuses (a
 /// download run by a shell, a typo of a popular package, a scheduled task),
 /// a read of a `.env` above the project that only the folder makes a
-/// secret, a bare interpreter Codex would type into, a review that asks or
-/// warns depending on the agent; and lines both always allowed or refused.
+/// secret, a bare interpreter Codex would type into, a review that runs with
+/// a warning for every agent; and lines both always allowed or refused.
 const LINES: &[&str] = &[
     "git status",
     "cargo test --workspace",
@@ -192,9 +195,11 @@ fn check_says_what_the_hook_does() {
     }
     // The set holds every outcome, so the comparison above is not one that
     // a check answering "allow" to everything could pass.
-    for outcome in ["allow", "ask", "warn", "refuse"] {
+    for outcome in ["allow", "warn", "refuse"] {
         assert!(seen.contains(outcome), "no line gave {outcome}: {seen:?}");
     }
+    // No answer leaves an agent waiting for a person.
+    assert!(!seen.contains("ask"), "a line asked: {seen:?}");
     assert!(
         review_refused,
         "a review the hook refuses is the case check used to get wrong"

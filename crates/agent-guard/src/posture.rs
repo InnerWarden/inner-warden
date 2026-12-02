@@ -8,7 +8,13 @@
 //! - [`Posture::Default`] (`default`), the posture of a new install: refuses the
 //!   [high-certainty class](high_certainty_signal) only.
 //! - [`Posture::Strict`] (`strict`), the enforce of every install before it: every
-//!   `deny` refuses, and a `review` asks the person or is refused, by agent.
+//!   `deny` refuses, a `review` of the high-certainty class is refused, and any
+//!   other `review` runs with a warning, as reviews ran before the posture
+//!   existed. A `--block-review` line (what `--strict` wires) refuses every
+//!   review.
+//!
+//! In neither posture is a call put to a person and waited on: an agent nobody
+//! watches would stop there for good.
 //!
 //! The posture is kept in the guard's own folder
 //! (`~/.config/innerwarden/posture`), which an agent cannot write (the file
@@ -35,7 +41,8 @@ pub const POSTURE_FILE: &str = ".config/innerwarden/posture";
 pub enum Posture {
     /// Refuses the high-certainty class only; the rest runs with a warning.
     Default,
-    /// Every `deny` refuses and a `review` asks or refuses, as before.
+    /// Every `deny` refuses; a `review` outside the high-certainty class
+    /// runs with a warning unless the line has `--block-review`.
     Strict,
 }
 
@@ -269,8 +276,15 @@ pub fn warning_line(recommendation: &str, explanation: &str) -> String {
     } else {
         format!(": {explanation}")
     };
+    // A deny runs only under the default posture; a review outside the
+    // high-certainty class runs under either, so its words name no posture.
+    let ran = if recommendation == "review" {
+        "it ran"
+    } else {
+        "ran under the default posture"
+    };
     format!(
-        "InnerWarden warning ({recommendation}, ran under the default posture){why}. \
+        "InnerWarden warning ({recommendation}, {ran}){why}. \
          It is in the record; `innerwarden agents connect --strict` refuses it."
     )
 }
@@ -285,7 +299,11 @@ pub fn refuses_summary(posture: Posture) -> &'static str {
              preloaded from a temp folder and download-and-run; \
              every other deny or review runs with a one-line warning and is recorded"
         }
-        Posture::Strict => "refuses every deny and every review",
+        Posture::Strict => {
+            "refuses every deny and the reviews of the high-certainty class; every other \
+             review runs with a one-line warning and is recorded, and a hook line with \
+             --block-review (which `--strict` wires) refuses every review"
+        }
     }
 }
 
@@ -540,5 +558,9 @@ mod tests {
         assert!(line.contains("ran under the default posture"), "{line}");
         assert!(line.contains("--strict"), "{line}");
         assert!(!line.contains('\n'), "{line}");
+        // A review runs under either posture: its words name none.
+        let review = warning_line("review", "unread content");
+        assert!(review.contains("(review, it ran)"), "{review}");
+        assert!(!review.contains("default posture"), "{review}");
     }
 }

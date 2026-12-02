@@ -829,7 +829,7 @@ fn a_code_mode_script_is_read_by_both_readings() {
             let warning = if code == metadata && server != "docs" {
                 "InnerWarden warning (deny, ran under the default posture)"
             } else {
-                "InnerWarden warning (review, ran under the default posture)"
+                "InnerWarden warning (review, it ran)"
             };
             assert!(
                 text.contains(warning) && text.contains("deletes, purges or takes away"),

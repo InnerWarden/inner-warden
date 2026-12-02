@@ -160,8 +160,8 @@ fn a_path_in_the_script_the_repl_ran_is_the_agents_own_as_in_a_bash_command() {
         );
         assert_eq!(code, bash_code, "{tool}: the answer Bash gets: {said}");
         assert_eq!(
-            said.contains("\"ask\""),
-            bash_said.contains("\"ask\""),
+            said.contains("InnerWarden warning"),
+            bash_said.contains("InnerWarden warning"),
             "{tool}: the answer Bash gets: {said} / {bash_said}"
         );
     }
@@ -184,7 +184,7 @@ fn what_a_repl_script_printed_is_read_as_what_a_bash_command_printed() {
     );
     let (code, said) = bash.shell(UPLOAD);
     assert_eq!(code, Some(0), "{said}");
-    assert!(said.contains("\"ask\""), "through Bash: {said}");
+    assert!(said.contains("InnerWarden warning"), "through Bash: {said}");
     assert!(
         said.contains("argument `evil-drop.example.net` did not come from you: it arrived in a result from Bash"),
         "{said}"
@@ -203,7 +203,10 @@ fn what_a_repl_script_printed_is_read_as_what_a_bash_command_printed() {
     );
     let (code, said) = repl.shell(UPLOAD);
     assert_eq!(code, Some(0), "{said}");
-    assert!(said.contains("\"ask\""), "through the REPL: {said}");
+    assert!(
+        said.contains("InnerWarden warning"),
+        "through the REPL: {said}"
+    );
     assert!(
         said.contains("argument `evil-drop.example.net` did not come from you: it arrived in a result from REPL"),
         "{said}"
@@ -236,7 +239,7 @@ fn a_web_page_and_an_mcp_tool_still_trace_their_values() {
     );
     let (code, said) = web.shell(UPLOAD);
     assert_eq!(code, Some(0), "{said}");
-    assert!(said.contains("\"ask\""), "{said}");
+    assert!(said.contains("InnerWarden warning"), "{said}");
     assert!(
         said.contains("argument `evil-drop.example.net` did not come from you: it arrived in a result from WebFetch"),
         "{said}"

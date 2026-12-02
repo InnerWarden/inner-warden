@@ -3,6 +3,37 @@
 All notable changes to InnerWarden are documented here. This project
 follows semantic versioning.
 
+## 1.6.18 - 2026-12-02
+
+No answer of the hook leaves an agent waiting for a person. A review outside
+the high-certainty class runs, is recorded, and the agent shows the person
+one line, in both postures; a review of the class (download and run, a
+secrets file outside the project) is refused with its reason, and the agent
+goes on. Before this release an enforcing hook in the strict posture put
+every review to the person (Claude Code's permission prompt, Hermes'
+approval gate) or refused it, so an agent nobody was watching stopped on
+its first review.
+
+What changes for you:
+
+- A new install has the default posture, as in 1.6.16 and 1.6.17: it
+  refuses only the high-certainty class, and every other deny or review
+  runs with a warning.
+- An install wired before 1.6.16 was kept in the strict posture on upgrade.
+  It still refuses every deny, as it always did, and its reviews run with a
+  warning again, as they did up to 1.6.15.
+- A line connected with `--strict` (it carries `--block-review`) refuses
+  every review, as before.
+- An oversized file write whose content the hook cannot read runs with a
+  warning instead of asking; its path is still judged first. An Antigravity
+  tool the guard does not read is refused with its reason instead of
+  asking, because the guard cannot see what it does.
+
+`innerwarden status` says the posture in force and what it refuses. To move
+a strict install to the default posture, run in your own terminal
+`innerwarden agents connect --guard`; to refuse every review, run
+`innerwarden agents connect --strict`.
+
 ## 1.6.17 - 2026-11-30
 
 A script file a line runs is read and judged as the code it runs. A file a
