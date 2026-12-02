@@ -3505,4 +3505,37 @@ mod provenance_helpers {
             "a later occurrence"
         );
     }
+
+    /// Which tools only look up what their server holds: a reader, or a
+    /// name that works out an answer, with no word of writing, running or
+    /// acting anywhere in it.
+    #[test]
+    fn a_tool_only_consults_by_its_name_and_class() {
+        for tool in [
+            "get_entries_by_category",
+            "search_entries",
+            "find_incidents",
+            "profile_system",
+            "map_surface_to_entries",
+            "compare_versions",
+        ] {
+            let class = EffectClass::of(tool, None, &[]);
+            assert!(only_consults(tool, class), "{tool}: {class:?}");
+        }
+        for tool in [
+            "write_note",
+            "send_message",
+            "profile_and_update_system",
+            "map_and_write_report",
+            "get_and_transfer_funds",
+            "run_query",
+            "execute_command",
+            "fetch_webpage",
+            "get_password",
+            "create_entry",
+        ] {
+            let class = EffectClass::of(tool, None, &[]);
+            assert!(!only_consults(tool, class), "{tool}: {class:?}");
+        }
+    }
 }
