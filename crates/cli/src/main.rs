@@ -3081,9 +3081,6 @@ pub(crate) struct ShellScreened {
     /// The strict policy refuses it and the default posture let it run:
     /// recorded as `would_block`, and the agent shown a warning.
     pub warned: bool,
-    /// The posture that applied to this call (strict where profiles are in
-    /// force, whatever the file says).
-    pub posture: innerwarden_agent_guard::posture::Posture,
     /// The layer that decided, where per-agent profiles are in force.
     pub layer: Option<graph_io::LayerLabel>,
 }
@@ -3319,7 +3316,6 @@ pub(crate) fn screen_shell(
             verdict,
             blocks: would_block_under_policy,
             warned: false,
-            posture,
             layer: deciding_layer,
         };
         let stricter = match &strictest {
@@ -3415,7 +3411,6 @@ pub(crate) fn screen_shell(
             refused
         },
         warned,
-        posture,
         layer: deciding_layer,
     })
 }
