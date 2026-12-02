@@ -267,7 +267,10 @@ fn no_posture_file_is_the_enforce_of_earlier_versions() {
     assert_eq!(answer.code, Some(0), "{answer:?}");
     let out: Value = serde_json::from_str(answer.stdout.trim()).expect("JSON");
     assert!(out["systemMessage"].is_string(), "{answer:?}");
-    assert!(out.get("hookSpecificOutput").is_none(), "no ask: {answer:?}");
+    assert!(
+        out.get("hookSpecificOutput").is_none(),
+        "no ask: {answer:?}"
+    );
     // The file saying strict is the same.
     host.posture("strict");
     let answer = host.hook(Some("claude-code"), &[], OUTSIDE[0]);

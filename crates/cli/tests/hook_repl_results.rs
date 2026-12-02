@@ -203,7 +203,10 @@ fn what_a_repl_script_printed_is_read_as_what_a_bash_command_printed() {
     );
     let (code, said) = repl.shell(UPLOAD);
     assert_eq!(code, Some(0), "{said}");
-    assert!(said.contains("InnerWarden warning"), "through the REPL: {said}");
+    assert!(
+        said.contains("InnerWarden warning"),
+        "through the REPL: {said}"
+    );
     assert!(
         said.contains("argument `evil-drop.example.net` did not come from you: it arrived in a result from REPL"),
         "{said}"

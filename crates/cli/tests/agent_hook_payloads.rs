@@ -1200,7 +1200,11 @@ fn a_review_runs_with_its_reason_for_every_agent_and_nobody_is_waited_on() {
     // Gemini CLI: the review runs, with the reason in a `systemMessage`.
     let gemini = |command: &str| host.gemini("run_shell_command", json!({"command": command}));
     let line = GEMINI.command(bin(), false, false);
-    warns(gemini_reads, &host.run("bash", &line, &gemini(review)), "gemini review");
+    warns(
+        gemini_reads,
+        &host.run("bash", &line, &gemini(review)),
+        "gemini review",
+    );
     assert_refused_by(
         gemini_reads,
         &host.run("bash", &line, &gemini("rm -rf ~")),
@@ -1349,7 +1353,12 @@ fn a_review_for_an_agent_the_hook_does_not_know_runs_with_the_reason() {
     };
     let line = hook_command_for(bin(), false, false, Some("some-agent"));
     let answer = host.run("/bin/sh", &line, &payload(review));
-    assert_eq!(answer.code, Some(0), "unknown agent review: {}", answer.stderr);
+    assert_eq!(
+        answer.code,
+        Some(0),
+        "unknown agent review: {}",
+        answer.stderr
+    );
     assert!(
         answer.stderr.contains("world-writable permissions"),
         "the warning says why: {}",

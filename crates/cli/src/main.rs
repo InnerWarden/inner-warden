@@ -2592,16 +2592,7 @@ fn antigravity_unknown_tool(
         "recommendation": "review",
         "explanation": explanation,
     });
-    record_shell(
-        buf,
-        rest,
-        &label,
-        &verdict,
-        monitor,
-        !monitor,
-        None,
-        false,
-    );
+    record_shell(buf, rest, &label, &verdict, monitor, !monitor, None, false);
     if monitor {
         eprintln!(
             "InnerWarden hook: {tool} is an Antigravity tool the guard does not read; it was NOT \
