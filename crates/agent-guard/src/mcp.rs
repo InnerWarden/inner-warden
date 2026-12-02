@@ -3534,13 +3534,13 @@ pub fn inspect_listed_description(owner: &str, description: &str) -> Verdict {
 }
 
 /// The most of a tool result or a resource read for orders aimed at the
-/// model ([`inspect_answer_orders`]): the 64 KiB the proxy hands
+/// model ([`inspect_answer_orders`]): the 256 KiB the proxy hands
 /// [`inspect_response`] of an answer (the router's
 /// `MAX_SCANNED_RESULT_BYTES`), held here as well so a caller that hands
 /// more does not make the orders, the de-obfuscation and the base64 decoding
 /// read without a bound. Past it the answer is not read for orders, and the
 /// finding says so.
-pub const MAX_ANSWER_ORDER_BYTES: usize = 64 * 1024;
+pub const MAX_ANSWER_ORDER_BYTES: usize = 256 * 1024;
 
 /// Inspect what a tool or a resource hands back for orders aimed at the
 /// model ([`crate::description_poison::find_in_answer`]), up to

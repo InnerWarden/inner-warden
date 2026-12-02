@@ -878,6 +878,22 @@ fn withhold_unread(
             }
         }
     };
+    // One JSON document past the read is refused whole: cut, it no longer
+    // parses ([`super::router::unread_cut_splits_json`]).
+    if part == "result" {
+        let past = message
+            .get(part)
+            .and_then(|result| super::router::unread_cut_splits_json(&method, result));
+        // The whole answer is held back, not only what was past the read.
+        if let Some((length, _past)) = past {
+            *message = serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": env.id.clone().unwrap_or(Value::Null),
+                "error": {"code": -32603, "message": super::router::unread_json_note(length)},
+            });
+            return Some(length);
+        }
+    }
     let held = message.as_object_mut()?.get_mut(part)?;
     super::router::withhold_unread_tail(&method, held)
 }
@@ -2937,7 +2953,7 @@ mod tests {
     /// well as one.
     #[test]
     fn every_answer_of_a_batch_past_the_scan_is_cut() {
-        let long = "word ".repeat(16 * 1024);
+        let long = "word ".repeat(super::super::router::MAX_SCANNED_RESULT_BYTES / 4);
         let answer = |id: u32| serde_json::json!({"jsonrpc": "2.0", "id": id, "result": {"content": [{"type": "text", "text": long}]}});
         for ids in [vec![9], vec![9, 10]] {
             let mut m = IdRequestMap::new();

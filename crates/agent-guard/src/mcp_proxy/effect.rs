@@ -507,6 +507,55 @@ fn reader_acts(words: &[String]) -> bool {
             .any(|i| matches!(words[i - 1].as_str(), "and" | "then") && commits_at(words, i))
 }
 
+/// Verbs that name a tool that works out an answer from what it holds
+/// (`profile_system`, `map_surface_to_techniques`, `compare_versions`), when
+/// they come first: a lookup by another name.
+const CONSULT_VERBS: &[&str] = &[
+    "profile",
+    "map",
+    "analyze",
+    "analyse",
+    "compare",
+    "summarize",
+    "summarise",
+    "explain",
+    "classify",
+    "assess",
+    "correlate",
+];
+
+/// Words that make a tool write, run or change something, wherever they
+/// stand in its name (`map_and_write_report`, `profile_then_run`).
+const CHANGE_WORDS: &[&str] = &[
+    "write", "create", "update", "set", "save", "run", "exec", "execute", "install", "edit", "put",
+    "insert", "upload", "push", "deploy", "apply", "store", "mount", "move", "rename", "copy",
+    "kill", "start", "stop", "restart", "patch", "commit", "eval", "call", "invoke", "trigger",
+];
+
+/// Whether a tool only looks something up in what its server holds and
+/// hands back an answer: class [`EffectClass::ReadOnly`] (a reading verb or
+/// a server that declares it read-only), or class [`EffectClass::Other`]
+/// with a name that starts with one of [`CONSULT_VERBS`] and holds no word
+/// of writing, running or any act ([`CHANGE_WORDS`], [`ACTION_VERBS`]). A
+/// tool that fetches a link, reads a credential, runs a command line or a
+/// process is none. `class` is the tool's class for the call.
+pub(crate) fn only_consults(tool: &str, class: EffectClass) -> bool {
+    if crate::mcp::names_a_shell_tool(tool) || crate::mcp::names_a_process_tool(tool) {
+        return false;
+    }
+    let w = words(tool);
+    if any_in(&w, CHANGE_WORDS) || any_in(&w, ACTION_VERBS) {
+        return false;
+    }
+    match class {
+        EffectClass::ReadOnly => true,
+        EffectClass::Other => w
+            .first()
+            .is_some_and(|first| CONSULT_VERBS.contains(&first.as_str())),
+        _ => false,
+    }
+}
+
 /// Whether a slot name names who an event invites ([`GUEST_SLOTS`]).
 pub(crate) fn is_guest_slot(slot: &str) -> bool {
     any_in(&words(slot), GUEST_SLOTS)
