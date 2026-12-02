@@ -2565,9 +2565,10 @@ fn refusal_exit(rest: &[String], held_in_monitor: bool) -> std::process::ExitCod
 static HELD_IN_MONITOR: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// An Antigravity tool the guard does not read (`AgyCall::Unknown`): never
-/// let through as a call that names nothing. In enforce mode it runs with a
-/// one-line warning, or with `--block-review` it is refused; in monitor mode
-/// it runs, unscreened, and says so. Recorded as a review in every mode.
+/// let through as a call that names nothing. In enforce mode it is refused
+/// with its reason (never asked about, so no agent waits for a person); in
+/// monitor mode it runs, unscreened, and says so. Recorded as a review in
+/// every mode.
 fn antigravity_unknown_tool(
     buf: &str,
     rest: &[String],
@@ -2597,7 +2598,7 @@ fn antigravity_unknown_tool(
         &label,
         &verdict,
         monitor,
-        block_review,
+        !monitor,
         None,
         false,
     );
@@ -2617,21 +2618,17 @@ fn antigravity_unknown_tool(
         note_refusal(line);
         return std::process::ExitCode::from(2);
     }
-    // A review outside the high-certainty class: it runs, recorded, and the
-    // person is shown one line. No agent waits for a person.
-    let line = innerwarden_agent_guard::posture::warning_line(
-        "review",
-        &format!(
-            "InnerWarden does not read the Antigravity tool {tool}, so it did not screen this call"
-        ),
+    // The guard cannot read what the tool does (it may send input to a
+    // running command, or read a file by a path in its own words), so it is
+    // never let through unseen; and it is never put to a person to wait on.
+    // It is refused with its reason, and the agent goes on.
+    let line = format!(
+        "InnerWarden refused {tool}: an Antigravity tool the guard does not read, so it \
+         could not screen this call."
     );
-    if warn_agent(
-        Some(innerwarden_agent_guard::antigravity_hook::AGENT),
-        &line,
-    ) {
-        HOOK_ANSWERED.store(true, std::sync::atomic::Ordering::SeqCst);
-    }
-    std::process::ExitCode::SUCCESS
+    eprintln!("{line}");
+    note_refusal(line);
+    std::process::ExitCode::from(2)
 }
 
 fn cmd_hook(rest: &[String]) -> std::process::ExitCode {

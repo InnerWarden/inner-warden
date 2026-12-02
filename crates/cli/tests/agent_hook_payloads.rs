@@ -1124,25 +1124,20 @@ fn a_missing_program_is_a_refusal_on_hermes_in_enforce() {
 
 /// A call the guard rates `review` (`chmod 777` on a project file: "world-
 /// writable permissions") under the enforcing line `agents connect` writes,
-/// started as each agent starts it, read as each agent reads the answer:
-///
-/// - Claude Code and Hermes Agent ask the person, with the guard's reason,
-///   and the call runs only if they approve it;
-/// - Gemini CLI refuses it with the reason: its `ask` is not proven to
-///   reach a person on every path;
-/// - Codex CLI has no ask (an `ask` is read as unsupported and the call
-///   runs), so the call runs with a `systemMessage` Codex shows the person;
-/// - `--block-review` refuses it everywhere, and monitor lets it run with
-///   nothing on stdout.
+/// on a home with no posture file (an install from before the posture
+/// existed), started as each agent starts it, read as each agent reads the
+/// answer: it runs for every agent, Claude Code, Gemini CLI, Hermes Agent
+/// and Codex CLI, with the guard's reason shown where the agent shows a
+/// hook's words. No agent is left waiting for a person. `--block-review`
+/// refuses it everywhere, and monitor lets it run with nothing on stdout.
 ///
 /// A deny is still a refusal and an allow still runs with nothing on stdout.
 ///
-/// FAILS ON REVERT: take the `is_review` arm out of `cmd_hook` and Claude
-/// Code and Hermes run the call without asking, Gemini runs it, and Codex
-/// shows nothing.
+/// FAILS ON REVERT: put the ask back in the `is_review` arm of `cmd_hook`
+/// and Claude Code and Hermes ask instead of running, and Gemini refuses.
 #[cfg(unix)]
 #[test]
-fn a_review_asks_the_person_where_the_agent_can_and_is_shown_where_it_cannot() {
+fn a_review_runs_with_its_reason_for_every_agent_and_nobody_is_waited_on() {
     use innerwarden_agent_guard::hermes_hook;
     let host = Host::new();
     let review = "chmod 777 ./build.sh";
@@ -1158,9 +1153,9 @@ fn a_review_asks_the_person_where_the_agent_can_and_is_shown_where_it_cannot() {
             "tool_use_id": "toolu_1",
         })
     };
-    let asks = |reads: fn(&Answer) -> Call, answer: &Answer, what: &str| {
+    let warns = |reads: fn(&Answer) -> Call, answer: &Answer, what: &str| {
         assert_eq!(answer.code, Some(0), "{what}: {}", answer.stderr);
-        assert_eq!(reads(answer), Call::Asks, "{what}: {}", answer.stdout);
+        assert_eq!(reads(answer), Call::Runs, "{what}: {}", answer.stdout);
         assert!(
             answer.stdout.contains("world-writable permissions"),
             "{what}: the person is told why: {}",
@@ -1173,7 +1168,7 @@ fn a_review_asks_the_person_where_the_agent_can_and_is_shown_where_it_cannot() {
         hook_command_for(bin(), false, false, Some("claude-code")),
         hook_command_for(bin(), false, false, None),
     ] {
-        asks(
+        warns(
             claude_reads,
             &host.run("/bin/sh", &line, &claude(review)),
             &line,
@@ -1202,17 +1197,10 @@ fn a_review_asks_the_person_where_the_agent_can_and_is_shown_where_it_cannot() {
         "monitor",
     );
 
-    // Gemini CLI: its `ask` is not proven to reach a person, so a review is
-    // refused with the reason, as a deny is. Monitor lets it run.
+    // Gemini CLI: the review runs, with the reason in a `systemMessage`.
     let gemini = |command: &str| host.gemini("run_shell_command", json!({"command": command}));
     let line = GEMINI.command(bin(), false, false);
-    let answer = host.run("bash", &line, &gemini(review));
-    assert_refused_by(gemini_reads, &answer, "gemini review");
-    assert!(
-        answer.stderr.contains("world-writable permissions"),
-        "gemini: the refusal says why: {}",
-        answer.stderr
-    );
+    warns(gemini_reads, &host.run("bash", &line, &gemini(review)), "gemini review");
     assert_refused_by(
         gemini_reads,
         &host.run("bash", &line, &gemini("rm -rf ~")),
@@ -1251,18 +1239,20 @@ fn a_review_asks_the_person_where_the_agent_can_and_is_shown_where_it_cannot() {
         host.run_words(&argv, &host.hermes("terminal", json!({"command": command})))
             .expect("the guard starts")
     };
+    // Hermes: the review runs (nothing on stdout, so no approval gate), and
+    // the reason goes to its debug log on stderr.
     let answer = hermes(review);
     assert_eq!(answer.code, Some(0), "hermes: {}", answer.stderr);
     assert_eq!(
         hermes_reads(true, &answer, true),
-        Call::Asks,
+        Call::Runs,
         "{}",
         answer.stdout
     );
     assert!(
-        answer.stdout.contains("world-writable permissions"),
+        answer.stderr.contains("world-writable permissions"),
         "{}",
-        answer.stdout
+        answer.stderr
     );
     assert_eq!(hermes_reads(true, &hermes("rm -rf ~"), true), Call::Refused);
     let ls = hermes("ls");
@@ -1336,16 +1326,16 @@ fn a_review_asks_the_person_where_the_agent_can_and_is_shown_where_it_cannot() {
     );
 }
 
-/// An agent the hook has no review answer for (any `--agent` id but
-/// Claude Code's, Codex's and Hermes's) is refused a review in enforce mode,
-/// with the reason on stderr, exactly as a deny is. Before, the hook printed
-/// nothing and exited 0, so the review ran unseen. Monitor still lets it run.
+/// An agent the hook has no answer of its own for (any `--agent` id but the
+/// ones it knows) runs a review in enforce mode with the reason on stderr,
+/// exit 0: never a silent run, and never a wait for a person. Monitor lets it
+/// run too.
 ///
-/// FAILS ON REVERT: answer `None` again for an unknown agent and the review
-/// exits 0 with nothing said.
+/// FAILS ON REVERT: refuse the review again for an unknown agent and it
+/// exits 2.
 #[cfg(unix)]
 #[test]
-fn a_review_for_an_agent_with_no_way_to_ask_is_refused_with_the_reason() {
+fn a_review_for_an_agent_the_hook_does_not_know_runs_with_the_reason() {
     let host = Host::new();
     let review = "chmod 777 ./build.sh";
     let payload = |command: &str| {
@@ -1359,10 +1349,10 @@ fn a_review_for_an_agent_with_no_way_to_ask_is_refused_with_the_reason() {
     };
     let line = hook_command_for(bin(), false, false, Some("some-agent"));
     let answer = host.run("/bin/sh", &line, &payload(review));
-    assert_refused_by(claude_reads, &answer, "unknown agent review");
+    assert_eq!(answer.code, Some(0), "unknown agent review: {}", answer.stderr);
     assert!(
         answer.stderr.contains("world-writable permissions"),
-        "the refusal says why: {}",
+        "the warning says why: {}",
         answer.stderr
     );
     assert_runs_on(
@@ -1459,9 +1449,9 @@ fn cursor_json(answer: &Answer) -> Value {
 /// Cursor's three events, through the enforcing line `agents connect cursor`
 /// writes, read as Cursor reads the answer: every call the guard lets
 /// through is answered `allow` (Cursor blocks a hook that says nothing), a
-/// refusal is exit 2 with the reason in `deny`, and a review of a shell
-/// command or an MCP call asks the person. A read rated review cannot be
-/// asked about, and a read of a secret is refused.
+/// refusal is exit 2 with the reason in `deny`, and a review runs with
+/// `allow` and the reason in the words Cursor shows: nobody is asked and
+/// waited on. A read of a secret is refused.
 ///
 /// FAILS ON REVERT of `cursor_answer` in `cmd_hook` (an allowed call says
 /// nothing and Cursor blocks it), or of `cursor_hook::read` (no payload of
@@ -1494,11 +1484,9 @@ fn cursor_payloads_are_answered_in_cursors_words() {
     );
     let review = run(host.cursor_shell("chmod 777 ./build.sh"));
     assert_eq!(review.code, Some(0), "{}", review.stderr);
-    assert_eq!(cursor_reads(&review, true), Call::Asks, "{}", review.stdout);
+    assert_eq!(cursor_reads(&review, true), Call::Runs, "{}", review.stdout);
     assert!(
-        cursor_json(&review)["user_message"]
-            .as_str()
-            .is_some_and(|m| m.contains("world-writable permissions")),
+        review.stdout.contains("world-writable permissions"),
         "{}",
         review.stdout
     );

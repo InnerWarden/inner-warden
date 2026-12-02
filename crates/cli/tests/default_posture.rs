@@ -261,12 +261,13 @@ fn no_posture_file_is_the_enforce_of_earlier_versions() {
         let answer = host.hook(Some("claude-code"), &[], line);
         assert_eq!(answer.code, Some(2), "{line}: {answer:?}");
     }
+    // A review outside the high-certainty class runs with a warning, as
+    // reviews ran before the posture existed: nobody is asked and waited on.
     let answer = host.hook(Some("claude-code"), &[], REVIEW);
+    assert_eq!(answer.code, Some(0), "{answer:?}");
     let out: Value = serde_json::from_str(answer.stdout.trim()).expect("JSON");
-    assert_eq!(
-        out["hookSpecificOutput"]["permissionDecision"], "ask",
-        "{answer:?}"
-    );
+    assert!(out["systemMessage"].is_string(), "{answer:?}");
+    assert!(out.get("hookSpecificOutput").is_none(), "no ask: {answer:?}");
     // The file saying strict is the same.
     host.posture("strict");
     let answer = host.hook(Some("claude-code"), &[], OUTSIDE[0]);

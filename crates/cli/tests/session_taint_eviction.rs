@@ -110,10 +110,11 @@ impl Host {
     }
 }
 
-/// The upload's answer is an ask that says the host came from a tool result.
+/// The upload's answer runs with a warning that says the host came from a
+/// tool result.
 fn asks_about_the_host(code: Option<i32>, said: &str) -> bool {
     code == Some(0)
-        && said.contains("\"ask\"")
+        && said.contains("InnerWarden warning")
         && said.contains("argument `evil-drop.example.net` did not come from you")
 }
 

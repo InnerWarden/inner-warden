@@ -457,9 +457,9 @@ fn a_large_file_write_is_judged_by_its_path() {
         assert_eq!(code, Some(0), "{tool}: {said}");
         let answer: serde_json::Value =
             serde_json::from_str(out.trim()).unwrap_or_else(|_| panic!("{tool}: {out}"));
-        let decision = &answer["hookSpecificOutput"];
-        assert_eq!(decision["permissionDecision"], "ask", "{tool}: {out}");
-        let reason = decision["permissionDecisionReason"].as_str().unwrap_or("");
+        // It runs with a warning the person is shown: nobody is asked.
+        assert!(answer.get("hookSpecificOutput").is_none(), "{tool}: {out}");
+        let reason = answer["systemMessage"].as_str().unwrap_or("");
         assert!(reason.contains(UNSCREENED), "{tool}: {reason}");
         assert!(reason.contains("proj/src/big.txt"), "{tool}: {reason}");
         assert!(!said.contains("refusing it"), "{tool}: {said}");

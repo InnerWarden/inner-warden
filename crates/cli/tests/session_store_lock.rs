@@ -144,9 +144,10 @@ impl Host {
     }
 }
 
-/// The upload's answer is an ask that says the host came from a tool result.
+/// The upload's answer runs with a warning that says the host came from a
+/// tool result.
 fn asks_about_the_host(code: Option<i32>, said: &str) -> bool {
-    code == Some(0) && said.contains("\"ask\"") && said.contains("did not come from you")
+    code == Some(0) && said.contains("InnerWarden warning") && said.contains("did not come from you")
 }
 
 /// The store's lock, held by this process: exclusive through a file opened

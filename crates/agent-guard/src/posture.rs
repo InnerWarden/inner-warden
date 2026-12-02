@@ -276,8 +276,15 @@ pub fn warning_line(recommendation: &str, explanation: &str) -> String {
     } else {
         format!(": {explanation}")
     };
+    // A deny runs only under the default posture; a review outside the
+    // high-certainty class runs under either, so its words name no posture.
+    let ran = if recommendation == "review" {
+        "it ran"
+    } else {
+        "ran under the default posture"
+    };
     format!(
-        "InnerWarden warning ({recommendation}, ran under the default posture){why}. \
+        "InnerWarden warning ({recommendation}, {ran}){why}. \
          It is in the record; `innerwarden agents connect --strict` refuses it."
     )
 }
@@ -551,5 +558,9 @@ mod tests {
         assert!(line.contains("ran under the default posture"), "{line}");
         assert!(line.contains("--strict"), "{line}");
         assert!(!line.contains('\n'), "{line}");
+        // A review runs under either posture: its words name none.
+        let review = warning_line("review", "unread content");
+        assert!(review.contains("(review, it ran)"), "{review}");
+        assert!(!review.contains("default posture"), "{review}");
     }
 }

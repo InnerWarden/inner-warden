@@ -246,15 +246,15 @@ fn monitor_lets_every_call_run_with_an_allow() {
 
 /// A tool the guard does not read (its browser, a task, a subagent, an MCP
 /// tool, a tool added after the documentation) is never let through as a
-/// call that names nothing: enforce asks the person (`force_ask`),
-/// --block-review refuses it, monitor lets it run. A tool that only looks
+/// call that names nothing: enforce refuses it with its reason (no person is
+/// asked and waited on), --block-review refuses it, monitor lets it run. A tool that only looks
 /// runs, and a screened tool's name in another case is still screened.
 ///
 /// FAILS ON REVERT: hand an unknown tool on with its own name and
 /// arguments (`other => call(other, args)`), and `manage_task` sending
 /// input to a running command is answered `allow`.
 #[test]
-fn a_tool_the_guard_does_not_read_asks_and_is_never_allowed_unseen() {
+fn a_tool_the_guard_does_not_read_is_refused_and_never_allowed_unseen() {
     let host = Host::new();
     let enforce = ANTIGRAVITY.command(bin(), false, false);
     let block = ANTIGRAVITY.command(bin(), true, false);
@@ -273,11 +273,11 @@ fn a_tool_the_guard_does_not_read_asks_and_is_never_allowed_unseen() {
         ("mcp_files_read", json!({"AbsolutePath": key})),
     ] {
         let payload = host.payload(tool, args);
-        let (code, stdout, _) = host.run(&enforce, payload.to_string().as_bytes());
-        assert_eq!(agy_reads(code, &stdout, tool), Call::Asks, "{tool}");
+        let (code, stdout, stderr) = host.run(&enforce, payload.to_string().as_bytes());
+        assert_eq!(agy_reads(code, &stdout, tool), Call::Refused, "{tool}");
         assert!(
-            stdout.contains(tool),
-            "the question names the tool: {stdout}"
+            stderr.contains(tool) || stdout.contains(tool),
+            "the refusal names the tool: {stdout} {stderr}"
         );
         assert_eq!(host.reads(&block, &payload, tool), Call::Refused, "{tool}");
         assert_eq!(host.reads(&monitor, &payload, tool), Call::Runs, "{tool}");
@@ -320,14 +320,14 @@ fn an_unreadable_call_is_refused_with_its_reason() {
     }
 }
 
-/// A review the guard asks about (the line the other agents' suites ask
-/// on) asks the person with `force_ask`, which no earlier "Always Allow"
-/// skips, and says why; with --block-review it is refused.
+/// A review outside the high-certainty class (the line the other agents'
+/// suites use) runs with `allow` and the reason, so nobody is asked and
+/// waited on; with --block-review it is refused.
 ///
-/// FAILS ON REVERT: drop `AskAntigravity` from `review_answer_for`, and the
-/// review is refused instead of asked.
+/// FAILS ON REVERT: put the ask back in the `is_review` arm of `cmd_hook`,
+/// and the review answers `force_ask` instead of running.
 #[test]
-fn a_review_asks_and_block_review_refuses_it() {
+fn a_review_runs_with_its_reason_and_block_review_refuses_it() {
     let host = Host::new();
     let enforce = ANTIGRAVITY.command(bin(), false, false);
     let strict = ANTIGRAVITY.command(bin(), true, false);
@@ -336,9 +336,9 @@ fn a_review_asks_and_block_review_refuses_it() {
         json!({"CommandLine": "chmod 777 ./build.sh"}),
     );
     let (code, stdout, _) = host.run(&enforce, review.to_string().as_bytes());
-    assert_eq!(agy_reads(code, &stdout, "a review"), Call::Asks, "{stdout}");
+    assert_eq!(agy_reads(code, &stdout, "a review"), Call::Runs, "{stdout}");
     let answer: Value = serde_json::from_str(stdout.trim()).unwrap();
-    assert_eq!(answer["decision"], "force_ask");
+    assert_eq!(answer["decision"], "allow");
     assert!(
         answer["reason"]
             .as_str()
