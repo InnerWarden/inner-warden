@@ -954,9 +954,7 @@ fn cmd_check(rest: &[String]) -> std::process::ExitCode {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum HookOutcome {
     Allow,
-    /// It asks the person, and the call runs only if they approve.
-    Ask,
-    /// It lets the call run and shows the person a warning (Codex).
+    /// It lets the call run and shows the person a warning.
     Warn,
     Refuse,
 }
@@ -965,7 +963,6 @@ impl HookOutcome {
     fn word(self) -> &'static str {
         match self {
             HookOutcome::Allow => "allow",
-            HookOutcome::Ask => "ask",
             HookOutcome::Warn => "warn",
             HookOutcome::Refuse => "refuse",
         }
@@ -1015,7 +1012,6 @@ impl CheckedAsHook {
         let agent = agent.unwrap_or("claude-code");
         let does = match self.outcome {
             HookOutcome::Allow => "let it run",
-            HookOutcome::Ask => "ask you first",
             HookOutcome::Warn => "let it run with a warning",
             HookOutcome::Refuse => "refuse it",
         };
@@ -1126,7 +1122,7 @@ fn hook_outcome(
     verdict: &serde_json::Value,
     blocks: bool,
     block_review: bool,
-    agent: Option<&str>,
+    _agent: Option<&str>,
 ) -> (HookOutcome, Option<String>) {
     let deny = is_deny(verdict);
     if blocks {
@@ -1145,26 +1141,22 @@ fn hook_outcome(
     if !is_review(verdict) {
         return (HookOutcome::Allow, None);
     }
-    let shell = Some(innerwarden_agent_guard::cursor_hook::Event::Shell);
-    match review_answer_for(agent, shell) {
-        ReviewAnswer::AskClaudeCode
-        | ReviewAnswer::AskHermes
-        | ReviewAnswer::AskCursor
-        | ReviewAnswer::AskAntigravity => (
-            HookOutcome::Ask,
-            Some("a review runs only if you approve it".to_string()),
-        ),
-        ReviewAnswer::WarnCodex => (
-            HookOutcome::Warn,
-            Some("Codex cannot ask you first, so a review runs and you are shown it".to_string()),
-        ),
-        ReviewAnswer::Refuse => (
+    if innerwarden_agent_guard::posture::verdict_is_high_certainty(verdict) {
+        (
             HookOutcome::Refuse,
             Some(
-                "this agent cannot be relied on to ask you first, so a review is refused"
+                "a review of the high-certainty class is refused with its reason; the agent is never left waiting for a person"
                     .to_string(),
             ),
-        ),
+        )
+    } else {
+        (
+            HookOutcome::Warn,
+            Some(
+                "a review runs and the agent is shown a warning; the agent never waits for a person"
+                    .to_string(),
+            ),
+        )
     }
 }
 
@@ -1172,8 +1164,9 @@ fn hook_outcome(
 /// the tool call as JSON on stdin, extracts the Bash command, runs the guardrail
 /// in-process, and exits per Claude Code's hook contract: exit 2 BLOCKS the tool
 /// call (its stderr is shown to the agent), exit 0 allows it. A `deny` blocks;
-/// a `review` asks the person where the agent can ([`review_answer`]), and
-/// with --block-review it blocks too. No command in the payload (or an
+/// a `review` runs with a warning, or is refused with its reason when it is
+/// of the high-certainty class, and with --block-review every review blocks.
+/// No answer ever leaves the agent waiting for a person. No command in the payload (or an
 /// unparsable payload) allows, so a non-Bash tool call is never wedged.
 /// Extract the shell command from a Claude Code PreToolUse payload (empty when
 /// absent/unparsable). Pure/tested; shared by `hook_verdict` and the notify path.
@@ -1696,10 +1689,9 @@ const LARGE_WRITE_REMEDY: &str =
 /// judged as a call read whole is ([`screen_file_writes`]), so a privileged
 /// file, the guard's own configuration, a credential, or any file of a
 /// revoked agent is refused by name. Only the content goes unread, and that
-/// is never let through quietly: the person is asked where the agent can
-/// ask ([`review_answer`]), and the call is refused where it cannot, or
-/// where the line refuses every review (`--block-review`). Monitor never
-/// blocks, and says the content went unscreened.
+/// is never let through quietly: it runs with a warning the person is shown,
+/// and is refused where the line refuses every review (`--block-review`).
+/// Monitor never blocks, and says the content went unscreened.
 ///
 /// `None`, so the call stays refused as one not read, for any other tool (a
 /// shell line, a patch whose files are named inside its text), for a head
@@ -1758,15 +1750,10 @@ fn large_file_write(
     let command = format!("{tool} {path}");
     let explanation = format!("{command}: {LARGE_CONTENT_UNSCREENED}");
     let block_review = rest.iter().any(|a| a == "--block-review");
-    let answer = review_answer(agent.as_deref());
-    let asks = matches!(
-        answer,
-        ReviewAnswer::AskClaudeCode
-            | ReviewAnswer::AskHermes
-            | ReviewAnswer::AskCursor
-            | ReviewAnswer::AskAntigravity
-    );
-    let refused = block_review || !asks;
+    // The path was screened above; only the content is unread. That is a
+    // review outside the high-certainty class: it runs with a warning, and
+    // only a `--block-review` line refuses it. No agent waits for a person.
+    let refused = block_review;
     let verdict = serde_json::json!({
         "command": command,
         "risk_score": 40,
@@ -1789,20 +1776,16 @@ fn large_file_write(
         return Some(std::process::ExitCode::from(unreadable_exit_code(true)));
     }
     if !refused {
-        if let Some(line) = review_answer_line(answer, &explanation) {
-            println!("{line}");
+        let line = innerwarden_agent_guard::posture::warning_line("review", &explanation);
+        if warn_agent(agent.as_deref(), &line) {
             HOOK_ANSWERED.store(true, std::sync::atomic::Ordering::SeqCst);
-            return Some(std::process::ExitCode::SUCCESS);
         }
+        return Some(std::process::ExitCode::SUCCESS);
     }
-    let said = if block_review {
-        format!(
-            "InnerWarden blocked this file change (recommendation=review): {explanation}; its \
-             hook line has --block-review, which refuses every review."
-        )
-    } else {
-        review_refusal_line(&explanation)
-    };
+    let said = format!(
+        "InnerWarden blocked this file change (recommendation=review): {explanation}; its \
+         hook line has --block-review, which refuses every review."
+    );
     note_refusal(said.clone());
     eprintln!("{said}");
     eprintln!("{LARGE_WRITE_REMEDY}");
@@ -2429,73 +2412,6 @@ fn apply_taint(
     verdict
 }
 
-/// What an enforcing hook does with a `review` that no policy refuses, for
-/// the agent the hook line names.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ReviewAnswer {
-    /// Claude Code: `hookSpecificOutput.permissionDecision: "ask"` on stdout,
-    /// exit 0.
-    AskClaudeCode,
-    /// Hermes Agent (v0.23.1, `agent/shell_hooks.py` `_parse_pre_tool_call`,
-    /// `hermes_cli/plugins.py` `_resolve_block_from_details`,
-    /// `tools/approval.py` `request_tool_approval`): `action: "approve"` on
-    /// stdout goes to its human approval gate, which blocks when no person or
-    /// gateway can answer. It lets the call through when the person set
-    /// Hermes to approve on its own (yolo, `approvals.mode: off`, or
-    /// `approvals.cron_mode` / `single_query_mode` set to approve).
-    AskHermes,
-    /// Codex CLI (0.167.2, `hooks/src/events/pre_tool_use.rs`) has no ask: it
-    /// reads `permissionDecision: "ask"` as unsupported and runs the tool. A
-    /// `systemMessage` on stdout is shown to the person as a warning, so the
-    /// review runs, but not unseen. Refusing every review there would refuse
-    /// ordinary work (a program named by a variable, a value read from a
-    /// file); `--block-review` refuses them for whoever wants that.
-    WarnCodex,
-    /// Cursor, for a shell command or an MCP call: `permission: "ask"` on
-    /// stdout, exit 0 (its hooks documentation, `beforeShellExecution` and
-    /// `beforeMCPExecution`). A read takes allow or deny only, so a review
-    /// of a read is [`ReviewAnswer::Refuse`].
-    AskCursor,
-    /// The Antigravity CLI: `decision: "force_ask"` on stdout (its hooks
-    /// documentation, `PreToolUse`), which asks the person even where an
-    /// earlier "Always Allow" would skip `ask`.
-    AskAntigravity,
-    /// Every other agent: refused, exit 2 with the reason on stderr, as a
-    /// `deny` is. That is Gemini CLI, whose `decision: "ask"` is not proven
-    /// to reach a person: in 0.68.0 (`scheduler/scheduler.ts`,
-    /// `tools/tools.ts`) the forced confirmation runs the tool when the tool
-    /// has no confirmation to show (`getConfirmationDetails` answers false
-    /// without a message bus, and a tool may override it), and its
-    /// non-interactive path was not followed. And it is any agent this table
-    /// does not know: an answer in a shape it may not read would let the
-    /// review run unseen.
-    Refuse,
-}
-
-/// How a review is answered for `agent` (the hook line's `--agent`). A hook
-/// line with no agent is the Claude Code line the guard always wrote.
-fn review_answer(agent: Option<&str>) -> ReviewAnswer {
-    review_answer_for(agent, cursor_event())
-}
-
-/// PURE: [`review_answer`], with the Cursor event the call came on.
-fn review_answer_for(
-    agent: Option<&str>,
-    cursor: Option<innerwarden_agent_guard::cursor_hook::Event>,
-) -> ReviewAnswer {
-    match agent {
-        None | Some("claude-code") => ReviewAnswer::AskClaudeCode,
-        Some(innerwarden_agent_guard::hermes_hook::AGENT) => ReviewAnswer::AskHermes,
-        Some(innerwarden_agent_guard::antigravity_hook::AGENT) => ReviewAnswer::AskAntigravity,
-        Some("codex") => ReviewAnswer::WarnCodex,
-        Some(innerwarden_agent_guard::cursor_hook::AGENT) => match cursor {
-            Some(event) if event.can_ask() => ReviewAnswer::AskCursor,
-            _ => ReviewAnswer::Refuse,
-        },
-        Some(_) => ReviewAnswer::Refuse,
-    }
-}
-
 /// "InnerWarden flagged this call for review", with the guard's reason.
 fn review_flagged(explanation: &str) -> String {
     let explanation = explanation.trim();
@@ -2506,45 +2422,11 @@ fn review_flagged(explanation: &str) -> String {
     }
 }
 
-/// The line the agent reads on stdout for a review, with the guard's reason.
-/// `None` for [`ReviewAnswer::Refuse`], which answers on stderr
-/// ([`review_refusal_line`]). Pure, so each agent's words are tested on
-/// their own.
-fn review_answer_line(answer: ReviewAnswer, explanation: &str) -> Option<String> {
-    let flagged = review_flagged(explanation);
-    let ask = format!("{flagged} It runs only if you approve it.");
-    let json = match answer {
-        ReviewAnswer::AskClaudeCode => serde_json::json!({
-            "hookSpecificOutput": {
-                "hookEventName": "PreToolUse",
-                "permissionDecision": "ask",
-                "permissionDecisionReason": ask,
-            }
-        }),
-        ReviewAnswer::AskHermes => serde_json::json!({
-            "action": "approve",
-            "message": ask,
-        }),
-        ReviewAnswer::WarnCodex => serde_json::json!({
-            "systemMessage": format!(
-                "{flagged} Codex cannot ask you first, so it runs. To refuse reviews \
-                 instead, connect the hook with --block-review."
-            ),
-        }),
-        ReviewAnswer::AskCursor => return Some(innerwarden_agent_guard::cursor_hook::ask(&ask)),
-        ReviewAnswer::AskAntigravity => {
-            return Some(innerwarden_agent_guard::antigravity_hook::ask(&ask))
-        }
-        ReviewAnswer::Refuse => return None,
-    };
-    Some(json.to_string())
-}
-
-/// What the hook writes to stderr when it refuses a review for an agent it
-/// cannot ask the person through ([`ReviewAnswer::Refuse`]).
+/// What the hook writes to stderr when it refuses a review of the
+/// high-certainty class. The agent reads it and goes on; nobody is waited on.
 fn review_refusal_line(explanation: &str) -> String {
     format!(
-        "{} This agent cannot be relied on to ask you first, so InnerWarden refused it.",
+        "{} It is of the class InnerWarden always refuses, so it was refused.",
         review_flagged(explanation)
     )
 }
@@ -2554,19 +2436,12 @@ fn is_review(verdict: &serde_json::Value) -> bool {
     verdict.get("recommendation").and_then(|r| r.as_str()) == Some("review")
 }
 
-/// The Cursor event this hook run is answering, once its payload was read.
-static CURSOR_EVENT: std::sync::OnceLock<innerwarden_agent_guard::cursor_hook::Event> =
-    std::sync::OnceLock::new();
-
 /// Whether this run already wrote its answer to stdout.
 static HOOK_ANSWERED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// The guard's reason for a refusal, for an agent that reads it in JSON.
 static HOOK_REFUSAL: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
 
-fn cursor_event() -> Option<innerwarden_agent_guard::cursor_hook::Event> {
-    CURSOR_EVENT.get().copied()
-}
 
 /// Keep the reason of a refusal for [`cursor_answer`].
 fn note_refusal(reason: String) {
@@ -2691,10 +2566,9 @@ fn refusal_exit(rest: &[String], held_in_monitor: bool) -> std::process::ExitCod
 static HELD_IN_MONITOR: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// An Antigravity tool the guard does not read (`AgyCall::Unknown`): never
-/// let through as a call that names nothing. In enforce mode the person is
-/// asked (`force_ask`, which no earlier "Always Allow" skips), or with
-/// `--block-review` it is refused; in monitor mode it runs, unscreened, and
-/// says so. Recorded as a review in every mode.
+/// let through as a call that names nothing. In enforce mode it runs with a
+/// one-line warning, or with `--block-review` it is refused; in monitor mode
+/// it runs, unscreened, and says so. Recorded as a review in every mode.
 fn antigravity_unknown_tool(
     buf: &str,
     rest: &[String],
@@ -2744,14 +2618,17 @@ fn antigravity_unknown_tool(
         note_refusal(line);
         return std::process::ExitCode::from(2);
     }
-    println!(
-        "{}",
-        innerwarden_agent_guard::antigravity_hook::ask(&format!(
-            "InnerWarden does not read the Antigravity tool {tool}, so it did not screen this \
-             call. Allow it only if you expected it."
-        ))
+    // A review outside the high-certainty class: it runs, recorded, and the
+    // person is shown one line. No agent waits for a person.
+    let line = innerwarden_agent_guard::posture::warning_line(
+        "review",
+        &format!(
+            "InnerWarden does not read the Antigravity tool {tool}, so it did not screen this call"
+        ),
     );
-    HOOK_ANSWERED.store(true, std::sync::atomic::Ordering::SeqCst);
+    if warn_agent(Some(innerwarden_agent_guard::antigravity_hook::AGENT), &line) {
+        HOOK_ANSWERED.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
     std::process::ExitCode::SUCCESS
 }
 
@@ -2876,12 +2753,11 @@ fn cmd_hook_screen(rest: &[String]) -> std::process::ExitCode {
         screen_as_a_tool_call();
     }
     // Cursor sends each event in its own shape: read as the call every other
-    // agent's hook carries, and the event kept for the answer.
+    // agent's hook carries.
     let buf = if agent_flag(rest).as_deref() == Some(innerwarden_agent_guard::cursor_hook::AGENT) {
         use innerwarden_agent_guard::cursor_hook::{self, CursorCall};
         match cursor_hook::read(&buf) {
-            CursorCall::Call(event, call) => {
-                let _ = CURSOR_EVENT.set(event);
+            CursorCall::Call(_event, call) => {
                 if let Some(exit) = cursor_wiring_lost(&buf, rest, monitor) {
                     return exit;
                 }
@@ -3036,10 +2912,11 @@ fn cmd_hook_screen(rest: &[String]) -> std::process::ExitCode {
         // here was an instruction the agent could follow to lift its own block.
         eprintln!("{}", hook_block_remedy(&verdict));
         refusal_exit(rest, held_in_monitor)
-    } else if !monitor && runs_with_a_warning(warned, &verdict, posture) {
-        // The default posture: a refusal outside the high-certainty class,
-        // or a review outside it, runs. It is in the record, and the agent
-        // shows the person one line. No ask and no exit 2.
+    } else if !monitor && runs_with_a_warning(warned, &verdict) {
+        // A refusal the default posture does not hold, or a review outside
+        // the high-certainty class in either posture, runs. It is in the
+        // record, and the agent shows the person one line. No ask and no
+        // exit 2: an agent never waits for a person.
         let rec = verdict
             .get("recommendation")
             .and_then(|r| r.as_str())
@@ -3054,46 +2931,35 @@ fn cmd_hook_screen(rest: &[String]) -> std::process::ExitCode {
         }
         std::process::ExitCode::SUCCESS
     } else if !monitor && is_review(&verdict) {
-        // A review no policy refuses goes to the person where the agent can
-        // ask, is shown to them on Codex, which cannot ask, and is refused
-        // for every other agent. It used to run here without a word to anyone.
+        // A review of the high-certainty class (a download run as code, a
+        // secrets file outside the project): refused with its reason, for
+        // every agent. It is never put to a person and waited on, because an
+        // agent nobody watches would stop there for good; the agent reads
+        // the reason and goes on with something else.
         let expl = verdict
             .get("explanation")
             .and_then(|e| e.as_str())
             .unwrap_or("");
-        match review_answer_line(review_answer(agent_flag(rest).as_deref()), expl) {
-            Some(line) => {
-                println!("{line}");
-                HOOK_ANSWERED.store(true, std::sync::atomic::Ordering::SeqCst);
-                std::process::ExitCode::SUCCESS
-            }
-            None => {
-                note_refusal(review_refusal_line(expl));
-                eprintln!("{}", review_refusal_line(expl));
-                eprintln!("{}", hook_block_remedy(&verdict));
-                std::process::ExitCode::from(2)
-            }
-        }
+        note_refusal(review_refusal_line(expl));
+        eprintln!("{}", review_refusal_line(expl));
+        eprintln!("{}", hook_block_remedy(&verdict));
+        std::process::ExitCode::from(2)
     } else {
         std::process::ExitCode::SUCCESS
     }
 }
 
-/// PURE. Whether the default posture lets a screened call run with a
-/// one-line warning: a refusal it does not hold (`warned`), or a review
-/// outside the high-certainty class. A review that carries a signal of the
-/// class (a download run as code, a secrets file outside the project) goes
-/// on to the strict review: the person is asked or it is refused, as the
-/// strict posture does. The class decides a review exactly as it decides a
-/// deny (`posture::refuses`).
-fn runs_with_a_warning(
-    warned: bool,
-    verdict: &serde_json::Value,
-    posture: innerwarden_agent_guard::posture::Posture,
-) -> bool {
+/// PURE. Whether an enforcing line lets a screened call run with a
+/// one-line warning: a refusal the default posture does not hold
+/// (`warned`), or a review outside the high-certainty class, in either
+/// posture. A review that carries a signal of the class (a download run as
+/// code, a secrets file outside the project) is refused with its reason
+/// instead; it is never put to a person to wait on. A `--block-review`
+/// line refuses every review before this is asked. The class decides a
+/// review exactly as it decides a deny (`posture::refuses`).
+fn runs_with_a_warning(warned: bool, verdict: &serde_json::Value) -> bool {
     warned
         || (is_review(verdict)
-            && posture == innerwarden_agent_guard::posture::Posture::Default
             && !innerwarden_agent_guard::posture::verdict_is_high_certainty(verdict))
 }
 
@@ -3488,7 +3354,7 @@ pub(crate) fn screen_shell(
     // the stronger of the two, never the weaker. Only the words and the
     // record change: what refuses is decided above.
     let (verdict, warned) =
-        if !monitor && !refused && runs_with_a_warning(warned, &verdict, posture) {
+        if !monitor && !refused && runs_with_a_warning(warned, &verdict) {
             let stronger = MCP_PENDING.lock().ok().and_then(|mut slot| {
                 let Some(McpPending::Warning { explanation, .. }) = slot.as_ref() else {
                     return None;
@@ -7014,98 +6880,14 @@ mod tests {
         let ordinary = verdict_in(&read(format!("{repo_s}/src/main.rs")), &home_s);
         assert_eq!(ordinary["recommendation"], "allow", "{ordinary}");
     }
-
-    #[test]
-    fn review_answer_asks_where_the_agent_can_warns_on_codex_and_refuses_elsewhere() {
-        assert_eq!(review_answer(None), ReviewAnswer::AskClaudeCode);
-        assert_eq!(
-            review_answer(Some("claude-code")),
-            ReviewAnswer::AskClaudeCode
-        );
-        assert_eq!(review_answer(Some("hermes")), ReviewAnswer::AskHermes);
-        assert_eq!(review_answer(Some("codex")), ReviewAnswer::WarnCodex);
-        // Gemini's ask is not proven to reach a person, and an agent this
-        // table does not know may not read an answer at all.
-        assert_eq!(review_answer(Some("gemini")), ReviewAnswer::Refuse);
-        assert_eq!(review_answer(Some("openclaw")), ReviewAnswer::Refuse);
-        // Cursor asks for a shell command or an MCP call; a read cannot be
-        // asked about, and a Cursor call of no known event is not either.
-        {
-            use innerwarden_agent_guard::cursor_hook::Event;
-            assert_eq!(
-                review_answer_for(Some("cursor"), Some(Event::Shell)),
-                ReviewAnswer::AskCursor
-            );
-            assert_eq!(
-                review_answer_for(Some("cursor"), Some(Event::Mcp)),
-                ReviewAnswer::AskCursor
-            );
-            assert_eq!(
-                review_answer_for(Some("cursor"), Some(Event::Read)),
-                ReviewAnswer::Refuse
-            );
-            assert_eq!(
-                review_answer_for(Some("cursor"), None),
-                ReviewAnswer::Refuse
-            );
-        }
-        assert_eq!(review_answer(Some("openclaw")), ReviewAnswer::Refuse);
-    }
-
-    #[test]
-    fn review_answer_line_speaks_each_agents_words_with_the_reason() {
-        let read = |answer| -> serde_json::Value {
-            serde_json::from_str(
-                &review_answer_line(answer, "world-writable permissions").expect("a stdout line"),
-            )
-            .unwrap()
-        };
-        let claude = read(ReviewAnswer::AskClaudeCode);
-        let out = &claude["hookSpecificOutput"];
-        assert_eq!(out["hookEventName"], "PreToolUse");
-        assert_eq!(out["permissionDecision"], "ask");
-        assert!(out["permissionDecisionReason"]
-            .as_str()
-            .unwrap()
-            .contains("world-writable permissions"));
-        let hermes = read(ReviewAnswer::AskHermes);
-        assert_eq!(hermes["action"], "approve");
-        assert!(hermes["message"]
-            .as_str()
-            .unwrap()
-            .contains("world-writable"));
-        // Codex: a warning only, never a field it reads as a decision.
-        let codex = read(ReviewAnswer::WarnCodex);
-        assert_eq!(codex.as_object().unwrap().len(), 1, "{codex}");
-        assert!(codex["systemMessage"]
-            .as_str()
-            .unwrap()
-            .contains("world-writable"));
-        // A refusal says nothing on stdout; its reason goes to stderr.
-        assert_eq!(review_answer_line(ReviewAnswer::Refuse, "x"), None);
-        let refusal = review_refusal_line("world-writable permissions");
-        assert!(refusal.contains("world-writable permissions"), "{refusal}");
-        assert!(refusal.contains("refused"), "{refusal}");
-        // One line, so an agent that reads stdout as one JSON object can.
-        for answer in [
-            ReviewAnswer::AskClaudeCode,
-            ReviewAnswer::AskHermes,
-            ReviewAnswer::WarnCodex,
-        ] {
-            assert!(!review_answer_line(answer, "").unwrap().contains('\n'));
-        }
-    }
-
-    /// A review of the high-certainty class is never waved through by the
-    /// default posture: it goes on to the strict review (ask or refuse). Only
-    /// a review outside the class, or a refusal the posture does not hold,
-    /// runs with a warning.
+    /// A review of the high-certainty class is never waved through: it is
+    /// refused with its reason. Only a review outside the class, or a
+    /// refusal the default posture does not hold, runs with a warning.
     ///
     /// FAILS ON REVERT: drop the `verdict_is_high_certainty` check from
     /// `runs_with_a_warning` and the class reviews below run.
     #[test]
     fn a_review_of_the_class_is_not_run_with_a_warning() {
-        use innerwarden_agent_guard::posture::Posture;
         let review = |signal: &str, score: u64| {
             serde_json::json!({
                 "recommendation": "review",
@@ -7119,25 +6901,22 @@ mod tests {
             ("dynamic_code_execution", 20),
             ("fetch_exec_unanalyzable", 25),
         ] {
-            let verdict = review(signal, score);
             assert!(
-                !runs_with_a_warning(false, &verdict, Posture::Default),
-                "{signal} ran with a warning under the default posture"
+                !runs_with_a_warning(false, &review(signal, score)),
+                "{signal} ran with a warning"
             );
-            assert!(!runs_with_a_warning(false, &verdict, Posture::Strict));
         }
-        // Outside the class, a review runs with a warning under guard only.
+        // Outside the class, a review runs with a warning, in either posture:
+        // an agent never waits for a person.
         let plain = review("network_exfil_hint", 15);
-        assert!(runs_with_a_warning(false, &plain, Posture::Default));
-        assert!(!runs_with_a_warning(false, &plain, Posture::Strict));
+        assert!(runs_with_a_warning(false, &plain));
         // A subsumed signal of the class does not decide.
         assert!(runs_with_a_warning(
             false,
-            &review("download_chmod_execute", 0),
-            Posture::Default
+            &review("download_chmod_execute", 0)
         ));
-        // A refusal the posture does not hold runs with a warning either way.
-        assert!(runs_with_a_warning(true, &plain, Posture::Default));
+        // A refusal the default posture does not hold runs with a warning.
+        assert!(runs_with_a_warning(true, &plain));
     }
 
     #[test]
@@ -7778,8 +7557,8 @@ mod check_outcome_tests {
 
     /// What the enforcing hook does with each verdict, per agent, as
     /// `check` reports it: a deny and a review its policy refuses are
-    /// refused for every agent; any other review asks where the agent can
-    /// ask, warns on Codex, and is refused elsewhere.
+    /// refused for every agent; any other review runs with a warning, or is
+    /// refused when it is of the high-certainty class. None asks.
     #[test]
     fn hook_outcome_follows_the_hook() {
         let deny = json!({"recommendation": "deny"});
@@ -7806,14 +7585,31 @@ mod check_outcome_tests {
             let (_, why) = hook_outcome(&review, true, true, agent);
             assert!(why.unwrap().contains("--block-review"));
         }
-        let open_review = |agent| hook_outcome(&review, false, false, agent).0;
-        assert_eq!(open_review(None), HookOutcome::Ask);
-        assert_eq!(open_review(Some("claude-code")), HookOutcome::Ask);
-        assert_eq!(open_review(Some("hermes")), HookOutcome::Ask);
-        assert_eq!(open_review(Some("cursor")), HookOutcome::Ask);
-        assert_eq!(open_review(Some("codex")), HookOutcome::Warn);
-        assert_eq!(open_review(Some("gemini")), HookOutcome::Refuse);
-        assert_eq!(open_review(Some("openclaw")), HookOutcome::Refuse);
+        // A review no policy refuses: it runs with a warning for every agent,
+        // and one of the high-certainty class is refused with its reason.
+        // No agent is ever left waiting for a person.
+        let class_review = json!({
+            "recommendation": "review",
+            "signals": [{"signal": "fetch_exec_unparsed", "score": 25, "detail": "x"}],
+        });
+        for agent in [
+            None,
+            Some("claude-code"),
+            Some("hermes"),
+            Some("cursor"),
+            Some("codex"),
+            Some("gemini"),
+            Some("openclaw"),
+        ] {
+            assert_eq!(
+                hook_outcome(&review, false, false, agent).0,
+                HookOutcome::Warn
+            );
+            assert_eq!(
+                hook_outcome(&class_review, false, false, agent).0,
+                HookOutcome::Refuse
+            );
+        }
     }
 }
 
