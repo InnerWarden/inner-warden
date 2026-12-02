@@ -2856,7 +2856,6 @@ fn cmd_hook_screen(rest: &[String]) -> std::process::ExitCode {
         verdict,
         blocks: would_block_under_policy,
         warned,
-        posture,
         ..
     } = screened;
     if demo {
@@ -4751,7 +4750,7 @@ fn cmd_install(rest: &[String]) -> std::process::ExitCode {
                 } else if posture == innerwarden_agent_guard::posture::Posture::Default {
                     "the high-certainty class (default posture); every other deny or review runs with a warning"
                 } else {
-                    "deny"
+                    "deny, and reviews of the high-certainty class; every other review runs with a warning"
                 }
             );
             // A `--block-review` line refuses more than either posture, so a
