@@ -178,8 +178,10 @@ fn the_default_posture_runs_the_rest_with_one_line_and_records_it() {
         assert_eq!(answer.code, Some(0), "{line}: {answer:?}");
         let out: Value = serde_json::from_str(answer.stdout.trim()).expect("JSON on stdout");
         let message = out["systemMessage"].as_str().expect("a warning");
+        // A deny names the posture it ran under; a review runs under either.
         assert!(
-            message.contains("ran under the default posture"),
+            message.contains("ran under the default posture")
+                || message.contains("(review, it ran)"),
             "{message}"
         );
         assert!(!message.contains('\n'), "one line: {message}");

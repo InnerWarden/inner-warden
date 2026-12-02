@@ -24,9 +24,10 @@ What changes for you:
   warning again, as they did up to 1.6.15.
 - A line connected with `--strict` (it carries `--block-review`) refuses
   every review, as before.
-- An oversized file write whose content the hook cannot read, and an
-  Antigravity tool the guard does not read, run with a warning instead of
-  asking.
+- An oversized file write whose content the hook cannot read runs with a
+  warning instead of asking; its path is still judged first. An Antigravity
+  tool the guard does not read is refused with its reason instead of
+  asking, because the guard cannot see what it does.
 
 `innerwarden status` says the posture in force and what it refuses. To move
 a strict install to the default posture, run in your own terminal

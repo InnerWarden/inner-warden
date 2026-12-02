@@ -358,17 +358,17 @@ fn a_tool_result_past_the_cap_is_recorded_not_refused() {
 /// A file change past the cap is given for a path, and the agent sends the
 /// path before the content: the path is judged as in a call read whole, and
 /// the content the hook did not read never runs quietly. A 2 MiB Write to
-/// an everyday file asks the person (Claude Code), and says why; the same
-/// Write to the guard's own configuration, or to the keys that let a person
-/// in over SSH, is refused by name. An agent that cannot ask, or a line
-/// with `--block-review`, refuses it with the same reason; monitor lets it
-/// run and says so. A relative path is judged from the call's folder, and
+/// an everyday file runs with a warning that says why, for every agent, and
+/// nobody is asked and waited on; the same Write to the guard's own
+/// configuration, or to the keys that let a person in over SSH, is refused
+/// by name. A line with `--block-review` refuses it with the same reason;
+/// monitor lets it run and says so. A relative path is judged from the call's folder, and
 /// every path field in the head is judged. A content sent before the path
 /// the tool writes to leaves nothing to judge: refused as not read, as
 /// before, even with another path field in front of the content.
 ///
 /// FAILS ON REVERT of `large_file_write`: the everyday Write is refused (2)
-/// as a call not read, and nobody is asked.
+/// as a call not read.
 #[test]
 fn a_large_file_write_is_judged_by_its_path() {
     /// A tool's input, for a path.
@@ -541,7 +541,8 @@ fn a_large_file_write_is_judged_by_its_path() {
         assert!(!out.contains("\"ask\""), "{what}: {out}");
     }
 
-    // An everyday file where nobody can be asked: refused, with the reason.
+    // An everyday file: Gemini CLI and Codex CLI run it with the warning too;
+    // `--block-review` refuses it, with the reason.
     let everyday = |home: &std::path::Path| {
         call(
             &home.join("proj"),
@@ -549,16 +550,16 @@ fn a_large_file_write_is_judged_by_its_path() {
             write(&in_home(home, "proj/a.txt")),
         )
     };
-    for flags in [
-        &["--block-review"][..],
-        &["--agent", "gemini"][..],
-        &["--agent", "codex"][..],
-    ] {
+    for flags in [&["--agent", "gemini"][..], &["--agent", "codex"][..]] {
         let (code, out, said) = run(flags, &everyday);
-        assert_eq!(code, Some(2), "{flags:?}: {said}");
-        assert!(said.contains(UNSCREENED), "{flags:?}: {said}");
+        assert_eq!(code, Some(0), "{flags:?}: {said}");
+        assert!(out.contains(UNSCREENED), "{flags:?}: {out}");
         assert!(!out.contains("\"ask\""), "{flags:?}: {out}");
     }
+    let (code, out, said) = run(&["--block-review"], &everyday);
+    assert_eq!(code, Some(2), "--block-review: {said}");
+    assert!(said.contains(UNSCREENED), "--block-review: {said}");
+    assert!(!out.contains("\"ask\""), "--block-review: {out}");
     // Monitor never blocks, and says the content went unscreened.
     let (code, _, said) = run(&["--monitor"], &everyday);
     assert_eq!(code, Some(1), "monitor: {said}");
