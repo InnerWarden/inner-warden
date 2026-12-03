@@ -185,6 +185,12 @@ pub fn block_report(
     if body["mode"] != mode_word(mode) {
         body["proxy_mode"] = json!(mode_word(mode));
     }
+    // What the findings map to (ATLAS, NIST AI RMF, CoSAI owners): a label
+    // an agent that does not read it ignores; left out when none maps.
+    let frameworks = innerwarden_agent_guard::frameworks::Frameworks::of_alerts(&d.verdict.alerts);
+    if !frameworks.is_empty() {
+        body["frameworks"] = json!(frameworks);
+    }
     // What the server sent, not a call: an agent that does not read this
     // field files it as a refused call, with the summary naming the server.
     if from_server {
@@ -491,7 +497,15 @@ mod tests {
         keys.sort_unstable();
         assert_eq!(
             keys,
-            ["agent_name", "command", "kind", "mode", "rule_ids", "tool"]
+            [
+                "agent_name",
+                "command",
+                "frameworks",
+                "kind",
+                "mode",
+                "rule_ids",
+                "tool"
+            ]
         );
         let id = Identity {
             instance_id: Some("7f3a9c1e42b84d0e9a6c5f1b2d3e4a59".into()),
@@ -520,6 +534,24 @@ mod tests {
     ///
     /// FAILS ON REVERT: report every alert (or none) and a forwarded call is
     /// reported as refused (or a refusal is not).
+    /// A refusal reported to the local agent carries what its rule maps to:
+    /// a credential in a call is ATLAS's Unsecured Credentials, with the
+    /// NIST AI RMF subcategories the CoSAI controls give. FAILS ON REVERT of
+    /// the `frameworks` field in `block_report`.
+    #[test]
+    fn a_reported_refusal_carries_what_its_rule_maps_to() {
+        let cred = routed(CRED_CALL);
+        let body =
+            block_report("my proxy", ProxyMode::Guard, &cred, None).expect("refused in guard");
+        assert_eq!(body["frameworks"]["atlas"][0]["id"], "AML.T0055", "{body}");
+        assert!(
+            body["frameworks"]["nist_ai_rmf"]
+                .as_array()
+                .is_some_and(|n| n.iter().any(|s| s == "MEASURE 2.7")),
+            "{body}"
+        );
+    }
+
     #[test]
     fn only_a_refused_call_is_reported_and_without_its_raw_arguments() {
         let cred = routed(CRED_CALL);
@@ -687,6 +719,7 @@ mod tests {
                     category: None,
                     owasp: None,
                     mitre: None,
+                    frameworks: None,
                 }],
             },
             direction: FROM_SERVER,

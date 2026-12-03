@@ -34,6 +34,7 @@
 // Imported by Active Defence. Changing a signature here breaks a separate
 // product that pins this crate by revision, so treat these as published API.
 pub mod detect;
+pub mod frameworks;
 pub mod mcp;
 pub mod mcp_code_mode;
 pub mod mcp_proxy;

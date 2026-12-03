@@ -1551,14 +1551,22 @@ fn mcp_graph_verdict(decision: &ProxyDecision) -> Value {
     asi_ids.sort_unstable();
     asi_ids.dedup();
 
-    json!({
+    let mut verdict = json!({
         "recommendation": recommendation,
         "risk_score": risk_score,
         "explanation": explanation,
         "atr_matches": atr_matches,
         "asi_ids": asi_ids,
         "decided_by": "rules",
-    })
+    });
+    // What the findings map to (ATLAS, NIST AI RMF, CoSAI owners): a label,
+    // left out when none maps to anything.
+    let frameworks =
+        innerwarden_agent_guard::frameworks::Frameworks::of_alerts(&decision.verdict.alerts);
+    if !frameworks.is_empty() {
+        verdict["frameworks"] = json!(frameworks);
+    }
+    verdict
 }
 
 /// Record one command + its verdict/context into the persisted narrative graph.
@@ -4209,6 +4217,7 @@ mod tests {
                 category: Some("tool-poisoning".into()),
                 owasp: Some(vec!["ASI03".into()]),
                 mitre: None,
+                frameworks: None,
             }],
         );
         let review_graph = mcp_graph_verdict(&review);
@@ -4225,6 +4234,7 @@ mod tests {
                 category: None,
                 owasp: None,
                 mitre: None,
+                frameworks: None,
             }],
         );
         assert_eq!(mcp_graph_verdict(&deny)["recommendation"], "deny");
