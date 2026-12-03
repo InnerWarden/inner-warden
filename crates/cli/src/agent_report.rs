@@ -497,7 +497,15 @@ mod tests {
         keys.sort_unstable();
         assert_eq!(
             keys,
-            ["agent_name", "command", "kind", "mode", "rule_ids", "tool"]
+            [
+                "agent_name",
+                "command",
+                "frameworks",
+                "kind",
+                "mode",
+                "rule_ids",
+                "tool"
+            ]
         );
         let id = Identity {
             instance_id: Some("7f3a9c1e42b84d0e9a6c5f1b2d3e4a59".into()),
