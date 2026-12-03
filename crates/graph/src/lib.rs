@@ -949,6 +949,35 @@ impl Graph {
                 attrs.insert("explanation".into(), short(why, 300));
             }
         }
+        // What the verdict's rules map to (a label, never a reason): the ATLAS
+        // techniques and the NIST AI RMF subcategories, each a comma list.
+        if let Some(frameworks) = verdict.get("frameworks") {
+            let list = |key: &str, field: Option<&str>| -> String {
+                frameworks
+                    .get(key)
+                    .and_then(|v| v.as_array())
+                    .map(|items| {
+                        items
+                            .iter()
+                            .filter_map(|item| match field {
+                                Some(field) => item.get(field).and_then(|v| v.as_str()),
+                                None => item.as_str(),
+                            })
+                            .collect::<Vec<_>>()
+                            .join(",")
+                    })
+                    .unwrap_or_default()
+            };
+            for (attr, key, field) in [
+                ("atlas", "atlas", Some("id")),
+                ("nist_ai_rmf", "nist_ai_rmf", None),
+            ] {
+                let joined = list(key, field);
+                if !joined.is_empty() {
+                    attrs.insert(attr.into(), short(&joined, 300));
+                }
+            }
+        }
         // A refused or reviewed command is kept whole beside the short label:
         // the label is for the screen, this is for the person who reviews the
         // decision and for tuning rules. Only when the label had to be cut, so
@@ -1889,6 +1918,30 @@ mod tests {
             ],
             "asi_ids": ["ASI02", "ASI05"]
         })
+    }
+
+    /// A verdict's frameworks block is kept on its node as the ATLAS ids and
+    /// the NIST AI RMF subcategories, each a comma list; a verdict with no
+    /// block keeps neither. FAILS ON REVERT of the `frameworks` read in
+    /// `ingest_verdict_with_origin`.
+    #[test]
+    fn a_verdicts_frameworks_are_kept_on_its_node() {
+        let mut g = Graph::new();
+        let mut verdict = deny();
+        verdict["frameworks"] = json!({
+            "atlas": [{"id": "AML.T0051.001", "name": "LLM Prompt Injection: Indirect"},
+                      {"id": "AML.T0053", "name": "AI Agent Tool Invocation"}],
+            "nist_ai_rmf": ["MAP 3.4", "MEASURE 2.7"],
+        });
+        g.ingest_verdict("s", 0, "call", &verdict);
+        g.ingest_verdict("s", 1, "plain", &deny());
+        let node = |id: &str| g.nodes.iter().find(|n| n.id == id).expect("node");
+        let mapped = node("cmd:s:0");
+        assert_eq!(mapped.attrs["atlas"], "AML.T0051.001,AML.T0053");
+        assert_eq!(mapped.attrs["nist_ai_rmf"], "MAP 3.4,MEASURE 2.7");
+        let plain = node("cmd:s:1");
+        assert!(!plain.attrs.contains_key("atlas"));
+        assert!(!plain.attrs.contains_key("nist_ai_rmf"));
     }
 
     #[test]
