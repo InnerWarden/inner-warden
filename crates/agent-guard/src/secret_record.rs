@@ -816,10 +816,13 @@ mod tests {
     #[test]
     fn only_values_told_from_ordinary_text_are_kept() {
         let values = secret_values(ENV);
-        assert!(values.contains(&"Vq7r!T2p+Lm9xZ".to_string()), "{values:?}");
+        assert!(
+            values.contains(&"Vq7r!T2p+Lm9xZ".to_string()),
+            "the password was not kept"
+        );
         assert!(values.contains(&"postgres://app:Vq7r!T2p+Lm9xZ@db.internal:5432/app".to_string()));
         assert!(values.contains(&"tok_live_9f8e7d6c5b4a3210".to_string()));
-        assert_eq!(values.len(), 3, "{values:?}");
+        assert_eq!(values.len(), 3, "kept {} values, want 3", values.len());
         for out in [
             "production",
             "8080",
@@ -828,7 +831,10 @@ mod tests {
             "https://api.example.com/v1",
             "ops@example.com",
         ] {
-            assert!(!values.contains(&out.to_string()), "{out} kept: {values:?}");
+            assert!(
+                !values.contains(&out.to_string()),
+                "an ordinary value was kept"
+            );
         }
     }
 
