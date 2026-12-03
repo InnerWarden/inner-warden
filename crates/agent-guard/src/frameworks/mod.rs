@@ -41,6 +41,7 @@ const DATA: &str = include_str!("data.json");
 
 #[derive(Debug, Deserialize)]
 pub(crate) struct Table {
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) generator_sha256: String,
     pub(crate) tactics: BTreeMap<String, String>,
     pub(crate) techniques: BTreeMap<String, Technique>,
@@ -398,6 +399,53 @@ impl Frameworks {
                 })
                 .collect(),
         }
+    }
+
+    /// The block for the ATR rules a verdict matched: every rule's
+    /// references, joined.
+    pub fn of_matches(matches: &[crate::rules::AtrMatch]) -> Self {
+        let mut out = Self::default();
+        for m in matches {
+            out.join(Self::of_references(&m.references));
+        }
+        out
+    }
+
+    /// Add what `other` maps to, each part kept once and in order.
+    pub fn join(&mut self, other: Self) {
+        fn union<T: Ord + Clone>(into: &mut Vec<T>, from: Vec<T>) {
+            let mut all: BTreeSet<T> = into.drain(..).collect();
+            all.extend(from);
+            *into = all.into_iter().collect();
+        }
+        for tech in other.atlas {
+            if !self.atlas.iter().any(|t| t.id == tech.id) {
+                self.atlas.push(tech);
+            }
+        }
+        self.atlas.sort_by(|a, b| a.id.cmp(&b.id));
+        union(&mut self.attack, other.attack);
+        union(&mut self.owasp_llm, other.owasp_llm);
+        union(&mut self.owasp_agentic, other.owasp_agentic);
+        union(&mut self.nist_ai_rmf, other.nist_ai_rmf);
+        for control in other.cosai_controls {
+            if !self.cosai_controls.iter().any(|c| c.id == control.id) {
+                self.cosai_controls.push(control);
+            }
+        }
+        self.cosai_controls.sort_by(|a, b| a.id.cmp(&b.id));
+    }
+
+    /// The block for every alert of a verdict, joined: what a recorded or
+    /// reported decision maps to.
+    pub fn of_alerts(alerts: &[crate::mcp::VerdictAlert]) -> Self {
+        let mut out = Self::default();
+        for alert in alerts {
+            if let Some(f) = &alert.frameworks {
+                out.join(f.clone());
+            }
+        }
+        out
     }
 
     /// The block for one of the guard's own rules, from [`BUILTIN`]; `None`

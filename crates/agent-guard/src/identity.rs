@@ -4072,6 +4072,7 @@ mod tests {
             explanation: String::new(),
             atr_matches: Vec::new(),
             asi_ids: Vec::new(),
+            frameworks: Default::default(),
         };
         assert!(hits_hard_layer(&analysis(vec![(
             "download_and_execute",

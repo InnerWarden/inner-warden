@@ -21,6 +21,11 @@ pub struct VerdictAlert {
     pub owasp: Option<Vec<String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub mitre: Option<Vec<String>>,
+    /// What the finding maps to: ATLAS, ATT&CK, OWASP, NIST AI RMF and the
+    /// CoSAI controls with their owners ([`crate::frameworks`]). A label
+    /// only, left out when the rule maps to nothing.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub frameworks: Option<crate::frameworks::Frameworks>,
 }
 
 impl VerdictAlert {
@@ -32,6 +37,7 @@ impl VerdictAlert {
             category: None,
             owasp: None,
             mitre: None,
+            frameworks: crate::frameworks::Frameworks::of_builtin(rule),
         }
     }
 
@@ -64,6 +70,8 @@ impl VerdictAlert {
             category: Some(m.category.clone()),
             owasp: if owasp.is_empty() { None } else { Some(owasp) },
             mitre: if mitre.is_empty() { None } else { Some(mitre) },
+            frameworks: Some(crate::frameworks::Frameworks::of_references(&m.references))
+                .filter(|f| !f.is_empty()),
         }
     }
 }
@@ -3642,6 +3650,11 @@ pub struct CommandAnalysis {
     /// chain" that lets a deny say WHICH agentic threat class it caught.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub asi_ids: Vec<String>,
+    /// What the matched rules map to: ATLAS, ATT&CK, OWASP, NIST AI RMF and
+    /// the CoSAI controls with their owners ([`crate::frameworks`]). A
+    /// label only, left out when no rule maps to anything.
+    #[serde(skip_serializing_if = "crate::frameworks::Frameworks::is_empty")]
+    pub frameworks: crate::frameworks::Frameworks,
 }
 
 /// Observation classes an agent is blocked on even at `review`.
@@ -5984,6 +5997,7 @@ fn analyze_command_as_read(
             explanation: "empty command".into(),
             atr_matches: Vec::new(),
             asi_ids: Vec::new(),
+            frameworks: Default::default(),
         };
     }
 
@@ -7914,6 +7928,7 @@ fn analyze_command_as_read(
         severity: severity.into(),
         signals,
         recommendation: recommendation.into(),
+        frameworks: crate::frameworks::Frameworks::of_matches(&atr_matches),
         explanation,
         atr_matches,
         asi_ids,
@@ -8018,6 +8033,7 @@ mod tests {
                 explanation: String::new(),
                 atr_matches: Vec::new(),
                 asi_ids: Vec::new(),
+                frameworks: Default::default(),
             }
         };
         let line = "grep -rn innerwarden-agent src";
@@ -8105,6 +8121,7 @@ mod tests {
             explanation: String::new(),
             atr_matches: Vec::new(),
             asi_ids: Vec::new(),
+            frameworks: Default::default(),
         }
     }
 
@@ -12211,6 +12228,7 @@ mod tests {
             category: Some("prompt-injection".into()),
             owasp: Some(vec!["LLM01:2025".into()]),
             mitre: None,
+            frameworks: None,
         };
         let json = serde_json::to_string(&alert).unwrap();
         assert!(json.contains("category"));

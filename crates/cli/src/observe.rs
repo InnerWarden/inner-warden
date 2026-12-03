@@ -1756,6 +1756,7 @@ mod tests {
             explanation: "why".into(),
             atr_matches: Vec::new(),
             asi_ids: Vec::new(),
+            frameworks: Default::default(),
         }
     }
 

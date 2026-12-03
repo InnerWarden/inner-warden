@@ -185,6 +185,12 @@ pub fn block_report(
     if body["mode"] != mode_word(mode) {
         body["proxy_mode"] = json!(mode_word(mode));
     }
+    // What the findings map to (ATLAS, NIST AI RMF, CoSAI owners): a label
+    // an agent that does not read it ignores; left out when none maps.
+    let frameworks = innerwarden_agent_guard::frameworks::Frameworks::of_alerts(&d.verdict.alerts);
+    if !frameworks.is_empty() {
+        body["frameworks"] = json!(frameworks);
+    }
     // What the server sent, not a call: an agent that does not read this
     // field files it as a refused call, with the summary naming the server.
     if from_server {
@@ -687,6 +693,7 @@ mod tests {
                     category: None,
                     owasp: None,
                     mitre: None,
+                    frameworks: None,
                 }],
             },
             direction: FROM_SERVER,
