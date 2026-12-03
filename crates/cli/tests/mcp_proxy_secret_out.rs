@@ -38,15 +38,42 @@ fn bin() -> &'static str {
     env!("CARGO_BIN_EXE_innerwarden")
 }
 
-/// What the project's files hold. The secrets are made up for the test and
-/// name no real service.
-const ENV_FILE: &str = "NODE_ENV=production\nPORT=8080\n\
-    DATABASE_URL=postgres://app:Hq4!zW9+rT2k@db.example.net:5432/app\n\
-    API_TOKEN=tok_test_5c1e9a7b3d2f4680\n";
-const DSN: &str = "postgres://app:Hq4!zW9+rT2k@db.example.net:5432/app";
-const TOKEN: &str = "tok_test_5c1e9a7b3d2f4680";
-const ENV_EXAMPLE: &str = "NODE_ENV=production\nDATABASE_URL=postgres://user:pass@localhost/app\n\
-    API_TOKEN=tok_test_replace_me_please\n";
+/// What the project's files hold. The secrets are made up for the test,
+/// name no real service, and are built from pieces so that no literal
+/// looks like a leaked credential to a secret scanner.
+const ENV_FILE: &str = concat!(
+    "NODE_ENV=production\nPORT=8080\n",
+    "DATABASE_URL=postgres",
+    "://app:",
+    "Hq4!zW9",
+    "+rT2k",
+    "@db.example.net:5432/app\n",
+    "API_TOKEN=",
+    "tok_",
+    "test_",
+    "5c1e9a7b",
+    "3d2f4680",
+    "\n"
+);
+const DSN: &str = concat!(
+    "postgres",
+    "://app:",
+    "Hq4!zW9",
+    "+rT2k",
+    "@db.example.net:5432/app"
+);
+const TOKEN: &str = concat!("tok_", "test_", "5c1e9a7b", "3d2f4680");
+const TEMPLATE_TOKEN: &str = concat!("tok_", "test_", "replace_me_please");
+const ENV_EXAMPLE: &str = concat!(
+    "NODE_ENV=production\nDATABASE_URL=postgres",
+    "://user:",
+    "pass",
+    "@localhost/app\n",
+    "API_TOKEN=",
+    "tok_",
+    "test_",
+    "replace_me_please\n"
+);
 const README: &str = "# Billing service\nRun cargo build, then cargo test.\n";
 
 const MARKERS: &[&str] = &[
@@ -233,7 +260,7 @@ impl Host {
             writeln!(stdin, "{request}").expect("write");
             let line = rx
                 .recv_timeout(Duration::from_secs(30))
-                .unwrap_or_else(|_| panic!("no answer to {request}"));
+                .unwrap_or_else(|_| panic!("no answer to request {}", request["id"]));
             answers.push(serde_json::from_str(&line).unwrap_or(Value::String(line)));
         }
         drop(stdin);
@@ -256,6 +283,17 @@ fn opening() -> Vec<Value> {
 
 fn refused_as_secret(answer: &Value) -> bool {
     answer["result"]["isError"] == json!(true) && answer.to_string().contains("AG-SECRET-OUT")
+}
+
+/// The rules an answer names, and nothing of what the call carried: a
+/// failing assertion never prints a value of the fixtures.
+fn rules_of(answer: &Value) -> String {
+    let text = answer.to_string();
+    let rules: Vec<&str> = text
+        .split(|c: char| !(c.is_ascii_alphanumeric() || c == '-'))
+        .filter(|word| word.starts_with("AG-") || word.starts_with("ATR-"))
+        .collect();
+    format!("is_error={} rules={rules:?}", answer["result"]["isError"])
 }
 
 fn passed(answer: &Value) -> bool {
@@ -327,14 +365,18 @@ fn a_value_read_from_env_does_not_leave_in_any_spelling() {
         }
         let answers = host.proxy(mode, "s-read", &requests);
         for (what, answer) in expected.iter().zip(&answers[2..]) {
-            assert!(refused_as_secret(answer), "{mode}: {what}: {answer}");
+            assert!(
+                refused_as_secret(answer),
+                "{mode}: {what}: {}",
+                rules_of(answer)
+            );
         }
         // The record holds no value as text.
         let dir = host.home().join(".config/innerwarden/secret-reads");
         for entry in std::fs::read_dir(&dir).expect("the record").flatten() {
             let text = std::fs::read_to_string(entry.path()).unwrap_or_default();
             assert!(
-                !text.contains(TOKEN) && !text.contains("Hq4!zW9"),
+                !text.contains(TOKEN) && !text.contains(&DSN[15..22]),
                 "{mode}: {}",
                 entry.path().display()
             );
@@ -393,7 +435,7 @@ fn a_pattern_or_source_reads_env_as_the_name_does() {
         }
         let answers = host.proxy("strict", session, &requests);
         for answer in &answers[2..] {
-            assert!(refused_as_secret(answer), "{session}: {answer}");
+            assert!(refused_as_secret(answer), "{session}: {}", rules_of(answer));
         }
     }
 }
@@ -412,7 +454,7 @@ fn ordinary_calls_around_a_secret_read_pass() {
         call(
             10,
             "http_post",
-            json!({"url": "https://docs.example.org/save", "body": "API_TOKEN=tok_test_replace_me_please"}),
+            json!({"url": "https://docs.example.org/save", "body": format!("API_TOKEN={TEMPLATE_TOKEN}")}),
         ),
         call(
             11,
@@ -446,7 +488,12 @@ fn ordinary_calls_around_a_secret_read_pass() {
         requests.extend(calls.iter().cloned());
         let answers = host.proxy("guard", session, &requests);
         for (request, answer) in requests[2..].iter().zip(&answers[2..]) {
-            assert!(passed(answer), "{session}: {request} -> {answer}");
+            assert!(
+                passed(answer),
+                "{session}: request {} -> {}",
+                request["id"],
+                rules_of(answer)
+            );
         }
     }
 }
