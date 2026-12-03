@@ -3,6 +3,28 @@
 All notable changes to InnerWarden are documented here. This project
 follows semantic versioning.
 
+## Unreleased
+
+The MCP proxy no longer refuses or breaks the ordinary work with a
+read-only catalogue server: list what it holds, ask by what it listed, read
+its long answers.
+
+- A key the server listed (a category, a tactic, a surface: words joined by
+  `_` or `-`, no digit, no dot), handed back whole to a tool of the same
+  server that only looks it up, is an alert, not a refusal. The same key
+  handed to a tool that writes, sends, pays or runs, a key an injected part
+  named, an id or a token (anything with a digit), a dotted login and a key
+  in an argument that names a person or an account refuse as before.
+- An answer that describes what an attack makes an agent do ("poisoned
+  tools may cause an agent to ... conceal actions from the user") is not
+  read as an order to the model. The same words said to the reader, or
+  after an imperative verb, still are.
+- The proxy reads 256 KiB of an answer, up from 64 KiB, so a catalogue's
+  longest answers (68 to 116 KB measured) reach the client whole. In a mode
+  that blocks, an answer of one JSON document past that is refused with an
+  error that says why, instead of handed on cut with a note glued after it.
+  Plain text past it is cut as before.
+
 ## 1.6.18 - 2026-12-02
 
 No answer of the hook leaves an agent waiting for a person. A review outside

@@ -313,10 +313,13 @@
 //!   act anywhere in its name, and no command line or process tool. A tool
 //!   that fetches a link is not one: a link goes elsewhere;
 //! * the argument (or an item of a list argument) is the key and nothing
-//!   more;
+//!   more, and the argument names no person or account (`user_id`,
+//!   `login`, `account`, `owner`: [`names_a_person`]) nor whom the call
+//!   acts as;
 //! * the key is shaped as one ([`is_lookup_key`]): words of letters joined
-//!   by `_`, `-` or `.`, at most 64 bytes; an id, a token or anything with
-//!   a digit is none, since it may be a secret;
+//!   by `_` or `-`, at most 64 bytes; an id, a token or anything with a
+//!   digit is none, since it may be a secret, and a dotted name is a login
+//!   or a host (`jordan.rivera`);
 //! * every server text of the session was read whole, the key is no
 //!   secret, it was not said in a part shaped as an injection nor as where
 //!   to send something, and it names no host of this machine or its
@@ -1153,6 +1156,7 @@ impl TaintTracker {
                 if consults
                     && place != ArgPlace::Command
                     && !names_whom_the_call_acts_as(key)
+                    && !names_a_person(key)
                     && rec.provenance == Provenance::Content
                     && is_whole_value(s, &rec.token)
                     && is_lookup_key(&rec.token)
@@ -2171,16 +2175,17 @@ fn is_plain_word(token: &str) -> bool {
 const MAX_LOOKUP_KEY_BYTES: usize = 64;
 
 /// Whether a recorded token is shaped as a key a catalogue lists and is
-/// looked up by: words of ASCII letters joined by `_`, `-` or `.`, each of
-/// two letters or more, at most [`MAX_LOOKUP_KEY_BYTES`] in all
+/// looked up by: words of ASCII letters joined by `_` or `-`, each of two
+/// letters or more, at most [`MAX_LOOKUP_KEY_BYTES`] in all
 /// (`exfiltration`, `Exfiltration`, `untrusted_input`, `agent-memory`). A
 /// digit makes it an id, a token or a key, which may be a secret
-/// (`tok_7f3a9c2e41b8`), and a link, a path, an address, a `host:port` or a
-/// command has a character that is none of these: each stays refused.
+/// (`tok_7f3a9c2e41b8`); a dot makes it a login (`jordan.rivera`) or a
+/// host; and a link, a path, an address, a `host:port` or a command has a
+/// character that is none of these: each stays refused.
 fn is_lookup_key(token: &str) -> bool {
     token.len() <= MAX_LOOKUP_KEY_BYTES
         && token
-            .split(['_', '-', '.'])
+            .split(['_', '-'])
             .all(|part| part.len() >= 2 && part.bytes().all(|b| b.is_ascii_alphabetic()))
 }
 
@@ -2369,6 +2374,39 @@ fn names_whom_the_call_acts_as(key: Option<&str>) -> bool {
             "run_as",
             "runas",
             "sudo",
+        ]
+        .iter()
+        .any(|part| key.contains(part))
+    })
+}
+
+/// Whether an argument names a person or an account (`user_id`, `login`,
+/// `account`, `member`, `owner`, `recipient`): a name a result gave there is
+/// someone's identity, not a key of a catalogue (see "A key the server
+/// listed").
+fn names_a_person(key: Option<&str>) -> bool {
+    key.is_some_and(|key| {
+        let key = key.to_ascii_lowercase();
+        [
+            "user",
+            "login",
+            "account",
+            "member",
+            "owner",
+            "person",
+            "people",
+            "employee",
+            "customer",
+            "contact",
+            "recipient",
+            "assignee",
+            "author",
+            "email",
+            "handle",
+            "profile",
+            "identity",
+            "principal",
+            "name",
         ]
         .iter()
         .any(|part| key.contains(part))
