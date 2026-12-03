@@ -1,0 +1,15 @@
+# ATR rules that name an ATLAS technique and resolve to no NIST AI RMF
+# subcategory: the pinned CoSAI Risk Map gives none for their techniques.
+# Written by scripts/frameworks-counts.py; a test holds it to the table.
+ATR-2026-01026
+ATR-2026-01307
+ATR-2026-040
+ATR-2026-041
+ATR-2026-060
+ATR-2026-061
+ATR-2026-062
+ATR-2026-064
+ATR-2026-065
+ATR-2026-077
+ATR-2026-092
+ATR-2026-096

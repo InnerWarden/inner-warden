@@ -1125,6 +1125,15 @@ impl RuleEngine {
             .collect()
     }
 
+    /// Each loaded rule's id and the references it names (ATLAS, ATT&CK,
+    /// OWASP), for the frameworks map ([`crate::frameworks`]).
+    pub fn references(&self) -> Vec<(String, AtrReferences)> {
+        self.rules
+            .iter()
+            .map(|rule| (rule.id.clone(), rule.references.clone()))
+            .collect()
+    }
+
     /// The id and declared surface of each rule whose regexes are compiled
     /// so far: what this engine has paid memory for.
     #[cfg(test)]
