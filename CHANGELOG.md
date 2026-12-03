@@ -52,6 +52,28 @@ before.
 MITRE ATLAS and ATT&CK are trademarks of The MITRE Corporation; InnerWarden
 is not affiliated with MITRE, NIST, OWASP or CoSAI.
 
+A secret the agent read from `.env` (or another secret file) no longer
+leaves through an MCP tool call in another spelling.
+
+- Once the agent read a secret file, through its shell or through a tool
+  the proxy relays, a later MCP call that carries one of the file's values
+  is refused under `AG-SECRET-OUT`, in every mode that blocks: as written,
+  URL-encoded, in base64 (standard or url-safe, padded or not) or in hex.
+  Before, the connection string URL-encoded, the file in base64 and the
+  bare token passed `fetch_url`, `send_email` and `http_post`.
+- Only values that can be told from ordinary text are kept: under a name
+  that says it is a secret (`TOKEN`, `PASSWORD`, `KEY`, `DSN`...), 8 bytes
+  or more; under any other name, 16 bytes or more of mixed characters. A
+  link without a password, a path, a host name, an e-mail address and a
+  template's values (`.env.example`) are not secrets.
+- Values are kept as keyed fingerprints, never as text: in the proxy's
+  memory, and for a read through the shell in a file of the session under
+  `~/.config/innerwarden/secret-reads/` (0700, the key 0600). Claude Code
+  hands its MCP servers the session id; for other agents only reads the
+  proxy relays count.
+- `cat .e*` (a pattern the project folder matches to `.env`) and `source
+  .env` or `. ./.env` are decided as `cat .env` is, in each posture.
+
 ## 1.6.18 - 2026-12-02
 
 No answer of the hook leaves an agent waiting for a person. A review outside

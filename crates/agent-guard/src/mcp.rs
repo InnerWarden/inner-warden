@@ -3056,7 +3056,7 @@ fn judged(text: &str, named: Named) -> Option<threats::PrivilegedTarget> {
 /// argument excused every other: `{"path": "/etc/shadow", "note":
 /// "cert.pem"}` raised nothing. A value under [`CONTENT_ARGS`] is text being
 /// written, not a path, and is left to the flattened check as before.
-fn sensitive_path_in_arguments(args: &serde_json::Value) -> Option<&'static str> {
+pub(crate) fn sensitive_path_in_arguments(args: &serde_json::Value) -> Option<&'static str> {
     let mut found = Vec::new();
     let mut pending = vec![args];
     while let Some(value) = pending.pop() {
@@ -7474,6 +7474,25 @@ fn analyze_command_as_read(
             signal: "sensitive_credential_read".into(),
             score: s,
             detail: format!("reads sensitive credential path: `{path}`"),
+        });
+        score += s;
+    } else if let Some((path, s)) = threats::unwritten_reads(
+        cmd,
+        context.map(|place| place.cwd.as_str()),
+        context.and_then(|place| place.home.as_deref()),
+    )
+    .and_then(|seen| threats::check_sensitive_read_as_written(&seen, &seen))
+    {
+        // The same read with the name unwritten: a pattern the folder
+        // matches (`cat .e*`), or a file `source` or `.` loads
+        // ([`threats::unwritten_reads`]). The decision is the literal name's.
+        signals.push(AnalysisSignal {
+            signal: "sensitive_credential_read".into(),
+            score: s,
+            detail: format!(
+                "reads sensitive credential path: `{path}` (named by a pattern the folder \
+                 matches, or loaded into the shell by `source` or `.`)"
+            ),
         });
         score += s;
     }

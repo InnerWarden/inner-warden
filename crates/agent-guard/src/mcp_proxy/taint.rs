@@ -647,6 +647,10 @@ pub struct TaintTracker {
     /// What servers said this session, to tell where a call's sensitive
     /// value came from ([`super::effect`]).
     pub(crate) seen: super::effect::SeenText,
+    /// The values read from secret files this session, as keyed hashes
+    /// ([`super::secret_out`]). Not taint either: kept here for the same
+    /// reason as `declared`.
+    pub(crate) secrets: super::secret_out::SecretValues,
     /// Where what the person asked is read from, for each call (see "A
     /// value the person typed"). Off unless the transport turns it on.
     person: PersonSource,
@@ -688,6 +692,13 @@ impl TaintTracker {
             PersonSource::Home => crate::user_prompt::PersonRequest::load(),
             PersonSource::Fixed(request) => Some(request.clone()),
         }
+    }
+
+    /// Read the values the agent read from secret files outside this proxy
+    /// from `source` ([`super::secret_out`]).
+    pub fn with_secret_source(mut self, source: super::secret_out::SecretSource) -> Self {
+        self.secrets = std::mem::take(&mut self.secrets).with_source(source);
+        self
     }
 
     /// Keep this server's tool definitions pinned ([`super::pins`]): a

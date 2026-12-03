@@ -88,6 +88,9 @@ pub mod render;
 // the style of Flatpak. Pure, and the one definition of its bytes for each
 // architecture, so they are built and checked the same on every host.
 pub mod seccomp;
+// The values a session read from secret files, as keyed fingerprints, for
+// the MCP proxy to refuse a call that sends one on.
+pub mod secret_record;
 pub mod session;
 // The files a patch names when it is handed to the patch program on a shell
 // line, so the hook judges them as it judges the patch tool's.

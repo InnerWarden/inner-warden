@@ -17,6 +17,8 @@ pub(crate) use system_dependency::{
 };
 mod program_places;
 use program_places::WordPlace;
+mod secret_globs;
+pub(crate) use secret_globs::unwritten_reads;
 pub(crate) mod resource_limits;
 mod words_after;
 pub(crate) use credential_removal_by_code::interpreter_code_removes_credentials;

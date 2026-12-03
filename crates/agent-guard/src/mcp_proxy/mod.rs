@@ -25,6 +25,7 @@ pub mod jsonrpc;
 pub mod pins;
 pub mod remote;
 pub mod router;
+pub mod secret_out;
 pub(crate) mod structure;
 #[cfg(test)]
 mod structure_corpus;
