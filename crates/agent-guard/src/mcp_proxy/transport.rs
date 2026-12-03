@@ -1632,6 +1632,9 @@ where
         taint = taint.with_pins(pins);
     }
     taint = taint.with_person(person_source_for(cfg.mode));
+    // What the agent read from a secret file through its hook, in every
+    // mode: it only adds refusals (`super::secret_out`).
+    taint = taint.with_secret_source(super::secret_out::SecretSource::Home);
     // Loop breaker for this session (see classify_client_line), on a monotonic
     // clock that starts with the proxy.
     let mut breaker = crate::breaker::Breaker::new(crate::breaker::BreakerConfig::default());

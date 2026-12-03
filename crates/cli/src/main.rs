@@ -2801,6 +2801,15 @@ fn cmd_hook_screen(rest: &[String]) -> std::process::ExitCode {
             hook_identity::current(agent_flag(rest).as_deref(), payload_session.as_deref());
         let key = hook_identity::behaviour_key(identity.as_ref(), payload_session.as_deref());
         session_store::record_call_result(key.as_deref(), &tool, &call, &result);
+        // A call that read a secret file: what its result carries is kept,
+        // as fingerprints, for the MCP proxy of the same session to refuse a
+        // call that sends one on (`secret_record`).
+        innerwarden_agent_guard::secret_record::record_tool_result(
+            payload_session.as_deref(),
+            hook_cwd(&buf).as_deref(),
+            &call,
+            &result,
+        );
         return std::process::ExitCode::SUCCESS;
     }
 
