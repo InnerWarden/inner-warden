@@ -1,21 +1,21 @@
 {
   "schema": "innerwarden.dashboard.bundle.v1",
-  "source_digest": "sha256:14ad32aec07854f119e327f460ace14885466af930fb61a511e338ed985519ce",
+  "source_digest": "sha256:13e32570357c8a715a1eb41c74821b7cf52681cc1bed8ef43fa70afd5160ac7c",
   "entrypoint": "index.html",
   "assets": [
-    {
-      "path": "assets/index-CONtdy8N.js",
-      "sha256": "sha256:b2e0dabc39a04642bf2e374dbb1623c38dac33a865d610d2d05fb01b9b4ecb06",
-      "size": 663090
-    },
     {
       "path": "assets/index-Cb09iJZ4.css",
       "sha256": "sha256:ddf711e0fa1c76fb7ca144e105429dc496bca0bbc5d94133d5442c34abd1ea73",
       "size": 60796
     },
     {
+      "path": "assets/index-CuGv642_.js",
+      "sha256": "sha256:4a3609b158c78329481dfbce0a4e2ce2469cd4724b2efdf9525e8762a743351e",
+      "size": 663522
+    },
+    {
       "path": "index.html",
-      "sha256": "sha256:39368cd573bf0976e5f0d29fbf76a8dcc882b4d881483fc7331ae600f0f64bf0",
+      "sha256": "sha256:ad8740250eed9a1c5c870c9140296409f3d3c5826785704b5f9b8e6a4b56d1eb",
       "size": 543
     }
   ]

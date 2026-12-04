@@ -77,6 +77,20 @@ describe("navScrollLeft brings the open tab into view by moving the row", () => 
   });
 });
 
+describe("navScrollLeft keeps the open tab clear of the edge fade", () => {
+  it("brings a tab past the right edge a fade's width inside it", () => {
+    // Agents on a 320 px phone: 183 px into a 187 px row, 69 px wide.
+    expect(navScrollLeft(0, 187, 183, 69, 32)).toBe(97);
+  });
+  it("brings a tab before the left edge a fade's width inside it, never below zero", () => {
+    expect(navScrollLeft(200, 187, 100, 80, 32)).toBe(68);
+    expect(navScrollLeft(200, 187, 20, 80, 32)).toBe(0);
+  });
+  it("leaves a tab already clear of both fades where it is", () => {
+    expect(navScrollLeft(0, 187, 40, 80, 32)).toBe(0);
+  });
+});
+
 describe("navFade marks the edge that hides tabs", () => {
   it("fades nothing when the row shows every tab, within a pixel of rounding", () => {
     expect(navFade(0, 900, 900)).toBeUndefined();

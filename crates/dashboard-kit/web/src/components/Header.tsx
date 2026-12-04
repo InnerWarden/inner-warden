@@ -35,13 +35,18 @@ export function closesMenu(key: string): boolean {
 /**
  * PURE. Where a one-row nav scrolls to so its open tab is in full view: left
  * as it is when the tab already is, else just far enough. `tabLeft` is the
- * tab's offset from the row's start.
+ * tab's offset from the row's start. `edge` keeps the tab that far inside
+ * each edge, clear of the fade (`navFade`); the browser clamps a scroll past
+ * the row's end, where no fade is drawn.
  */
-export function navScrollLeft(scrollLeft: number, rowWidth: number, tabLeft: number, tabWidth: number): number {
-  if (tabLeft < scrollLeft) return Math.max(0, tabLeft);
-  if (tabLeft + tabWidth > scrollLeft + rowWidth) return tabLeft + tabWidth - rowWidth;
+export function navScrollLeft(scrollLeft: number, rowWidth: number, tabLeft: number, tabWidth: number, edge = 0): number {
+  if (tabLeft - edge < scrollLeft) return Math.max(0, tabLeft - edge);
+  if (tabLeft + tabWidth + edge > scrollLeft + rowWidth) return tabLeft + tabWidth + edge - rowWidth;
   return scrollLeft;
 }
+
+/** The width of the nav's edge fade, in pixels: the 2rem of `navFade`. */
+const NAV_FADE_PX = 32;
 
 /**
  * PURE. The fade at an edge of a one-row nav that says more tabs sit past
@@ -121,26 +126,30 @@ export function Header<Route extends string>({
   const [navMask, setNavMask] = useState<string | undefined>(undefined);
 
   // The one-row nav scrolls inside itself on a phone: the open tab is brought
-  // into view by moving the row, never the page.
-  useEffect(() => {
-    const row = navRow.current;
-    const open = row?.querySelector<HTMLElement>('[aria-current="page"]');
-    if (row && open) row.scrollLeft = navScrollLeft(row.scrollLeft, row.clientWidth, open.offsetLeft - row.offsetLeft, open.offsetWidth);
-  }, [activeRoute]);
-
-  // A scrolled row hides tabs past its edges, so the edge that hides some
-  // fades out; without it a phone shows two tabs and no hint of the rest.
-  // Inline, so the shared stylesheet carries no class for it.
+  // into view by moving the row, never the page. A scrolled row hides tabs
+  // past its edges, so the edge that hides some fades out; without it a
+  // phone shows two tabs and no hint of the rest. The fade is inline, so the
+  // shared stylesheet carries no class for it. Both run again when the row
+  // changes size: a stylesheet or a font that lands after the first render
+  // is what makes the row scroll at all.
   useEffect(() => {
     const row = navRow.current;
     if (!row) return;
     const measure = () => setNavMask(navFade(row.scrollLeft, row.clientWidth, row.scrollWidth));
-    measure();
+    const reveal = () => {
+      const open = row.querySelector<HTMLElement>('[aria-current="page"]');
+      if (open) row.scrollLeft = navScrollLeft(row.scrollLeft, row.clientWidth, open.offsetLeft - row.offsetLeft, open.offsetWidth, NAV_FADE_PX);
+      measure();
+    };
+    reveal();
+    const observer = typeof ResizeObserver === "undefined" ? undefined : new ResizeObserver(reveal);
+    observer?.observe(row);
     row.addEventListener("scroll", measure, { passive: true });
-    window.addEventListener("resize", measure);
+    window.addEventListener("resize", reveal);
     return () => {
+      observer?.disconnect();
       row.removeEventListener("scroll", measure);
-      window.removeEventListener("resize", measure);
+      window.removeEventListener("resize", reveal);
     };
   }, [activeRoute, navigation.length]);
 

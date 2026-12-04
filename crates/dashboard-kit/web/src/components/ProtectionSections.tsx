@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import type { Plan } from "../plan-of";
 
 /**
@@ -71,6 +71,18 @@ export function openingSection(sections: readonly ProtectionSection[], asked: st
   return sections.find((section) => section === asked) ?? sections.find((section) => section === needing) ?? sections[0];
 }
 
+/**
+ * PURE. The part to show once what needs the reader is known. The part
+ * statuses come from reports read after the first render, so the opening
+ * choice cannot wait for them: until the reader picks a part (by a click,
+ * an address that names one, back or forward), a part that needs them opens
+ * when it becomes known. A part they picked stays.
+ */
+export function followNeeding(picked: boolean, chosen: ProtectionSection, sections: readonly ProtectionSection[], needing?: ProtectionSection): ProtectionSection {
+  if (picked || needing === undefined || !sections.includes(needing)) return chosen;
+  return needing;
+}
+
 function fromLocation(sections: readonly ProtectionSection[], needing?: ProtectionSection): ProtectionSection {
   return openingSection(sections, new URLSearchParams(globalThis.location?.search ?? "").get("section"), needing);
 }
@@ -83,11 +95,24 @@ function fromLocation(sections: readonly ProtectionSection[], needing?: Protecti
 export function useProtectionSection(plan: Plan, needing?: ProtectionSection): [ProtectionSection, (next: ProtectionSection) => void, ProtectionSection[]] {
   const sections = sectionsFor(plan);
   const [chosen, setChosen] = useState<ProtectionSection>(() => fromLocation(sections, needing));
+  // Read once: an address that names a part at the visit is the reader's pick.
+  const picked = useRef<boolean | null>(null);
+  if (picked.current === null) picked.current = new URLSearchParams(globalThis.location?.search ?? "").get("section") !== null;
+  const choose = (next: ProtectionSection) => {
+    picked.current = true;
+    setChosen(next);
+  };
   const current = sections.includes(chosen) ? chosen : sections[0];
   // Back, forward and the guided tour move between parts by the address.
   const key = sections.join(",");
   useEffect(() => {
-    const restore = () => setChosen(fromLocation(key.split(",") as ProtectionSection[]));
+    setChosen((was) => followNeeding(picked.current === true, was, key.split(",") as ProtectionSection[], needing));
+  }, [needing, key]);
+  useEffect(() => {
+    const restore = () => {
+      picked.current = true;
+      setChosen(fromLocation(key.split(",") as ProtectionSection[]));
+    };
     globalThis.addEventListener?.("popstate", restore);
     return () => globalThis.removeEventListener?.("popstate", restore);
   }, [key]);
@@ -111,7 +136,7 @@ export function useProtectionSection(plan: Plan, needing?: ProtectionSection): [
     },
     [],
   );
-  return [current, setChosen, sections];
+  return [current, choose, sections];
 }
 
 /** The glyph of each part, drawn on its card. */

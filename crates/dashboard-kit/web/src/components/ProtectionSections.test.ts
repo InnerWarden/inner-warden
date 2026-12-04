@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { SECTION_COPY, sectionStyle, sectionsFor } from "./ProtectionSections";
+import { followNeeding, SECTION_COPY, sectionStyle, sectionsFor } from "./ProtectionSections";
 
 describe("the parts of the Protection screen", () => {
   /**
@@ -34,5 +34,27 @@ describe("the parts of the Protection screen", () => {
     expect(css).not.toContain('[data-protection-tab="guards"] > [data-control-limits-slot]');
     expect(css).not.toContain('[data-protection-tab="guards"] > [data-agent-kernel-slot]');
     expect(css).toContain('[data-protection-tab="agents"] > [data-section]:not([data-section="agents"]){display:none}');
+  });
+});
+
+/**
+ * Community's Protection opened on Agent screening while Rules and settings
+ * said "Nobody is told": the rules report arrives after the first render, so
+ * a choice made at mount never saw it.
+ *
+ * FAILS ON REVERT: without it the part that needs the reader stays behind a
+ * card they did not pick, however soon its report lands.
+ */
+describe("followNeeding opens the part that needs the reader once it is known", () => {
+  const community = sectionsFor("community");
+  it("moves to the part that needs the reader while they have not picked one", () => {
+    expect(followNeeding(false, "agents", community, "rules")).toBe("rules");
+  });
+  it("keeps the part the reader picked", () => {
+    expect(followNeeding(true, "agents", community, "rules")).toBe("agents");
+  });
+  it("stays when nothing needs the reader, or the part is not on this plan", () => {
+    expect(followNeeding(false, "agents", community, undefined)).toBe("agents");
+    expect(followNeeding(false, "agents", community, "guards")).toBe("agents");
   });
 });

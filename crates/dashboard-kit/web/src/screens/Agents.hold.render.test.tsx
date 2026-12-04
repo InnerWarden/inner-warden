@@ -91,6 +91,9 @@ describe("a held or stopped agent says so on its row", () => {
     expect(html).toContain("Held by a person");
     expect(html).toContain(HELD_WORDS);
     expect(html).not.toContain("text-emerald-800");
+    // The row read "Blocking risky actions, last seen 2m ago" in green under the stop.
+    expect(html).not.toContain("Blocking risky actions");
+    expect(html).not.toContain("last seen");
     const chip = html.indexOf('data-agent-hold="held"');
     const identity = html.indexOf('data-kit-identity=""');
     expect(chip).toBeGreaterThan(-1);
