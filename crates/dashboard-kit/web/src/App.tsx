@@ -24,6 +24,7 @@ import { TokenIntelligence } from "./screens/TokenIntelligence";
 import { EMPTY_BODY } from "./components/classes";
 import { PlanNotice } from "./components/PlanNotice";
 import { bootstrapRefreshMs, editionLabelFor, hidePlan, planStep, RENEWED_SHOW_MS, type PlanStep } from "./plan";
+import { hostOsOf, planLabel, setHostOsOf, setPlanOf } from "./plan-of";
 
 /**
  * The routes this repository builds. A contributed screen widens the type but
@@ -246,7 +247,7 @@ function routeFromLocation(extraScreens: readonly ScreenModule[]): ShellRoute {
 const SCREEN_PARAMS = [
   "q", "outcome", "severity", "status", "mode", "authority", "capability", "scope_kind",
   "scope", "window", "cursor", "case", "decision", "session", "verdict", "action", "lane",
-  "reason", "hide", "lens",
+  "reason", "hide", "lens", "about",
 ] as const;
 
 const ACTIVITY_PARAM_LIMIT = 256;
@@ -665,9 +666,15 @@ export function App({
     metaStatus,
   );
   const editionLabel = editionLabelFor(
-    edition === "enterprise" ? "Enterprise" : edition === "community" ? "Community" : "Dashboard",
+    edition === "enterprise" ? planLabel(bootstrap?.plan ?? "pro") : edition === "community" ? "Community" : "Dashboard",
     plan.view,
   );
+  // Every part that only Pro gives reads the plan from here (`ProOnly`).
+  const hostPlan = edition === "enterprise" ? bootstrap?.plan ?? "pro" : "community";
+  useEffect(() => setPlanOf(hostPlan), [hostPlan]);
+  // Pro is offered only where it installs (`offersPro`): the host says its system.
+  const hostOs = hostOsOf(bootstrap?.platform.os);
+  useEffect(() => setHostOsOf(hostOs), [hostOs]);
   const version = bootstrap?.product_version ?? (edition === "community" ? meta?.version : undefined);
   const community = edition === "community" ? communityScreens : undefined;
   const navigation = deriveShellNavigation(bootstrap, edition, contributed, community?.screens);

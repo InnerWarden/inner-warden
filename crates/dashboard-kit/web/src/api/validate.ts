@@ -381,6 +381,7 @@ export function parseDashboardBootstrap(value: unknown): DashboardBootstrap {
     ...(access === undefined ? {} : { dashboard_access: access }),
     ...(auditTrail === undefined ? {} : { audit_trail_view: auditTrail }),
     ...(plan === undefined ? {} : { plan_notice: plan }),
+    ...(item.plan === "community" || item.plan === "pro" ? { plan: item.plan } : {}),
     schema_version: DASHBOARD_SCHEMA_VERSION, generated_at: text(item.generated_at, "bootstrap.generated_at"),
     edition: oneOf(item.edition, ["community", "enterprise"] as const, "bootstrap.edition"), product_version: text(item.product_version, "bootstrap.product_version"),
     community_contract: versionRef(item.community_contract, "bootstrap.community_contract"),

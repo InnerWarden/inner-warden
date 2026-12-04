@@ -158,6 +158,8 @@ export type DashboardBootstrap = {
   schema_version: typeof DASHBOARD_SCHEMA_VERSION;
   generated_at: string;
   edition: "community" | "enterprise";
+  /** The plan this host runs (one layout for both); absent from a Pro host older than the field. */
+  plan?: "community" | "pro";
   product_version: string;
   community_contract: VersionRef;
   assurance_matrix: VersionRef | null;

@@ -9,6 +9,9 @@ import { gridColumnsClass, gridSpanClass, joinClasses } from "./cardGrid";
 import { TechnicalOnly } from "./TechnicalDetail";
 import { Bar, Swatch, type Part } from "./viz";
 import { LEAD } from "./classes";
+import { openInDashboard, proHref } from "./ProOnly";
+import { WardenMark } from "./WardenMark";
+import { offersProNow, planNow } from "../plan-of";
 
 /**
  * What happened to each command or message, as a colour with a job:
@@ -161,7 +164,7 @@ export function lanesIntro(cards: readonly LaneCard[], everyCardLeads: boolean):
 }
 
 export function LaneCards({
-  cards,
+  cards: allCards,
   edition,
   onOpenLane,
   onOpenCase,
@@ -206,6 +209,11 @@ export function LaneCards({
   // The promise is about EVERY card, so it is made only when every card keeps
   // it: a card with no source, or with nowhere to open, has no link, and the
   // sentence above it must not say it has one.
+  // Read, not subscribed: the screen draws again with each host answer.
+  const plan = planNow();
+  // A Community host off Linux has no server lane to offer (Pro installs on
+  // Linux only): its grid holds the lanes it has, with no empty card.
+  const cards = plan === "community" && !offersProNow() ? allCards.filter((card) => card.lane !== "server_attacks") : allCards;
   const everyCardLeads = cards.length > 0 && cards.every(
     (card) => card.state === "available" && laneLink(card.lane, edition, onOpenLane !== undefined) !== "none",
   );
@@ -219,7 +227,9 @@ export function LaneCards({
       </p>
       {beforeCards === undefined || beforeCards === null ? null : <div className="mt-5">{beforeCards}</div>}
       <div className={joinClasses("mt-5 grid gap-4", gridColumnsClass("trio", cards.length), align === "start" && "items-start")}>
-        {cards.map((card, index) => (
+        {cards.map((card, index) => plan === "community" && card.lane === "server_attacks" ? (
+          <ProLaneCard key={card.lane} spanClass={gridSpanClass("trio", index, cards.length)} />
+        ) : (
           <LaneCardView
             key={card.lane}
             card={card}
@@ -238,6 +248,63 @@ export function LaneCards({
     </section>
   );
 }
+
+/**
+ * The server lane on a Community host that can run Pro (a Linux host,
+ * `offersPro`): the lane's place in the grid, filled by what Pro watches
+ * there, as an offer that uses the whole card, under the Warden's mark. Off
+ * Linux the lane is not drawn at all (`LaneCards`).
+ */
+function ProLaneCard({ spanClass }: { spanClass: string }) {
+  const copy = LANE_COPY.server_attacks;
+  return (
+    <article
+      data-lane-card="server_attacks"
+      data-pro-card=""
+      data-pro-line="server"
+      className={joinClasses(
+        "relative flex min-w-0 flex-col overflow-hidden rounded-2xl border border-violet-900/40 bg-gradient-to-br from-slate-950 via-slate-900 to-violet-950 p-5 text-white shadow-sm",
+        spanClass,
+      )}
+    >
+      <div className="pointer-events-none absolute -right-10 -top-12 h-40 w-40 rounded-full bg-violet-500/25 blur-3xl" aria-hidden="true" />
+      <div className="relative flex items-start justify-between gap-3">
+        <div className="min-w-0">
+          <p className="text-[11px] font-semibold uppercase tracking-[0.16em] text-violet-300">InnerWarden Pro</p>
+          <h2 className="mt-1 text-base font-semibold text-white">{copy.name}</h2>
+        </div>
+        <WardenMark className="h-11 w-11 shrink-0 drop-shadow-[0_0_18px_rgba(167,139,250,0.45)]" />
+      </div>
+      <p className="relative mt-2 text-sm leading-6 text-slate-300">Your agents are screened. Pro also watches the server they run on.</p>
+      <ul className="relative mt-4 space-y-2 text-sm leading-5 text-slate-100">
+        {PRO_LANE_POINTS.map((point) => (
+          <li key={point} className="flex gap-2">
+            <span className="mt-0.5 flex h-4 w-4 shrink-0 items-center justify-center rounded-full bg-violet-500/30 text-[10px] font-bold text-violet-200" aria-hidden="true">✓</span>
+            <span className="min-w-0">{point}</span>
+          </li>
+        ))}
+      </ul>
+      <div className="relative mt-auto flex flex-wrap items-center gap-x-3 gap-y-2 pt-5">
+        <a
+          href={proHref("server")}
+          onClick={openInDashboard}
+          data-pro-link=""
+          className="inline-flex min-h-9 items-center rounded-lg bg-white px-3.5 text-sm font-semibold text-slate-950 shadow-sm hover:bg-violet-50"
+        >
+          What Pro adds<span className="ml-1" aria-hidden="true">→</span>
+        </a>
+        <span className="text-xs text-slate-400">Starts by watching; you decide when it blocks.</span>
+      </div>
+    </article>
+  );
+}
+
+/** What the offer in the server lane lists: what Pro does there, each a fact of the paid host. */
+export const PRO_LANE_POINTS = [
+  "Password guessing and known-bad addresses, blocked",
+  "A honeypot that records what an attacker types",
+  "What the kernel caught, and each attack as a case",
+] as const;
 
 function LaneCardView({
   card,

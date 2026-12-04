@@ -1,4 +1,9 @@
 import { Children, type ReactNode } from "react";
+import { ProtectionTabs, SectionHeading, useProtectionSection } from "../components/ProtectionSections";
+import { ProLine } from "../components/ProOnly";
+import { ProtectionMore } from "../components/ProtectionMore";
+import { LastStepPanel } from "../components/LastStepPanel";
+import { usePlan } from "../plan-of";
 import type {
   AgentLayerReport,
   CapabilityStatus,
@@ -1088,6 +1093,21 @@ export const CODE_UNBROKEN_MAX = 32;
 
 // ────────────────────────────────── screen ───────────────────────────────────
 
+/**
+ * PURE. The state each part's card can say from what this screen already
+ * read: whether a host guard needs the reader, in the verdict's own words. Nothing for a
+ * part whose reading lives in another layer, and nothing while refreshing.
+ */
+export function partStatus(plan: string, pills: readonly ControlPill[], current: boolean, layers: number): Partial<Record<"guards", { words: string; attention?: boolean }>> {
+  if (plan === "community" || !current || layers === 0) return {};
+  const needing = pills.filter((pill) => needsOperator(pill.disposition)).length;
+  if (needing > 0) return { guards: { words: `${needing} ${needing === 1 ? "needs" : "need"} you`, attention: true } };
+  // Not a "working" count: the ring counts a control containing but not
+  // proven as working and the verdict's sentence does not, so a count here
+  // would agree with one and contradict the other.
+  return { guards: { words: "Nothing needs you" } };
+}
+
 export function Posture({
   bootstrap,
   posture,
@@ -1129,15 +1149,21 @@ export function Posture({
   // around a single sentence read as a second verdict. Amber gap cards keep
   // their own layout.
   const compactGaps = operatorGaps.length === 0 && unconfirmed.length > 0;
+  const plan = usePlan();
+  const [section, setSection, sections] = useProtectionSection(plan);
 
   return (
-    <div className="space-y-6">
+    <div className="space-y-6" data-protection-tab={section}>
       <div className="flex flex-wrap items-start justify-between gap-3">
         <div>
-          <p className={EYEBROW_CYAN_WIDE}>Protection posture</p>
-          <h2 className="mt-1 text-xl font-semibold tracking-tight text-slate-950">Host controls</h2>
+          <p className={EYEBROW_CYAN_WIDE}>Protection</p>
+          {/* The screen's title, whatever part is open: "Host controls" here
+              read as the title of the Rules or the Sensors part too. */}
+          <h2 className="mt-1 text-xl font-semibold tracking-tight text-slate-950">{plan === "community" ? "What protects your AI agents" : "How this server is protected"}</h2>
           <p className="mt-1 max-w-3xl text-sm leading-6 text-slate-600">
-            What is enforcing, what is watching, and where the gaps are.
+            {plan === "community"
+              ? "How each agent's commands are judged, and the rules and settings behind that."
+              : "What the kernel stops, how your agents are screened, the rules, what the sensor watches and what it all costs. One part at a time."}
           </p>
         </div>
         {/* With a verdict the button sits beside it (`PostureHero`); with no
@@ -1145,20 +1171,37 @@ export function Posture({
         {onCheckNow && posture.layers.length === 0 ? <CheckNowButton onCheckNow={onCheckNow} /> : null}
       </div>
 
-      {posture.layers.length > 0 ? (
-        <section data-tour="posture" aria-labelledby="posture-verdict-title" className="overflow-hidden rounded-2xl border border-slate-200 bg-white shadow-sm">
+      <ProtectionTabs sections={sections} value={section} onChange={setSection} status={partStatus(plan, pills, current, posture.layers.length)} />
+      <SectionHeading section={section} />
+
+      {plan === "community" ? (
+        <>
+          <ProLine about="host-controls">
+            Pro adds the host controls: kernel guards that stop an agent's command even when its hook is bypassed (Execution Gate, Secret Read Guard, DNS Guard, network, files and signals), each proven on this machine.
+          </ProLine>
+          {/* The landmark the Footprint card is placed after, with nothing in it. */}
+          <section aria-labelledby="posture-gaps-title" hidden><h2 id="posture-gaps-title">Coverage gaps</h2></section>
+        </>
+      ) : null}
+
+      {plan === "community" ? null : posture.layers.length > 0 ? (
+        // The host controls' verdict is the Host guards part's own summary,
+        // not the screen's: above the parts it read as the page.
+        <section data-section="guards" data-tour="posture" aria-labelledby="posture-verdict-title" className="overflow-hidden rounded-2xl border border-slate-200 bg-white shadow-sm">
           <PostureHero pills={pills} current={current} posture={posture} onCheckNow={onCheckNow}>
             {postureHeadline(pills, posture.summary)}
           </PostureHero>
         </section>
       ) : (
-        <p className="rounded-lg border border-slate-200 bg-slate-50 px-4 py-3 text-sm leading-6 text-slate-600">
+        <p data-section="guards" className="rounded-lg border border-slate-200 bg-slate-50 px-4 py-3 text-sm leading-6 text-slate-600">
           No host controls reported in this snapshot.
         </p>
       )}
 
-      <section aria-labelledby="posture-controls-title">
+      {plan === "community" ? null : (<>
+      <section data-section="guards" aria-labelledby="posture-controls-title">
         <h3 id="posture-controls-title" className="sr-only">Control details</h3>
+        {posture.layers.length > 0 && current ? <LastStepPanel layers={posture.layers} labelOf={(layer) => controlName(layer).name} /> : null}
         {posture.layers.length > 0 ? (
           <>
             {/* The five stages once, over the column every row's ladder sits
@@ -1197,7 +1240,7 @@ export function Posture({
         </TechnicalOnly>
       </section>
 
-      <section aria-labelledby="posture-gaps-title" className={compactGaps ? "sm:flex sm:items-baseline sm:gap-4" : undefined}>
+      <section data-section="guards" aria-labelledby="posture-gaps-title" className={compactGaps ? "sm:flex sm:items-baseline sm:gap-4" : undefined}>
         <div className={compactGaps ? "mb-1 shrink-0 sm:mb-0" : "mb-2"}>
           <h2 id="posture-gaps-title" className={`${compactGaps ? "text-base" : "text-lg"} font-semibold tracking-tight text-slate-950`}>Coverage gaps</h2>
         </div>
@@ -1225,13 +1268,20 @@ export function Posture({
         ) : null}
       </section>
 
+      </>)}
+
       {/* Below the host controls, and outside them. A producer that sends
           neither renders everything above and nothing here, unchanged. Side
           by side on a wide screen, each holding its own figure. */}
+      <div data-section="rules">
+        <ProtectionMore />
+      </div>
+
       <AgentBand>
         {posture.local_model ? <LocalModelSection report={posture.local_model} /> : null}
         {posture.agent_layer ? <AgentLayerSection report={posture.agent_layer} commands={posture.agent_commands} /> : null}
       </AgentBand>
+
     </div>
   );
 }
@@ -1249,7 +1299,7 @@ function AgentBand({ children }: { children: ReactNode }) {
   // and the two end together. The technical view adds the screening's
   // record to one of them, and a grid row stretched the other to its height:
   // 757 px of empty card on the challenge box.
-  return <div data-agent-band={technical ? "stacked" : "paired"} className={sections.length > 1 ? `grid gap-4 ${technical ? "" : "lg:grid-cols-2"}` : undefined}>{sections}</div>;
+  return <div data-section="agents" data-agent-band={technical ? "stacked" : "paired"} className={sections.length > 1 ? `grid gap-4 ${technical ? "" : "lg:grid-cols-2"}` : undefined}>{sections}</div>;
 }
 
 /** The chrome both agent-side sections share, so the separation from the host

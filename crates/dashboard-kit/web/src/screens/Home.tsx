@@ -1,4 +1,5 @@
 import { useEffect, useState, type ReactNode } from "react";
+import { SetupNudge } from "../components/SetupNudge";
 import { headline, type Headline } from "../components/HeadlineAnswer";
 import { TechnicalOnly, useTechnicalDetail } from "../components/TechnicalDetail";
 import {
@@ -484,6 +485,8 @@ function LanesOverview({
     <div className="min-w-0 space-y-6 sm:space-y-8" aria-busy={fetching}>
       {reconnecting && <ReconnectingNotice />}
       {absentFromTour.length > 0 ? <span hidden {...{ [TOUR_ABSENT_ATTRIBUTE]: absentFromTour.join(" ") }} /> : null}
+
+      <SetupNudge />
 
       <LaneCards
         cards={cardsWithWaitingFloor(laneCards, waitingCount(overview.waiting))}
@@ -1051,24 +1054,32 @@ export function RecentActivity({ items, edition, onOpen, onOpenCase }: {
       {items.length === 0 ? (
         <div className="rounded-xl border border-slate-200 bg-white p-5 text-sm text-slate-600">No recent decisions are available yet.</div>
       ) : (
-        // From `sm` up the list is ONE grid and every row borrows its columns
-        // (subgrid), so the first column is as wide as the widest chip in the
-        // list, on one line, in whatever font the reader's system has, and the
-        // commands start at the same x in every row. A fixed width could only
-        // be right for the font it was measured in. On a phone each row keeps
-        // its own two columns and the chip wraps inside the first.
-        <ul className="overflow-hidden rounded-xl border border-slate-200 bg-white shadow-sm sm:grid sm:grid-cols-[max-content_minmax(0,1fr)_auto]">
+        // A table from `sm` up: ONE grid whose rows borrow its columns
+        // (subgrid), under a header that names each column, so the verdicts,
+        // the commands, how each was decided and when all line up down the
+        // list, in whatever font the reader's system has. The first and third
+        // columns are as wide as their widest chip; a fixed width could only
+        // be right for the font it was measured in. On a phone each row is a
+        // small card: the verdict and when on top, the command, then how.
+        <div className="overflow-hidden rounded-xl border border-slate-200 bg-white shadow-sm">
+        <ul data-activity-table="" className="sm:grid sm:grid-cols-[max-content_minmax(0,1fr)_max-content_minmax(5.5rem,auto)]">
+          <li aria-hidden="true" className="hidden border-b border-slate-200 bg-slate-50 text-[11px] font-semibold uppercase tracking-wide text-slate-500 sm:col-span-4 sm:grid sm:grid-cols-subgrid sm:gap-x-4 sm:px-4 sm:py-2">
+            <span>Verdict</span>
+            <span>What the agent tried</span>
+            <span>How it was decided</span>
+            <span className="text-right">When</span>
+          </li>
           {items.map((item, index) => {
             const recommendation = item.recommendation ?? "unknown";
             const link = decisionEntryLink(item.case_id, edition, onOpenCase !== undefined);
             const body = <RecentActivityEntry item={item} clickable={link.kind !== "none"} />;
             return (
-              <li key={item.id ?? `${item.session}-${item.command}-${index}`} className="border-b border-slate-100 last:border-0 sm:col-span-3 sm:grid sm:grid-cols-subgrid">
+              <li key={item.id ?? `${item.session}-${item.command}-${index}`} className="border-b border-slate-100 last:border-0 sm:col-span-4 sm:grid sm:grid-cols-subgrid">
                 {link.kind === "none" ? (
                   // No case to open: plain text, no hover, no affordance. A row
                   // that looks clickable and lands nowhere is worse than one
                   // that says it is a record.
-                  <div className="grid w-full min-w-0 grid-cols-[7rem_minmax(0,1fr)] items-start gap-x-3 gap-y-2 px-3 py-3 text-left sm:col-span-3 sm:grid-cols-subgrid sm:px-4">
+                  <div className={ACTIVITY_ROW}>
                     {body}
                   </div>
                 ) : (
@@ -1079,7 +1090,7 @@ export function RecentActivity({ items, edition, onOpen, onOpenCase }: {
                         ? onOpenCase?.(link.caseId)
                         : onOpen({ id: item.id, session: item.session, verdict: recommendation, action: item.command })
                     }
-                    className="group grid w-full min-w-0 grid-cols-[7rem_minmax(0,1fr)] items-start gap-x-3 gap-y-2 px-3 py-3 text-left transition-colors hover:bg-slate-50 focus-visible:-outline-offset-2 sm:col-span-3 sm:grid-cols-subgrid sm:px-4"
+                    className={`group ${ACTIVITY_ROW} transition-colors hover:bg-slate-50 focus-visible:-outline-offset-2`}
                     aria-label={
                       link.kind === "case"
                         ? `Open the case for ${item.command}`
@@ -1093,10 +1104,19 @@ export function RecentActivity({ items, edition, onOpen, onOpenCase }: {
             );
           })}
         </ul>
+        </div>
       )}
     </section>
   );
 }
+
+/**
+ * One row of Recent activity: on a phone a small card (verdict and when on
+ * the first line, the command under them, how it was decided last); from
+ * `sm` up the four cells of the table's row, centred on the row's line.
+ */
+const ACTIVITY_ROW =
+  "grid w-full min-w-0 grid-cols-[minmax(0,1fr)_auto] items-start gap-x-3 gap-y-1.5 px-3 py-3 text-left sm:col-span-4 sm:grid-cols-subgrid sm:items-center sm:gap-x-4 sm:px-4 sm:py-2.5";
 
 /**
  * The program the kernel refused to start during this decision, when the host
@@ -1160,44 +1180,43 @@ function RecentActivityEntry({ item, clickable }: { item: DecisionSummary; click
   const when = item.recorded_at_ms == null || !Number.isFinite(item.recorded_at_ms) ? undefined : item.recorded_at_ms;
   const sessionLabel = item.session === "local" ? "Local session" : item.session;
   const stopped = kernelStopped(item);
+  const categories = item.categories.slice(0, 2).map(humanizeToken);
   return (
     <>
-      {stopped === undefined ? (
-        <Verdict rec={recommendation} reviewLabel={REVIEW_VERDICT_CHIP} contained />
-      ) : (
-        // One final outcome for the row. The verdict before it is in the
-        // line under the command, never a green pill beside a refusal.
-        // The kernel stopping it is the outcome palette's light accent, the
-        // colour its lane bar and its case draw it in: never rose, which is a
-        // bad thing that happened.
-        <span
-          data-final-outcome="kernel_stopped"
-          className="inline-flex max-w-full shrink-0 self-start justify-self-start items-center gap-1.5 whitespace-normal rounded-lg border border-cyan-200 bg-cyan-50 px-2.5 py-0.5 text-xs font-semibold leading-5 text-cyan-900 sm:whitespace-nowrap"
-        >
-          <span className="h-1.5 w-1.5 shrink-0 rounded-full" style={{ background: TONE_HEX[outcomeTone("kernel_stopped").tone] }} aria-hidden="true" />
-          {KERNEL_STOPPED_OUTCOME}
-        </span>
-      )}
-      <div className="min-w-0 flex-1">
-        <code className="block truncate text-sm font-medium text-slate-900">{item.command}</code>
-        <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
-          <DecidedBy by={item.decided_by} />
-          {stopped === undefined ? <Outcome value={item.outcome ?? "unknown"} /> : null}
-          {item.categories.slice(0, 2).map((category) => (
-            <span key={category} className="max-w-full truncate rounded-full bg-slate-100 px-2 py-0.5 text-[11px] font-medium text-slate-600">
-              {humanizeToken(category)}
-            </span>
-          ))}
-        </div>
-        {stopped === undefined ? null : (
-          <p className="mt-1.5 break-words text-xs leading-5 text-slate-700 [overflow-wrap:anywhere]">{kernelStoppedDetail(item, stopped)}</p>
+      <div className="col-start-1 row-start-1 min-w-0 sm:col-start-auto sm:row-start-auto">
+        {stopped === undefined ? (
+          <Verdict rec={recommendation} reviewLabel={REVIEW_VERDICT_CHIP} contained />
+        ) : (
+          // One final outcome for the row. The verdict before it is in the
+          // line under the command, never a green pill beside a refusal.
+          // The kernel stopping it is the outcome palette's light accent, the
+          // colour its lane bar and its case draw it in: never rose, which is a
+          // bad thing that happened.
+          <span
+            data-final-outcome="kernel_stopped"
+            className="inline-flex max-w-full shrink-0 self-start justify-self-start items-center gap-1.5 whitespace-normal rounded-lg border border-cyan-200 bg-cyan-50 px-2.5 py-0.5 text-xs font-semibold leading-5 text-cyan-900 sm:whitespace-nowrap"
+          >
+            <span className="h-1.5 w-1.5 shrink-0 rounded-full" style={{ background: TONE_HEX[outcomeTone("kernel_stopped").tone] }} aria-hidden="true" />
+            {KERNEL_STOPPED_OUTCOME}
+          </span>
         )}
       </div>
-      <div className="col-span-2 flex min-w-0 items-center justify-between gap-3 text-xs text-slate-500 sm:col-span-1 sm:block sm:max-w-28 sm:shrink-0 sm:text-right">
-        {when !== undefined && <div className="shrink-0"><When at={when} relative /></div>}
-        <div className="min-w-0 flex-1 truncate sm:mt-1 sm:max-w-28" title={sessionLabel}>{sessionLabel}</div>
+      <div className="col-span-2 min-w-0 sm:col-span-1">
+        <code className="block truncate text-sm font-medium text-slate-900" title={item.command}>{item.command}</code>
+        {categories.length === 0 ? null : <p className="mt-0.5 truncate text-xs text-slate-500">{categories.join(" · ")}</p>}
+        {stopped === undefined ? null : (
+          <p className="mt-1 break-words text-xs leading-5 text-slate-700 [overflow-wrap:anywhere]">{kernelStoppedDetail(item, stopped)}</p>
+        )}
+      </div>
+      <div className="col-span-2 flex min-w-0 flex-wrap items-center gap-1.5 sm:col-span-1">
+        <DecidedBy by={item.decided_by} />
+        {stopped === undefined ? <Outcome value={item.outcome ?? "unknown"} /> : null}
+      </div>
+      <div className="col-start-2 row-start-1 min-w-0 text-right text-xs text-slate-500 sm:col-start-auto sm:row-start-auto">
+        {when !== undefined && <div className="whitespace-nowrap font-medium text-slate-600"><When at={when} relative /></div>}
+        <div className="truncate sm:max-w-40" title={sessionLabel}>{sessionLabel}</div>
         {clickable && (
-          <span className="mt-2 hidden font-semibold text-cyan-700 opacity-0 transition-opacity group-hover:opacity-100 group-focus-visible:opacity-100 sm:inline-block">Open →</span>
+          <span className="hidden font-semibold text-cyan-700 opacity-0 transition-opacity group-hover:opacity-100 group-focus-visible:opacity-100 sm:inline-block">Open →</span>
         )}
       </div>
     </>

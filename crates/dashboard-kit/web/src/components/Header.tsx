@@ -2,6 +2,8 @@ import { useEffect, useRef, useState, type ReactNode } from "react";
 import { TechnicalDetailToggle, useTechnicalDetail } from "./TechnicalDetail";
 import logo from "../assets/logo.svg";
 import { TITLE_SM } from "./classes";
+import { useOffersPro } from "../plan-of";
+import { openInDashboard, proHref } from "./ProOnly";
 
 /**
  * Where the tour's button goes: the header's own slot, inside the small-screen
@@ -75,6 +77,7 @@ export function Header<Route extends string>({
   // button, so the header is one row over the nav instead of three: at 320
   // px it took 175 of 640 px before the page began.
   const [menuOpen, setMenuOpen] = useState(false);
+  const offersPro = useOffersPro();
   const [technical] = useTechnicalDetail();
   const menuButton = useRef<HTMLButtonElement>(null);
   const menuPanel = useRef<HTMLDivElement>(null);
@@ -129,6 +132,21 @@ export function Header<Route extends string>({
             {version ? <span className="hidden text-[11px] font-medium text-slate-500 min-[400px]:inline" title={`v${version}`}>v{technical ? version : shortVersion(version)}</span> : null}
           </div>
         </button>
+
+        {/* A Community host's one standing offer: beside its plan's name, the
+            page that says what Pro adds to these screens. Below 400 px it
+            would cost the header a row; there each "Pro" line links to it. Only
+            on a Linux host, where Pro installs (`offersPro`). */}
+        {offersPro ? (
+          <a
+            href={proHref()}
+            onClick={openInDashboard}
+            data-get-pro=""
+            className="hidden items-center rounded-full border border-violet-200 bg-violet-50 px-2.5 py-1 text-xs font-semibold text-violet-800 hover:border-violet-300 hover:bg-violet-100 min-[400px]:inline-flex"
+          >
+            Get Pro
+          </a>
+        ) : null}
 
         {navigation.length > 0 ? (
           <nav
@@ -192,9 +210,19 @@ export function Header<Route extends string>({
             {account === undefined ? null : (
               <p data-header-account className="text-xs font-medium text-slate-700 [overflow-wrap:anywhere] min-[400px]:hidden">{account}</p>
             )}
+            {/* What to do next and where to get help, one click from any
+                screen (`?view=setup`, a contributed screen with no tab). */}
+            <a href="?view=setup" onClick={openInDashboard} data-header-setup="" className="text-xs font-semibold text-slate-600 hover:text-slate-950">
+              Setup &amp; help
+            </a>
             <TechnicalDetailToggle label={technicalLabel} />
           </div>
-          {status}
+          {/* Who is signed in opens their account: password, codes, sessions. */}
+          {account === undefined ? status : (
+            <a href="?view=account" onClick={openInDashboard} data-header-account-link="" title="Your account: password, codes and sessions" className="rounded-full hover:opacity-80">
+              {status}
+            </a>
+          )}
         </div>
       </div>
     </header>

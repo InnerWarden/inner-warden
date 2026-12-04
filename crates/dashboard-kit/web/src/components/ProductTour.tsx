@@ -29,6 +29,12 @@ export type TourStep = {
   body: string;
   /** The `?view=` route whose screen holds the anchor; undefined = stay put. */
   route?: string;
+  /**
+   * The part of a screen with parts (`?section=`, the Protection tabs) that
+   * holds the anchor. Without it a step about the Sensors part pointed at a
+   * card the open tab hides, and was skipped as absent.
+   */
+  section?: string;
   /** Selectors tried in order; undefined = a centered card with no spotlight. */
   selectors?: readonly string[];
   /**
@@ -219,13 +225,11 @@ export const PAID_SCREEN_TOUR_STEPS: readonly TourStep[] = [
     key: "posture",
     // The tab's own name, so the step and the tab it points at agree.
     title: "Protection",
-    body: "The protection layers actually in effect here: what is switched on, what is only watching, and where the gaps are.",
+    body: "What protects this host, in parts, one open at a time: each card says what it holds, and the open one is outlined. Pick a card to open its part.",
     route: "posture",
-    selectors: [
-      '[data-tour="posture"]',
-      'section[aria-labelledby="posture-verdict-title"]',
-      'section[aria-labelledby="posture-controls-title"]',
-    ],
+    // The row of parts is the screen's map: a reader who never noticed it
+    // saw one part and took it for the whole screen.
+    selectors: ['[data-tour="protection-parts"]', '[data-tour="posture"]'],
   },
   {
     key: "agents",
@@ -233,8 +237,10 @@ export const PAID_SCREEN_TOUR_STEPS: readonly TourStep[] = [
     // agent inventory hardcodes both fields to null, and the card filters null
     // detail rows out before rendering, so neither has ever appeared on any
     // host. The step now names only what the screen actually shows.
-    title: "Per-agent detail",
-    body: "Every agent in one place, with whether it is running and the evidence that its guardrail was really working on it.",
+    // The tab's name, as every other step: the screen is one list now, the
+    // agents to act on first, each opened for its detail.
+    title: "Agents",
+    body: "Every AI agent on this machine, one line each with whether its guardrail was seen running, the ones that need you first. Open one for its detail. At the bottom: connect another, or ask your own AI agent to do it.",
     route: "agents",
     selectors: ['[data-tour="agents"]'],
   },
@@ -380,12 +386,17 @@ function currentRoute(): string {
  * address the same way the nav does, then dispatch popstate, which the shell
  * already listens to for restoring its route from the address bar.
  */
-function driveNavigation(route: string): void {
-  if (currentRoute() === route) return;
+function driveNavigation(route: string, section?: string): void {
+  const here = new URLSearchParams(window.location.search).get("section") ?? undefined;
+  if (currentRoute() === route && (section === undefined || here === section)) return;
   const url = new URL(window.location.href);
-  if (route === "overview") url.searchParams.delete("view");
-  else url.searchParams.set("view", route);
-  for (const name of SCREEN_PARAMS) url.searchParams.delete(name);
+  if (currentRoute() !== route) {
+    if (route === "overview") url.searchParams.delete("view");
+    else url.searchParams.set("view", route);
+    for (const name of SCREEN_PARAMS) url.searchParams.delete(name);
+    url.searchParams.delete("section");
+  }
+  if (section !== undefined) url.searchParams.set("section", section);
   window.history.pushState({}, "", url);
   window.dispatchEvent(new PopStateEvent("popstate"));
 }
@@ -502,7 +513,7 @@ export function ProductTour({ steps, onClose }: { steps: readonly TourStep[]; on
     setTarget(null);
     const current = stepsRef.current[stepIndex];
     if (current === undefined) return;
-    if (current.route !== undefined) driveNavigation(current.route);
+    if (current.route !== undefined) driveNavigation(current.route, current.section);
     const selectors = current.selectors;
     if (selectors === undefined) return;
     let cancelled = false;
