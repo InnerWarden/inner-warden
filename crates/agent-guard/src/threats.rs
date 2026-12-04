@@ -14019,7 +14019,7 @@ fn normalize_block(mut s: String, made: &ReadingBudget) -> String {
         // `${var:-default}` indirection.
         s = vardef.replace_all(&s, "$1").into_owned();
         // Empty quotes inserted between chars: `r''m` / `r""m` -> `rm`.
-        s = s.replace("''", "").replace("\"\"", "");
+        s = without_empty_quote_pairs(&s);
         // Backslash-escaped word chars: `\r\m` -> `rm`.
         s = backslash.replace_all(&s, "$1").into_owned();
         if s == before {
@@ -14379,6 +14379,44 @@ fn brace_items(inner: &str) -> Option<Vec<String>> {
     )
 }
 
+/// `text` with each pair of empty quotes (`''`, `""`) dropped, the
+/// no-op an attacker puts between the letters of a word (`r''m`, `c""at`),
+/// except where the first quote of the pair is escaped by the backslash
+/// before it: `\""` is a quote the word holds and then a quote that opens
+/// (or closes) a string, and `\''` the same. Dropped, the pair left the
+/// backslash to escape whatever came after it, and the quotes after that
+/// were read one off: `v "say \"hi\""` then a new line made the newline a
+/// continuation and the next line's quoted text a command of the same line
+/// (measured 2026-12-04), and the other way a command after such a pair
+/// could be read as text in quotes. A backslash escaped by another
+/// (`\\""`) escapes nothing: that pair is still dropped. Inside single
+/// quotes a backslash is literal to this shell, but the text may be a line
+/// another shell reads, and there it escapes: the pair is kept, as written.
+pub(crate) fn without_empty_quote_pairs(text: &str) -> String {
+    if !text.contains("''") && !text.contains("\"\"") {
+        return text.to_string();
+    }
+    let bytes = text.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut backslashes = 0usize;
+    let mut at = 0usize;
+    while at < bytes.len() {
+        let byte = bytes[at];
+        if matches!(byte, b'\'' | b'"')
+            && bytes.get(at + 1) == Some(&byte)
+            && backslashes.is_multiple_of(2)
+        {
+            at += 2;
+            continue;
+        }
+        backslashes = if byte == b'\\' { backslashes + 1 } else { 0 };
+        out.push(byte);
+        at += 1;
+    }
+    // Only ASCII quote bytes are dropped, so the text stays UTF-8.
+    String::from_utf8(out).unwrap_or_else(|_| text.to_string())
+}
+
 /// Collapse the shell no-op rewrites that break a matcher's literal, WITHOUT the
 /// command-substitution unwrapping that [`normalize_command`] also does.
 ///
@@ -14415,7 +14453,7 @@ pub fn strip_shell_noops(cmd: &str) -> String {
     for _ in 0..5 {
         let before = s.clone();
         s = s.replace("${IFS}", " ").replace("$IFS", " ");
-        s = s.replace("''", "").replace("\"\"", "");
+        s = without_empty_quote_pairs(&s);
         s = backslash.replace_all(&s, "$1").into_owned();
         if s == before {
             break;
@@ -38722,5 +38760,32 @@ mod rm_readings_kept {
                 format!("rm -rf /srv/{RM_READINGS_KEPT}")
             );
         });
+    }
+}
+
+#[cfg(test)]
+mod empty_quote_pairs {
+    use super::without_empty_quote_pairs as drop_pairs;
+
+    #[test]
+    fn a_pair_whose_first_quote_is_escaped_is_kept() {
+        assert_eq!(drop_pairs(r#"v "say \"hi\"""#), r#"v "say \"hi\"""#);
+        assert_eq!(drop_pairs(r"v it\''s'"), r"v it\''s'");
+        assert_eq!(drop_pairs(r"echo 'it'\''s'"), r"echo 'it'\''s'");
+    }
+
+    #[test]
+    fn an_empty_pair_is_dropped() {
+        assert_eq!(drop_pairs(r#"c""at x"#), "cat x");
+        assert_eq!(drop_pairs("r''m -rf /"), "rm -rf /");
+        assert_eq!(drop_pairs(r#"c\\""at x"#), r"c\\at x");
+        assert_eq!(drop_pairs("é''x"), "éx");
+    }
+
+    #[test]
+    fn the_reading_keeps_the_next_line_apart() {
+        let line = "v \"say \\\"hi\\\"\"\nv \"gzip -c x\"";
+        assert!(super::strip_shell_noops(line).contains("\"\nv \"gzip"));
+        assert!(super::normalize_command(line).contains("\"\nv \"gzip"));
     }
 }
