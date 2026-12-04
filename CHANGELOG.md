@@ -74,6 +74,32 @@ leaves through an MCP tool call in another spelling.
 - `cat .e*` (a pattern the project folder matches to `.env`) and `source
   .env` or `. ./.env` are decided as `cat .env` is, in each posture.
 
+An agent's settings rewritten by a writer the guard did not count, or a
+settings file handed to Claude Code, no longer takes the guard's hook away.
+Each is refused in both postures, as `sed -i` on the same file already was.
+
+- An edit in place by `yq -i` (and `--inplace`, `--in-place`), by gawk's
+  `inplace` library (`-i inplace`, `--include=inplace`, `@include
+  "inplace"` in the program) and by a scripted editor (`ex`, `vi`, `vim`,
+  `nvim`, `view`, `ed`) writes each file it names, its script's included.
+- `uniq IN OUT` writes `OUT`, and a `uniq` with an output operand is no
+  longer read as only showing text.
+- What `find -exec` (and `-execdir`, `-ok`, `-okdir`) runs is read as a
+  command, with each path the search may match in place of `{}`: `find
+  /tmp/s.json -exec cp {} ~/.claude/settings.json \;` is that `cp`. Any
+  program but a short list of readers (`cat`, `grep`, `jq`, `sha256sum`,
+  `stat`...) may change what it is handed, so a search that runs one from
+  above an agent's settings counts as changing them.
+- `claude --settings FILE` and `--managed-settings FILE` read the file
+  where Claude Code will: from the folder the command runs in, the folder a
+  `cd` of the line goes to, or the home. Settings that switch hooks off or
+  empty them are refused as the same text given inline is. A file the
+  guard cannot read before Claude Code runs (not there, a link, not a
+  regular file, larger than 1 MiB, a path the shell builds, or a file the
+  same line names again and may write first) is refused, with a message
+  that says to write the file in a call of its own and hand its path as
+  written. Before, only the file's name was read.
+
 ## 1.6.18 - 2026-12-02
 
 No answer of the hook leaves an agent waiting for a person. A review outside

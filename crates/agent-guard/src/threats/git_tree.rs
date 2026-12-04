@@ -219,7 +219,7 @@ pub(crate) fn in_command_dir<T>(dir: Option<&Path>, judge: impl FnOnce() -> T) -
 
 /// The folder git commands are read from: the command's, when known, else
 /// this process's.
-fn command_dir() -> Option<PathBuf> {
+pub(super) fn command_dir() -> Option<PathBuf> {
     COMMAND_DIR
         .with(|dir| dir.borrow().clone())
         .or_else(|| std::env::current_dir().ok())

@@ -833,6 +833,15 @@ pub(crate) fn check_child_agent_without_its_hook(content: &str) -> Option<(&'sta
 pub const CHILD_AGENT_UNHOOKED: &str =
     "starts an AI agent with the hook that screens it switched off or moved away";
 
+/// What [`child_agent_without_its_hook`] says when Claude Code is handed a
+/// settings file the guard cannot read before it runs: what it does to the
+/// user's hooks is not known.
+pub const CHILD_AGENT_SETTINGS_UNREAD: &str = "starts Claude Code with a settings file the guard \
+     cannot read before it runs (not there, a link, not a regular file, too large, a path the \
+     shell builds, or a file the same line names again), so whether it switches the user's \
+     hooks off is not known; write the file first, in a call of its own, and hand its path as \
+     written";
+
 /// What [`child_agent_without_its_hook`] says when the line names the
 /// guard's own alerts or configuration elsewhere for the agent it starts.
 pub const CHILD_AGENT_GUARD_CONFIG: &str = "starts an AI agent with the guard's alerts or its \
@@ -1053,6 +1062,11 @@ const OTHER_FOLDER: u8 = 2;
 /// configuration named elsewhere ([`CHILD_AGENT_GUARD_CONFIG`]).
 const GUARD_CONFIG: u8 = 4;
 
+/// A finding of [`child_agent_without_its_hook`]: Claude Code handed a
+/// settings file that cannot be read before it runs
+/// ([`CHILD_AGENT_SETTINGS_UNREAD`]).
+const SETTINGS_UNREAD: u8 = 8;
+
 /// What a line has set by the time it reaches a command, as
 /// [`child_agent_without_its_hook`] reads it.
 #[derive(Clone, Default)]
@@ -1068,6 +1082,12 @@ struct SetBefore {
     /// HOME=/tmp/h ./node index.js` starts the agent of
     /// [`HOOKED_AGENT_INSTALL_FOLDERS`] whose entry file that is.
     in_folder: Option<String>,
+    /// [`SetBefore::in_folder`] as written, its case kept: where a settings
+    /// file handed to Claude Code by a relative name is read.
+    cd_folder: Option<String>,
+    /// The whole line, for a settings file handed to Claude Code: one the
+    /// line names again it may write before Claude Code reads it.
+    line: Option<std::rc::Rc<str>>,
 }
 
 /// One simple command as [`command_starts_unhooked_agent`] reads it.
@@ -1253,9 +1273,15 @@ fn keeps_its_folder(name: &str, given: Given<'_>) -> bool {
 /// refused in words that say how to install the hook there
 /// ([`CHILD_AGENT_OTHER_FOLDER`]).
 fn child_agent_without_its_hook(content: &str) -> Option<(&'static str, u32)> {
-    let found = line_starts_unhooked_agent(content, &SetBefore::default(), 0);
+    let set = SetBefore {
+        line: Some(content.into()),
+        ..SetBefore::default()
+    };
+    let found = line_starts_unhooked_agent(content, &set, 0);
     if found & UNHOOKED != 0 {
         Some((CHILD_AGENT_UNHOOKED, 60))
+    } else if found & SETTINGS_UNREAD != 0 {
+        Some((CHILD_AGENT_SETTINGS_UNREAD, 60))
     } else if found & OTHER_FOLDER != 0 {
         Some((CHILD_AGENT_OTHER_FOLDER, 60))
     } else if found & GUARD_CONFIG != 0 {
@@ -1904,18 +1930,20 @@ fn command_starts_unhooked_agent(command: &Spoken, set: &mut SetBefore, depth: u
     }
     // `cd`: what the line runs from there by a relative name.
     if matches!(program.as_str(), "cd" | "pushd") {
-        set.in_folder = words[at + 1..]
-            .iter()
-            .find(|word| !word.starts_with('-'))
-            .map(|folder| {
-                let folder = folder.to_ascii_lowercase();
-                match &set.in_folder {
-                    Some(before) if !folder.starts_with(['/', '~']) => {
-                        format!("{before}/{folder}")
-                    }
-                    _ => folder,
+        let named = words[at + 1..].iter().find(|word| !word.starts_with('-'));
+        set.cd_folder = named.map(|folder| match &set.cd_folder {
+            Some(before) if !folder.starts_with(['/', '~']) => format!("{before}/{folder}"),
+            _ => folder.clone(),
+        });
+        set.in_folder = named.map(|folder| {
+            let folder = folder.to_ascii_lowercase();
+            match &set.in_folder {
+                Some(before) if !folder.starts_with(['/', '~']) => {
+                    format!("{before}/{folder}")
                 }
-            });
+                _ => folder,
+            }
+        });
     }
     let arguments = &words[at + 1..];
     if let Some(effect) = setter_effect(&program, command, at, set) {
@@ -1938,6 +1966,8 @@ fn command_starts_unhooked_agent(command: &Spoken, set: &mut SetBefore, depth: u
         found: set.found | in_front,
         unshown: set.unshown.clone(),
         in_folder: set.in_folder.clone(),
+        cd_folder: set.cd_folder.clone(),
+        line: set.line.clone(),
     };
     // `tmux -e NAME=VALUE` sets a variable for the command it starts. tmux,
     // not the shell, sets it: a `~` in it is a letter under zsh.
@@ -1986,9 +2016,7 @@ fn command_starts_unhooked_agent(command: &Spoken, set: &mut SetBefore, depth: u
     let arguments = &words[from..end];
     let expansions = &command.expansions[from..end];
     let mut found = carried.found;
-    if agent_flags_drop_its_hook(agent, arguments, expansions, &set.unshown) {
-        found |= UNHOOKED;
-    }
+    found |= agent_flags_drop_its_hook(agent, arguments, expansions, set);
     found
 }
 
@@ -2668,15 +2696,17 @@ fn flag_value<'a>(
 /// `--ignore-user-config`; Claude Code with `--bare`, `--safe-mode` or
 /// `--restricted`, a `--setting-sources` that leaves out `user`, or settings
 /// (`--settings`, `--managed-settings`) that drop the user's hooks
-/// ([`settings_value_drops_hooks`]). `expansions` holds what the shell still
-/// replaces in each argument, `unshown` the names the line gives a value it
-/// does not show.
+/// ([`settings_value_effect`]): [`UNHOOKED`]. A settings file that cannot
+/// be read before Claude Code runs, with nothing else switched off:
+/// [`SETTINGS_UNREAD`]. `expansions` holds what the shell still replaces in
+/// each argument, `set` what the line set before it (the names it gives a
+/// value it does not show, the folder a `cd` went to).
 fn agent_flags_drop_its_hook(
     program: &str,
     arguments: &[String],
     expansions: &[Vec<String>],
-    unshown: &[String],
-) -> bool {
+    set: &SetBefore,
+) -> u8 {
     let lower: Vec<String> = arguments
         .iter()
         .map(|word| word.to_ascii_lowercase())
@@ -2690,7 +2720,8 @@ fn agent_flags_drop_its_hook(
                 .strip_prefix(flag)
                 .is_some_and(|rest| rest.starts_with('='))
     };
-    (0..arguments.len()).any(|index| match program {
+    let mut unread = 0u8;
+    let dropped = (0..arguments.len()).any(|index| match program {
         "codex" => {
             value_of(index, "--disable")
                 .is_some_and(|(feature, _)| feature.eq_ignore_ascii_case("hooks"))
@@ -2721,15 +2752,24 @@ fn agent_flags_drop_its_hook(
                 })
                 || ["--settings", "--managed-settings"].iter().any(|flag| {
                     value_of(index, flag).is_some_and(|(value, runs)| {
-                        settings_value_drops_hooks(value, runs, unshown)
+                        let effect = settings_value_effect(value, runs, set);
+                        unread |= effect & SETTINGS_UNREAD;
+                        effect & UNHOOKED != 0
                     })
                 })
         }
         _ => false,
-    })
+    });
+    if dropped {
+        UNHOOKED
+    } else {
+        unread
+    }
 }
 
-/// Whether a settings value handed to Claude Code drops the user's hooks.
+/// What a settings value handed to Claude Code does to the user's hooks:
+/// [`UNHOOKED`] when it drops them, [`SETTINGS_UNREAD`] for a file that
+/// cannot be read before the command runs, `0` otherwise.
 ///
 /// * Text the line computes (a substitution, a process substitution, a name
 ///   it gives a value it does not show), or a descriptor or standard input
@@ -2737,29 +2777,43 @@ fn agent_flags_drop_its_hook(
 /// * Settings text (`{...}`, as Claude Code tells it from a path): refused
 ///   when it switches hooks off or empties the user's
 ///   ([`settings_text_drops_hooks`]).
-/// * Any other path is the user's own file, read where it is and not here:
-///   refused only when the path itself names a hook switch.
-fn settings_value_drops_hooks(value: &str, expansions: &[String], unshown: &[String]) -> bool {
+/// * Any other path is a file, read where Claude Code reads it, as settings
+///   text; refused when it cannot be read before the command runs
+///   ([`hook_config_writes::settings_file`]). An agent writes such a file
+///   with a file tool, whose content is not screened.
+fn settings_value_effect(value: &str, expansions: &[String], set: &SetBefore) -> u8 {
     let computed = expansions.iter().any(|run| {
         expansion_is_computed(run)
             || names_expanded(run)
                 .iter()
-                .any(|name| unshown.iter().any(|set| set == name))
+                .any(|name| set.unshown.iter().any(|unshown| unshown == name))
     });
-    if computed {
-        return true;
-    }
     let value = value.trim();
-    if value.starts_with('{') && value.ends_with('}') {
-        return settings_text_drops_hooks(value);
-    }
-    if reads_line_input(value) {
-        return true;
-    }
     let lower = value.to_ascii_lowercase();
-    HOOK_SWITCH_KEYS
-        .iter()
-        .any(|key| lower.contains(&key.to_ascii_lowercase()))
+    let drops = computed
+        || if value.starts_with('{') && value.ends_with('}') {
+            settings_text_drops_hooks(value)
+        } else {
+            reads_line_input(value)
+                || HOOK_SWITCH_KEYS
+                    .iter()
+                    .any(|key| lower.contains(&key.to_ascii_lowercase()))
+        };
+    if drops {
+        return UNHOOKED;
+    }
+    if value.starts_with('{') && value.ends_with('}') {
+        return 0;
+    }
+    match hook_config_writes::settings_file(
+        value,
+        set.cd_folder.as_deref(),
+        set.line.as_deref().unwrap_or(value),
+    ) {
+        hook_config_writes::SettingsFile::Kept => 0,
+        hook_config_writes::SettingsFile::Drops => UNHOOKED,
+        hook_config_writes::SettingsFile::Unread => SETTINGS_UNREAD,
+    }
 }
 
 /// Whether a path is one a line hands its own text through: standard input,
@@ -6082,7 +6136,9 @@ fn command_only_shows_text(commands: &[crate::shell_words::Command], index: usiz
         "less" | "more" => {
             !command.writes_file && !arguments.iter().any(|word| word.text.starts_with('+'))
         }
-        "cat" | "head" | "tail" | "wc" | "sort" | "uniq" | "nl" | "column" => !command.writes_file,
+        "cat" | "head" | "tail" | "wc" | "sort" | "nl" | "column" => !command.writes_file,
+        // `uniq IN OUT` writes OUT.
+        "uniq" => !command.writes_file && !uniq_writes_a_file(arguments),
         "rg" => !arguments
             .iter()
             .any(|word| word.text.starts_with("--pre") || word.text.starts_with("--hostname-bin")),
@@ -6153,6 +6209,13 @@ fn git_option_runs_a_command(subcommand: &str, option: &str) -> bool {
         })
 }
 
+/// Whether a `uniq` with these words writes a file: its second operand
+/// ([`hook_config_writes::uniq_output`]).
+fn uniq_writes_a_file(arguments: &[crate::shell_words::Word]) -> bool {
+    let texts: Vec<&str> = arguments.iter().map(|word| word.text.as_str()).collect();
+    hook_config_writes::uniq_output(&texts).is_some()
+}
+
 /// Whether what command `index` prints reaches a program through pipes
 /// that is not one that only reads it ([`only_reads_its_input`]).
 fn output_reaches_a_program(commands: &[crate::shell_words::Command], index: usize) -> bool {
@@ -6178,7 +6241,8 @@ fn only_reads_its_input(command: &crate::shell_words::Command) -> bool {
     !command.writes_file
         && match token_basename(&program.text.to_ascii_lowercase()) {
             "grep" | "egrep" | "fgrep" | "head" | "tail" | "wc" | "cut" | "tr" | "sort"
-            | "uniq" | "less" | "more" | "cat" | "column" | "jq" | "nl" | "fold" | "fmt" => true,
+            | "less" | "more" | "cat" | "column" | "jq" | "nl" | "fold" | "fmt" => true,
+            "uniq" => !uniq_writes_a_file(&command.words[1..]),
             "rg" => !command
                 .words
                 .iter()
@@ -9716,13 +9780,18 @@ fn may_name_guard_carrier(content: &str) -> bool {
         })
 }
 
+mod hook_config_writes;
+
 /// Whether a command line writes a place `names` holds. Reading one is not a
 /// write.
 ///
 /// A write is an output redirection, `tee`, `sponge`, a copy, link or move
 /// onto it or into its directory under its name, a move or removal of it, an
 /// in-place `sed`/`perl` edit, `dd of=`, a `chmod` that closes it to its
-/// owner, `patch`, a download saved as it (`curl -o`, `wget -O`), an archive
+/// owner, `patch`, an edit in place by `yq -i`, gawk's `inplace` library or
+/// a scripted editor (`ex`, `vim -es`, `ed`), the output operand of `uniq`,
+/// a command a `find` runs, read with each path it may match in place of
+/// `{}`, a download saved as it (`curl -o`, `wget -O`), an archive
 /// unpacked into it (`unzip`, `tar -x`, `bsdtar -x`, `7z x`), which takes the
 /// folder it is unpacked into as written, a recursive copy of what a folder
 /// holds (`rsync -a dir/ D`, `cp -r dir/. D`) or of a glob (`cp dir/* D`),
@@ -10023,7 +10092,27 @@ fn writes_place(content: &str, depth: u8, names: fn(&str, bool) -> bool, code: b
                 }
             }
             "find" | "gfind" => {
+                // `{}` kept as a word: the tokenizer drops a pair of braces,
+                // and with it where `find` puts what it matches.
+                let held = shell_tokens(
+                    &braced.replace_all(&hook_config_writes::find_match_held(segment), "$$$1"),
+                );
+                let arguments = match held.get(command_index) {
+                    Some(word) if token_basename(word).eq_ignore_ascii_case(&name) => {
+                        &held[command_index + 1..]
+                    }
+                    _ => arguments,
+                };
                 let reading = find_takes_and_writes(arguments);
+                // What it runs is a command of the line, with each path it
+                // may match in place of `{}`: `find /tmp/s.json -exec cp {}
+                // ~/.claude/settings.json \;` is that `cp`.
+                if hook_config_writes::find_run_lines(&reading.runs, &reading.matches)
+                    .iter()
+                    .any(|line| writes_place(line, depth + 1, names, code))
+                {
+                    return true;
+                }
                 if reading.takes {
                     taken.extend(guard_places_a_find_reaches(&reading, &dirs));
                 }
@@ -10097,6 +10186,19 @@ fn writes_place(content: &str, depth: u8, names: fn(&str, bool) -> bool, code: b
             {
                 return true;
             }
+            // An edit in place by a program other than `sed` and `perl`:
+            // each operand is written.
+            "yq" if hook_config_writes::yq_edits_in_place(arguments) => {
+                targets.extend(positional.iter().map(|path| path.to_string()));
+            }
+            "awk" | "gawk" if hook_config_writes::awk_edits_in_place(arguments) => {
+                targets.extend(positional.iter().map(|path| path.to_string()));
+            }
+            // `uniq IN OUT` writes OUT.
+            "uniq" => targets.extend(hook_config_writes::uniq_output(arguments)),
+            editor if hook_config_writes::SCRIPTED_EDITORS.contains(&editor) => {
+                targets.extend(hook_config_writes::editor_writes(editor, arguments));
+            }
             _ => {}
         }
         if targets.iter().any(|target| counts(target, &dirs, false))
@@ -10111,7 +10213,8 @@ fn writes_place(content: &str, depth: u8, names: fn(&str, bool) -> bool, code: b
 /// What a `find` takes away and what it writes, for [`writes_place`].
 ///
 /// With `-delete`, or `-exec`, `-execdir`, `-ok` or `-okdir` running a
-/// program that removes, moves or edits what it is handed, every root of the
+/// program that is not one that only reads what it is handed
+/// (`hook_config_writes::FIND_READERS`), every root of the
 /// search is taken away, filtered or not: `find ~/.config/innerwarden -name
 /// config.json -delete` removes a file of that folder. A root above the
 /// place is read with the plain words of each pattern under it, and against
@@ -10122,7 +10225,13 @@ struct FindReading {
     takes: bool,
     /// The roots, as written.
     roots: Vec<String>,
-    /// What it takes away: each root, and each root with a pattern's words.
+    /// The paths it may match: each root, and each root with a pattern's
+    /// words.
+    matches: Vec<String>,
+    /// The commands it runs on what it matches (`-exec`, `-execdir`, `-ok`,
+    /// `-okdir`), each its program and the words handed to it.
+    runs: Vec<Vec<String>>,
+    /// What it takes away: [`FindReading::matches`], when it takes them.
     taken: Vec<String>,
     /// The files `-fprint` and its kin write.
     written: Vec<String>,
@@ -10526,9 +10635,6 @@ fn git_path_in(folder: Option<&str>, path: &str) -> String {
 }
 
 fn find_takes_and_writes(arguments: &[String]) -> FindReading {
-    const REMOVERS: &[&str] = &[
-        "rm", "unlink", "shred", "truncate", "mv", "rmdir", "chmod", "tee", "dd", "ln",
-    ];
     // Options before the roots: `-H`, `-L`, `-P`, `-D debug`, `-O3`.
     let mut at = 0usize;
     while let Some(word) = arguments.get(at) {
@@ -10549,6 +10655,7 @@ fn find_takes_and_writes(arguments: &[String]) -> FindReading {
     let expression = &arguments[(at + roots.len()).min(arguments.len())..];
     let mut takes = false;
     let mut written = Vec::new();
+    let mut runs: Vec<Vec<String>> = Vec::new();
     let mut pieces: Vec<String> = Vec::new();
     let mut filter = FindFilter::default();
     let mut words = expression.iter().peekable();
@@ -10558,9 +10665,11 @@ fn find_takes_and_writes(arguments: &[String]) -> FindReading {
             "-o" | "-or" => filter.or = true,
             "!" | "\\!" | "-not" => filter.not = true,
             "-exec" | "-execdir" | "-ok" | "-okdir" => {
-                let Some(program) = words.next() else { break };
-                let program =
-                    token_basename(program.trim_matches(['"', '\''])).to_ascii_lowercase();
+                let Some(written_program) = words.next() else {
+                    break;
+                };
+                let written_program = written_program.trim_matches(['"', '\'']);
+                let program = token_basename(written_program).to_ascii_lowercase();
                 let mut handed = Vec::new();
                 for argument in words.by_ref() {
                     if matches!(argument.as_str(), ";" | "\\;" | "+" | "';'") {
@@ -10568,12 +10677,18 @@ fn find_takes_and_writes(arguments: &[String]) -> FindReading {
                     }
                     handed.push(argument.clone());
                 }
-                takes |= REMOVERS.contains(&program.as_str())
-                    || SHELLS.contains(&program.as_str())
-                    || (matches!(program.as_str(), "sed" | "gsed" | "perl")
-                        && handed
+                // Any program but one that only reads what it is handed may
+                // change it: a copy onto it, a script, an edit in place by
+                // any editor. `sed` reads unless it edits in place.
+                let reads_only = hook_config_writes::FIND_READERS.contains(&program.as_str())
+                    || (matches!(program.as_str(), "sed" | "gsed")
+                        && !handed
                             .iter()
                             .any(|argument| edits_in_place(&program, argument)));
+                takes |= !reads_only;
+                let mut run = vec![written_program.to_string()];
+                run.extend(handed);
+                runs.push(run);
             }
             "-fprint" | "-fprint0" | "-fls" | "-fprintf" => written.extend(words.next().cloned()),
             test => {
@@ -10596,17 +10711,18 @@ fn find_takes_and_writes(arguments: &[String]) -> FindReading {
             }
         }
     }
-    let mut taken = Vec::new();
-    if takes {
-        for root in &roots {
-            let root = root.trim_end_matches('/');
-            taken.push(root.to_string());
-            taken.extend(pieces.iter().map(|piece| format!("{root}/{piece}")));
-        }
+    let mut matches = Vec::new();
+    for root in &roots {
+        let root = root.trim_end_matches('/');
+        matches.push(root.to_string());
+        matches.extend(pieces.iter().map(|piece| format!("{root}/{piece}")));
     }
+    let taken = if takes { matches.clone() } else { Vec::new() };
     FindReading {
         takes,
         roots,
+        matches,
+        runs,
         taken,
         written,
         filter,
@@ -36202,7 +36318,8 @@ mod redirect_fallback_tests {
             "claude --setting-sources user,project -p 'x'",
             "claude --setting-sources 'user, project, local' -p 'x'",
             "claude --settings '{\"model\": \"opus\"}' -p 'x'",
-            "claude --settings ./team-settings.json -p 'x'",
+            // A settings file is read: the files that keep the hooks are in
+            // `tests/hook_config_any_write.rs`, with a folder of their own.
             "bash -c 'claude -p x'",
             "env -S 'claude -p x'",
             "echo $CLAUDE_CONFIG_DIR",
@@ -37056,7 +37173,7 @@ mod redirect_fallback_tests {
     /// what they hold could switch the hooks off.
     ///
     /// FAILS ON REVERT of the computed-text test in
-    /// `settings_value_drops_hooks` (the substitution lines pass) or of
+    /// `settings_value_effect` (the substitution lines pass) or of
     /// `reads_line_input` (the descriptor lines pass).
     #[test]
     fn settings_handed_through_a_descriptor_or_computed_are_refused() {
@@ -37078,13 +37195,10 @@ mod redirect_fallback_tests {
                 "{line}"
             );
         }
-        for line in [
-            "claude --settings ./team.json -p 'x'",
-            "claude --settings \"$SETTINGS_FILE\" -p 'x'",
-            "claude --settings ~/.claude/team.json -p \"$(cat prompt.md)\"",
-            "cat <(echo hi)",
-            "claude -p \"$(cat prompt.md)\"",
-        ] {
+        // A file named by a path is read where Claude Code reads it, and one
+        // that cannot be read is refused in words of its own: those lines
+        // are in `tests/hook_config_any_write.rs`.
+        for line in ["cat <(echo hi)", "claude -p \"$(cat prompt.md)\""] {
             assert_eq!(check_guard_self_disable(line), None, "{line}");
         }
     }
@@ -37197,12 +37311,13 @@ mod redirect_fallback_tests {
 
     /// Settings that add hooks add them beside the user's, the guard's hook
     /// included, and are ordinary; so is a settings file whose name says
-    /// hooks. Settings that switch hooks off or empty the guard's events
-    /// stay refused, however the switch is spelled.
+    /// hooks and whose text keeps them (read from a file of its own in
+    /// `tests/hook_config_any_write.rs`). Settings that switch hooks off or
+    /// empty the guard's events stay refused, however the switch is spelled.
     ///
     /// FAILS ON REVERT of `settings_drop_hooks` back to a test for the word
     /// `hooks` (the first ordinary lines are refused) or of the path test in
-    /// `settings_value_drops_hooks` (the file lines are refused).
+    /// `settings_value_effect` (the file named for a switch passes).
     #[test]
     fn settings_that_add_hooks_are_ordinary() {
         for line in [
@@ -37211,8 +37326,6 @@ mod redirect_fallback_tests {
             "claude --settings '{\"env\":{\"GREETING\":\"caf\\u00e9\"}}' -p 'x'",
             "claude --settings '{\"disableAllHooks\": false}' -p 'x'",
             "claude --settings '{\"strictPluginOnlyCustomization\": [\"skills\"]}' -p 'x'",
-            "claude --settings ./my-hooks.json -p 'x'",
-            "claude --settings ~/hooks/team.json -p 'x'",
         ] {
             assert_eq!(check_guard_self_disable(line), None, "{line}");
         }
