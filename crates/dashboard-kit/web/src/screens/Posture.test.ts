@@ -1211,16 +1211,18 @@ describe("the agent sections never reach a host control", () => {
   });
 
   it("leaves the host's verdict line reading only host material", () => {
-    // The headline takes the pills and the host's own summary. Nothing else may
-    // be passed to it: an agent-reported refusal count in this call is exactly
-    // the trust leak the footer rule forbids.
-    expect(postureSource).toContain("{postureHeadline(pills, posture.summary)}");
+    // The headline takes the pills, the host's own summary and whether the
+    // host sent its verdict on this current read. Nothing else may be passed
+    // to it: an agent-reported refusal count in this call is exactly the trust
+    // leak the footer rule forbids.
+    const call = "{postureHeadline(pills, posture.summary, current && posture.verdict !== undefined)}";
+    expect(postureSource).toContain(call);
     const headlineCalls = postureSource
       .split("\n")
       .map((line: string) => line.trim())
       .filter((line: string) => /postureHeadline\(/.test(line))
       .filter((line: string) => !/^export function postureHeadline/.test(line));
-    expect(headlineCalls).toEqual(["{postureHeadline(pills, posture.summary)}"]);
+    expect(headlineCalls).toEqual([call]);
   });
 
   it("computes identical pills and headline whether or not the sections are present", () => {

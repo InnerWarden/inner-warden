@@ -286,6 +286,48 @@ export function claimSoftened(
   );
 }
 
+/** What one control's chip, row and sentence show, decided once. */
+export type ShownState = { disposition: LayerDisposition; softened: boolean; reason: string };
+
+/**
+ * The state a control is SHOWN in: its chip, its row and its sentence.
+ *
+ * With the host's verdict, the host decides. It has already applied the same
+ * softening this page's veto applies (`verdict.softened` names each control
+ * it moved off protecting), and it counted its verdict off those states. The
+ * page's own veto on top of it put a control the host counted protecting
+ * under "Containing, not proven", beside a host verdict that said
+ * containing_unproven 0 and softened [], and the chips then disagreed with
+ * the host's sentence and with the Overview on the same read.
+ *
+ * A control the host softened says so in the host's own terms (it reports
+ * the control blocking and counts it containing but not proven), never in
+ * silence and never in the stronger words of the state it was moved from.
+ *
+ * Without a verdict (a Community or older host), the page's veto decides,
+ * exactly as before.
+ */
+export function shownState(
+  layer: ProtectionLayer,
+  verifiedActive: boolean,
+  verdict?: Pick<PostureVerdict, "softened">,
+): ShownState {
+  if (verdict === undefined) {
+    const disposition = effectiveDisposition(layer, verifiedActive);
+    return { disposition, softened: claimSoftened(layer, verifiedActive), reason: dispositionReason(layer, disposition) };
+  }
+  const reported = dispositionOf(layer);
+  const softened = reported === "proven" && verdict.softened.includes(layer.id);
+  if (!softened) return { disposition: reported, softened: false, reason: dispositionReason(layer, reported) };
+  return { disposition: "working_as_configured", softened: true, reason: hostSoftenedReason(layer) };
+}
+
+/** The sentence under a control the host counted containing but not proven. */
+export function hostSoftenedReason(layer: Pick<ProtectionLayer, "id" | "label" | "capability_ids">): string {
+  const label = controlName({ id: layer.id, label: layer.label, capability_ids: layer.capability_ids }).name;
+  return `The host reports ${label} blocking, and counts it as containing but not proven: its own proof does not carry that claim now.`;
+}
+
 /**
  * The name a control is sold under, and what it does in general words.
  *
@@ -447,6 +489,8 @@ export function controlPill(
   evaluatedAt: string,
   /** The assurance already decided for this read (`heldAssurance`); computed here when absent. */
   decided?: LayerAssuranceLabel,
+  /** The host's verdict on this read, when it sent one: then the host decides the state (`shownState`). */
+  verdict?: Pick<PostureVerdict, "softened">,
 ): ControlPill {
   const assurance = decided ?? layerAssuranceLabel(
     layer,
@@ -466,8 +510,7 @@ export function controlPill(
   // The downgrade lands on `working_as_configured`, not on an alarm: the
   // control is still doing what it was told, and the reader still has nothing
   // to do. Only the CLAIM is softened.
-  const disposition = effectiveDisposition(layer, assurance.verifiedActive);
-  const softened = claimSoftened(layer, assurance.verifiedActive);
+  const { disposition, softened, reason } = shownState(layer, assurance.verifiedActive, verdict);
   return {
     name: controlName(layer).name,
     mode: current ? dispositionLabel(disposition, softened) : "Refreshing",
@@ -481,7 +524,7 @@ export function controlPill(
     verified: assurance.verifiedActive,
     disposition,
     softened,
-    reason: dispositionReason(layer, disposition),
+    reason,
   };
 }
 
@@ -663,15 +706,18 @@ function assuranceFor(
  * summary, and its tail is now conditional too so the fallback cannot make the
  * same claim.
  */
-export function postureHeadline(pills: ControlPill[], hostSummary?: string): string {
+export function postureHeadline(pills: ControlPill[], hostSummary?: string, hostVerdict = false): string {
   // The host counts the dispositions it SENT. A chip the assurance veto
   // softened shows another state, so the host's sentence then counts states
   // the chips below it do not show: "3 protecting" over one "Protecting" and
   // two "Containing, not proven". The page is only checkable when its
   // headline and its chips come from the same states, so the host's sentence
   // leads only while no chip moved away from what it counted.
+  //
+  // With the host's verdict the chips ARE the host's states (`shownState`,
+  // `stateCounts`), softened ones included, so its sentence always leads.
   const fromHost = hostSummary?.trim();
-  if (fromHost && !pills.some((pill) => pill.softened)) return fromHost;
+  if (fromHost && (hostVerdict || !pills.some((pill) => pill.softened))) return fromHost;
   const total = pills.length;
   if (total === 0) return "No host controls reported";
 
@@ -904,8 +950,10 @@ export function controlPills(
   evaluatedAt: string,
 ): { assurances: LayerAssuranceLabel[]; pills: ControlPill[] } {
   const assurances = posture.layers.map((layer) => assuranceFor(posture, layer, bootstrap, current, evaluatedAt));
+  // The same rule as the hero: the host's verdict only on a current read.
+  const verdict = current ? posture.verdict : undefined;
   const pills = posture.layers.map((layer, index) =>
-    controlPill(layer, bootstrap, posture.generated_at, current, evaluatedAt, assurances[index]));
+    controlPill(layer, bootstrap, posture.generated_at, current, evaluatedAt, assurances[index], verdict));
   return { assurances, pills };
 }
 
@@ -921,16 +969,24 @@ export type StateCount = {
  * weighs them, and the controls that need the reader ALWAYS, so a zero is
  * seen rather than inferred. A softened control is counted apart, because
  * its chip is apart ("Containing, not proven").
+ *
+ * With the host's verdict every number is the host's, and what needs the
+ * reader is its `waiting` (each control waiting on a person or carrying their
+ * command, counted once): the number the Overview's Protection tile badges.
+ * Counted off the pills instead, this read "0 Need you" and "1 Containing,
+ * not proven" on a host whose verdict said 1 waiting and containing_unproven
+ * 0, while the Overview said "1 needs you" in the same minute. Without a
+ * verdict (a Community or older host), the pills are counted as before.
  */
-export function stateCounts(pills: readonly ControlPill[]): StateCount[] {
+export function stateCounts(pills: readonly ControlPill[], verdict?: PostureVerdict): StateCount[] {
   const count = (test: (pill: ControlPill) => boolean) => pills.filter(test).length;
-  const needing = count((pill) => pill.disposition === "needs_operator");
+  const needing = verdict?.waiting ?? count((pill) => pill.disposition === "needs_operator");
   const counts: StateCount[] = [
-    { key: "proven", count: count((pill) => pill.disposition === "proven"), label: "Protecting" },
-    { key: "softened", count: count((pill) => pill.disposition === "working_as_configured" && pill.softened), label: "Containing, not proven" },
-    { key: "working", count: count((pill) => pill.disposition === "working_as_configured" && !pill.softened), label: "Working as set up" },
-    { key: "not_enabled", count: count((pill) => pill.disposition === "not_enabled"), label: "Not turned on" },
-    { key: "cannot_verify", count: count((pill) => pill.disposition === "cannot_verify"), label: "Can't confirm" },
+    { key: "proven", count: verdict?.protecting ?? count((pill) => pill.disposition === "proven"), label: "Protecting" },
+    { key: "softened", count: verdict?.containing_unproven ?? count((pill) => pill.disposition === "working_as_configured" && pill.softened), label: "Containing, not proven" },
+    { key: "working", count: verdict?.working ?? count((pill) => pill.disposition === "working_as_configured" && !pill.softened), label: "Working as set up" },
+    { key: "not_enabled", count: verdict?.not_enabled ?? count((pill) => pill.disposition === "not_enabled"), label: "Not turned on" },
+    { key: "cannot_verify", count: verdict?.cannot_verify ?? count((pill) => pill.disposition === "cannot_verify"), label: "Can't confirm" },
   ];
   return [
     ...counts.filter((entry) => entry.count > 0),
@@ -1038,7 +1094,7 @@ function PostureHero({ pills, current, posture, onCheckNow, children }: { pills:
         </h3>
         <ul className="mt-3 flex flex-wrap gap-2" aria-label="Host controls">
           {current
-            ? stateCounts(pills).map((entry) => (
+            ? stateCounts(pills, verdict).map((entry) => (
               <li
                 key={entry.key}
                 data-state={entry.key}
@@ -1245,7 +1301,7 @@ export function Posture({
         // not the screen's: above the parts it read as the page.
         <section data-section="guards" data-tour="posture" aria-labelledby="posture-verdict-title" className="overflow-hidden rounded-2xl border border-slate-200 bg-white shadow-sm">
           <PostureHero pills={pills} current={current} posture={posture} onCheckNow={onCheckNow}>
-            {postureHeadline(pills, posture.summary)}
+            {postureHeadline(pills, posture.summary, current && posture.verdict !== undefined)}
           </PostureHero>
         </section>
       ) : (
@@ -1287,6 +1343,7 @@ export function Posture({
               assurance={assurances[index]}
               evaluatedAt={evaluatedAt}
               latestCheckedAt={latestCheck(posture.layers)}
+              verdict={current ? posture.verdict : undefined}
             />
           ))}
         </div>
@@ -1656,6 +1713,7 @@ function ControlRow({
   evaluatedAt,
   latestCheckedAt,
   shownAbove,
+  verdict,
 }: {
   /** The command the last-step panel above already shows for this control, with its Copy button. */
   shownAbove?: string;
@@ -1668,12 +1726,14 @@ function ControlRow({
   evaluatedAt: string;
   /** The newest check of any control, the one the hero states. */
   latestCheckedAt?: string;
+  /** The host's verdict on this read, the same one the chip was drawn from. */
+  verdict?: Pick<PostureVerdict, "softened">;
 }) {
   const relevantCapabilities = layer.capability_ids
     .map((id) => bootstrap.capabilities.find((capability) => capability.id === id))
     .filter((capability): capability is CapabilityStatus => capability !== undefined);
-  // Through the SAME veto the pill uses, or the two disagree on one render.
-  const disposition = effectiveDisposition(layer, assurance.verifiedActive);
+  // Through the SAME rule the pill uses, or the two disagree on one render.
+  const { disposition, softened, reason } = shownState(layer, assurance.verifiedActive, verdict);
   // A gap whose owning control is NOT asking for the reader still belongs in
   // this disclosure: it is honest boundary text, just not an action card.
   const verificationGaps = layer.known_gaps.filter(
@@ -1681,11 +1741,9 @@ function ControlRow({
   );
 
   const name = controlName(layer);
-  const softened = claimSoftened(layer, assurance.verifiedActive);
   const glyph = controlGlyph([layer.id, ...layer.capability_ids]);
   const scoped = layer.effective_scope.some((scope) => scope.kind !== "host");
   const [technical] = useTechnicalDetail();
-  const reason = dispositionReason(layer, disposition);
   // The time of this row's check only where it says something: a check more
   // than 5 minutes older than the newest one the hero states. Beside the
   // hero's "Checked 14:56", five rows of "as of 14:56" said it five times.

@@ -1,0 +1,1286 @@
+{
+  "schema_version": "innerwarden.dashboard.v1",
+  "generated_at": "2026-09-27T11:58:36.367245882Z",
+  "layers": [
+    {
+      "capability_ids": [
+        "kernel_execution_control"
+      ],
+      "claim_state": "readiness_only",
+      "convergence": {
+        "configured": {
+          "evidence": [
+            {
+              "freshness": {
+                "age_seconds": 0,
+                "budget_seconds": 30,
+                "observed_at": "2026-09-27T11:58:36.367245722Z",
+                "state": "fresh"
+              },
+              "id": "execution-gate-live-state",
+              "integrity": "verified",
+              "kind": "kernel_runtime_probe",
+              "observed_at": "2026-09-27T11:58:36.367245722Z",
+              "redaction": [],
+              "source": {
+                "authority": "canonical",
+                "completeness": "partial",
+                "id": "execution-gate-kernel-probe",
+                "kind": "kernel_state",
+                "limitations": [
+                  "verifies current map and BPF-LSM state; it does not attest the host kernel",
+                  "live convergence is a count superset of the signed baseline plus the divergence monitor, not a full rule-digest equivalence",
+                  "the enforcing program is attested by its kernel instruction-tag against the shipped gate; the host kernel and firmware beneath it are not attested here",
+                  "scope membership is resolved to a live workload via cgroupfs; a bare armed flag or member count alone would not prove it"
+                ],
+                "version": null
+              }
+            }
+          ],
+          "reason_code": null,
+          "state": "yes"
+        },
+        "enforcing": {
+          "evidence": [
+            {
+              "freshness": {
+                "age_seconds": 0,
+                "budget_seconds": 30,
+                "observed_at": "2026-09-27T11:58:36.367245722Z",
+                "state": "fresh"
+              },
+              "id": "execution-gate-live-state",
+              "integrity": "verified",
+              "kind": "kernel_runtime_probe",
+              "observed_at": "2026-09-27T11:58:36.367245722Z",
+              "redaction": [],
+              "source": {
+                "authority": "canonical",
+                "completeness": "partial",
+                "id": "execution-gate-kernel-probe",
+                "kind": "kernel_state",
+                "limitations": [
+                  "verifies current map and BPF-LSM state; it does not attest the host kernel",
+                  "live convergence is a count superset of the signed baseline plus the divergence monitor, not a full rule-digest equivalence",
+                  "the enforcing program is attested by its kernel instruction-tag against the shipped gate; the host kernel and firmware beneath it are not attested here",
+                  "scope membership is resolved to a live workload via cgroupfs; a bare armed flag or member count alone would not prove it"
+                ],
+                "version": null
+              }
+            }
+          ],
+          "reason_code": "control_not_in_enforce",
+          "state": "not_applicable"
+        },
+        "loaded": {
+          "evidence": [
+            {
+              "freshness": {
+                "age_seconds": 0,
+                "budget_seconds": 30,
+                "observed_at": "2026-09-27T11:58:36.367245722Z",
+                "state": "fresh"
+              },
+              "id": "execution-gate-live-state",
+              "integrity": "verified",
+              "kind": "kernel_runtime_probe",
+              "observed_at": "2026-09-27T11:58:36.367245722Z",
+              "redaction": [],
+              "source": {
+                "authority": "canonical",
+                "completeness": "partial",
+                "id": "execution-gate-kernel-probe",
+                "kind": "kernel_state",
+                "limitations": [
+                  "verifies current map and BPF-LSM state; it does not attest the host kernel",
+                  "live convergence is a count superset of the signed baseline plus the divergence monitor, not a full rule-digest equivalence",
+                  "the enforcing program is attested by its kernel instruction-tag against the shipped gate; the host kernel and firmware beneath it are not attested here",
+                  "scope membership is resolved to a live workload via cgroupfs; a bare armed flag or member count alone would not prove it"
+                ],
+                "version": null
+              }
+            }
+          ],
+          "reason_code": null,
+          "state": "yes"
+        },
+        "running": {
+          "evidence": [
+            {
+              "freshness": {
+                "age_seconds": 0,
+                "budget_seconds": 30,
+                "observed_at": "2026-09-27T11:58:36.367245722Z",
+                "state": "fresh"
+              },
+              "id": "execution-gate-live-state",
+              "integrity": "verified",
+              "kind": "kernel_runtime_probe",
+              "observed_at": "2026-09-27T11:58:36.367245722Z",
+              "redaction": [],
+              "source": {
+                "authority": "canonical",
+                "completeness": "partial",
+                "id": "execution-gate-kernel-probe",
+                "kind": "kernel_state",
+                "limitations": [
+                  "verifies current map and BPF-LSM state; it does not attest the host kernel",
+                  "live convergence is a count superset of the signed baseline plus the divergence monitor, not a full rule-digest equivalence",
+                  "the enforcing program is attested by its kernel instruction-tag against the shipped gate; the host kernel and firmware beneath it are not attested here",
+                  "scope membership is resolved to a live workload via cgroupfs; a bare armed flag or member count alone would not prove it"
+                ],
+                "version": null
+              }
+            }
+          ],
+          "reason_code": null,
+          "state": "yes"
+        },
+        "verified_effective": {
+          "evidence": [],
+          "reason_code": "control_not_in_enforce",
+          "state": "not_applicable"
+        }
+      },
+      "covered_action_classes": [],
+      "desired_mode": "observe",
+      "disposition": "working_as_configured",
+      "disposition_reason": "Independent host execution is watching and recording, which is what it is set to do. When you are ready for it to block, run `innerwarden-config-sign exec-gate arm`.",
+      "effective_mode": "observe",
+      "effective_scope": [
+        {
+          "display_name": "agent workload `challenge-agent.service` (cgroup 13775145)",
+          "evidence": [
+            {
+              "freshness": {
+                "age_seconds": 0,
+                "budget_seconds": 30,
+                "observed_at": "2026-09-27T11:58:36.367245722Z",
+                "state": "fresh"
+              },
+              "id": "execution-gate-live-state",
+              "integrity": "verified",
+              "kind": "kernel_runtime_probe",
+              "observed_at": "2026-09-27T11:58:36.367245722Z",
+              "redaction": [],
+              "source": {
+                "authority": "canonical",
+                "completeness": "partial",
+                "id": "execution-gate-kernel-probe",
+                "kind": "kernel_state",
+                "limitations": [
+                  "verifies current map and BPF-LSM state; it does not attest the host kernel",
+                  "live convergence is a count superset of the signed baseline plus the divergence monitor, not a full rule-digest equivalence",
+                  "the enforcing program is attested by its kernel instruction-tag against the shipped gate; the host kernel and firmware beneath it are not attested here",
+                  "scope membership is resolved to a live workload via cgroupfs; a bare armed flag or member count alone would not prove it"
+                ],
+                "version": null
+              }
+            }
+          ],
+          "id": "cgroup:13775145",
+          "kind": "cgroup",
+          "verification": "host_verified"
+        }
+      ],
+      "evidence": [
+        {
+          "freshness": {
+            "age_seconds": 0,
+            "budget_seconds": 30,
+            "observed_at": "2026-09-27T11:58:36.367245722Z",
+            "state": "fresh"
+          },
+          "id": "execution-gate-live-state",
+          "integrity": "verified",
+          "kind": "kernel_runtime_probe",
+          "observed_at": "2026-09-27T11:58:36.367245722Z",
+          "redaction": [],
+          "source": {
+            "authority": "canonical",
+            "completeness": "partial",
+            "id": "execution-gate-kernel-probe",
+            "kind": "kernel_state",
+            "limitations": [
+              "verifies current map and BPF-LSM state; it does not attest the host kernel",
+              "live convergence is a count superset of the signed baseline plus the divergence monitor, not a full rule-digest equivalence",
+              "the enforcing program is attested by its kernel instruction-tag against the shipped gate; the host kernel and firmware beneath it are not attested here",
+              "scope membership is resolved to a live workload via cgroupfs; a bare armed flag or member count alone would not prove it"
+            ],
+            "version": null
+          }
+        }
+      ],
+      "freshness": {
+        "age_seconds": 0,
+        "budget_seconds": 30,
+        "observed_at": "2026-09-27T11:58:36.367245722Z",
+        "state": "fresh"
+      },
+      "id": "independent_host_execution",
+      "known_gaps": [],
+      "label": "Independent host execution",
+      "required_next_step": null
+    },
+    {
+      "capability_ids": [
+        "host_visibility"
+      ],
+      "claim_state": "visibility_only",
+      "convergence": {
+        "configured": {
+          "evidence": [
+            {
+              "freshness": {
+                "age_seconds": 14,
+                "budget_seconds": 3600,
+                "observed_at": "2026-09-27T11:58:21.461946574Z",
+                "state": "fresh"
+              },
+              "id": "collector-health-snapshot",
+              "integrity": "unverified",
+              "kind": "collector_health",
+              "observed_at": "2026-09-27T11:58:21.461946574Z",
+              "redaction": [],
+              "source": {
+                "authority": "canonical",
+                "completeness": "partial",
+                "id": "collector-health-snapshot",
+                "kind": "telemetry",
+                "limitations": [
+                  "boot-stamped snapshot; runtime death may not be reflected until the next producer update"
+                ],
+                "version": null
+              }
+            }
+          ],
+          "reason_code": null,
+          "state": "yes"
+        },
+        "enforcing": {
+          "evidence": [],
+          "reason_code": "visibility_capability",
+          "state": "not_applicable"
+        },
+        "loaded": {
+          "evidence": [
+            {
+              "freshness": {
+                "age_seconds": 14,
+                "budget_seconds": 3600,
+                "observed_at": "2026-09-27T11:58:21.461946574Z",
+                "state": "fresh"
+              },
+              "id": "collector-health-snapshot",
+              "integrity": "unverified",
+              "kind": "collector_health",
+              "observed_at": "2026-09-27T11:58:21.461946574Z",
+              "redaction": [],
+              "source": {
+                "authority": "canonical",
+                "completeness": "partial",
+                "id": "collector-health-snapshot",
+                "kind": "telemetry",
+                "limitations": [
+                  "boot-stamped snapshot; runtime death may not be reflected until the next producer update"
+                ],
+                "version": null
+              }
+            }
+          ],
+          "reason_code": null,
+          "state": "yes"
+        },
+        "running": {
+          "evidence": [
+            {
+              "freshness": {
+                "age_seconds": 14,
+                "budget_seconds": 3600,
+                "observed_at": "2026-09-27T11:58:21.461946574Z",
+                "state": "fresh"
+              },
+              "id": "collector-health-snapshot",
+              "integrity": "unverified",
+              "kind": "collector_health",
+              "observed_at": "2026-09-27T11:58:21.461946574Z",
+              "redaction": [],
+              "source": {
+                "authority": "canonical",
+                "completeness": "partial",
+                "id": "collector-health-snapshot",
+                "kind": "telemetry",
+                "limitations": [
+                  "boot-stamped snapshot; runtime death may not be reflected until the next producer update"
+                ],
+                "version": null
+              }
+            }
+          ],
+          "reason_code": null,
+          "state": "yes"
+        },
+        "verified_effective": {
+          "evidence": [],
+          "reason_code": "visibility_capability",
+          "state": "not_applicable"
+        }
+      },
+      "covered_action_classes": [],
+      "desired_mode": "observe",
+      "disposition": "working_as_configured",
+      "disposition_reason": "Host visibility is watching and recording, which is what it is set to do.",
+      "effective_mode": "observe",
+      "effective_scope": [
+        {
+          "display_name": "this host",
+          "evidence": [],
+          "id": "host:local",
+          "kind": "host",
+          "verification": "configured"
+        }
+      ],
+      "evidence": [
+        {
+          "freshness": {
+            "age_seconds": 14,
+            "budget_seconds": 3600,
+            "observed_at": "2026-09-27T11:58:21.461946574Z",
+            "state": "fresh"
+          },
+          "id": "collector-health-snapshot",
+          "integrity": "unverified",
+          "kind": "collector_health",
+          "observed_at": "2026-09-27T11:58:21.461946574Z",
+          "redaction": [],
+          "source": {
+            "authority": "canonical",
+            "completeness": "partial",
+            "id": "collector-health-snapshot",
+            "kind": "telemetry",
+            "limitations": [
+              "boot-stamped snapshot; runtime death may not be reflected until the next producer update"
+            ],
+            "version": null
+          }
+        }
+      ],
+      "freshness": {
+        "age_seconds": 14,
+        "budget_seconds": 3600,
+        "observed_at": "2026-09-27T11:58:21.461946574Z",
+        "state": "fresh"
+      },
+      "id": "host_visibility",
+      "known_gaps": [],
+      "label": "Host visibility",
+      "required_next_step": null
+    },
+    {
+      "capability_ids": [
+        "dns_resolution_control"
+      ],
+      "claim_state": "unknown",
+      "convergence": {
+        "configured": {
+          "evidence": [
+            {
+              "freshness": {
+                "age_seconds": 0,
+                "budget_seconds": 30,
+                "observed_at": "2026-09-27T11:58:35.872168556Z",
+                "state": "fresh"
+              },
+              "id": "dns_resolution_control-snapshot",
+              "integrity": "verified",
+              "kind": "control_snapshot",
+              "observed_at": "2026-09-27T11:58:35.872168556Z",
+              "redaction": [],
+              "source": {
+                "authority": "canonical",
+                "completeness": "partial",
+                "id": "dns-guard-live-probe",
+                "kind": "runtime_probe",
+                "limitations": [
+                  "verifies the resolver answers, its applied mode, the loaded policy, the scoped workload's resolver and the allowed/denied canary outcomes; direct-IP and DNS-over-HTTPS remain out-of-band boundaries"
+                ],
+                "version": null
+              }
+            }
+          ],
+          "reason_code": null,
+          "state": "yes"
+        },
+        "enforcing": {
+          "evidence": [],
+          "reason_code": "control_not_in_enforce",
+          "state": "not_applicable"
+        },
+        "loaded": {
+          "evidence": [
+            {
+              "freshness": {
+                "age_seconds": 0,
+                "budget_seconds": 30,
+                "observed_at": "2026-09-27T11:58:35.872168556Z",
+                "state": "fresh"
+              },
+              "id": "dns_resolution_control-snapshot",
+              "integrity": "verified",
+              "kind": "control_snapshot",
+              "observed_at": "2026-09-27T11:58:35.872168556Z",
+              "redaction": [],
+              "source": {
+                "authority": "canonical",
+                "completeness": "partial",
+                "id": "dns-guard-live-probe",
+                "kind": "runtime_probe",
+                "limitations": [
+                  "verifies the resolver answers, its applied mode, the loaded policy, the scoped workload's resolver and the allowed/denied canary outcomes; direct-IP and DNS-over-HTTPS remain out-of-band boundaries"
+                ],
+                "version": null
+              }
+            }
+          ],
+          "reason_code": null,
+          "state": "yes"
+        },
+        "running": {
+          "evidence": [
+            {
+              "freshness": {
+                "age_seconds": 0,
+                "budget_seconds": 30,
+                "observed_at": "2026-09-27T11:58:35.872168556Z",
+                "state": "fresh"
+              },
+              "id": "dns_resolution_control-snapshot",
+              "integrity": "verified",
+              "kind": "control_snapshot",
+              "observed_at": "2026-09-27T11:58:35.872168556Z",
+              "redaction": [],
+              "source": {
+                "authority": "canonical",
+                "completeness": "partial",
+                "id": "dns-guard-live-probe",
+                "kind": "runtime_probe",
+                "limitations": [
+                  "verifies the resolver answers, its applied mode, the loaded policy, the scoped workload's resolver and the allowed/denied canary outcomes; direct-IP and DNS-over-HTTPS remain out-of-band boundaries"
+                ],
+                "version": null
+              }
+            }
+          ],
+          "reason_code": null,
+          "state": "yes"
+        },
+        "verified_effective": {
+          "evidence": [],
+          "reason_code": "dns_guard_state_unreadable",
+          "state": "unknown"
+        }
+      },
+      "covered_action_classes": [],
+      "desired_mode": "observe",
+      "disposition": "cannot_verify",
+      "disposition_reason": "DNS resolution control could not be read on this host, so we will not claim either way.",
+      "effective_mode": "unknown",
+      "effective_scope": [
+        {
+          "display_name": "this host",
+          "evidence": [],
+          "id": "host:local",
+          "kind": "host",
+          "verification": "configured"
+        }
+      ],
+      "evidence": [
+        {
+          "freshness": {
+            "age_seconds": 0,
+            "budget_seconds": 30,
+            "observed_at": "2026-09-27T11:58:35.872168556Z",
+            "state": "fresh"
+          },
+          "id": "dns_resolution_control-snapshot",
+          "integrity": "verified",
+          "kind": "control_snapshot",
+          "observed_at": "2026-09-27T11:58:35.872168556Z",
+          "redaction": [],
+          "source": {
+            "authority": "canonical",
+            "completeness": "partial",
+            "id": "dns-guard-live-probe",
+            "kind": "runtime_probe",
+            "limitations": [
+              "verifies the resolver answers, its applied mode, the loaded policy, the scoped workload's resolver and the allowed/denied canary outcomes; direct-IP and DNS-over-HTTPS remain out-of-band boundaries"
+            ],
+            "version": null
+          }
+        }
+      ],
+      "freshness": {
+        "age_seconds": 0,
+        "budget_seconds": 30,
+        "observed_at": "2026-09-27T11:58:35.872168556Z",
+        "state": "fresh"
+      },
+      "id": "dns_resolution_control-layer",
+      "known_gaps": [
+        {
+          "action_classes": [
+            "dns_resolution"
+          ],
+          "affected_scope": [
+            {
+              "display_name": "this host",
+              "evidence": [],
+              "id": "host:local",
+              "kind": "host",
+              "verification": "configured"
+            }
+          ],
+          "capability_id": "dns_resolution_control",
+          "evidence": [
+            {
+              "freshness": {
+                "age_seconds": 0,
+                "budget_seconds": 30,
+                "observed_at": "2026-09-27T11:58:35.872168556Z",
+                "state": "fresh"
+              },
+              "id": "dns_resolution_control-snapshot",
+              "integrity": "verified",
+              "kind": "control_snapshot",
+              "observed_at": "2026-09-27T11:58:35.872168556Z",
+              "redaction": [],
+              "source": {
+                "authority": "canonical",
+                "completeness": "partial",
+                "id": "dns-guard-live-probe",
+                "kind": "runtime_probe",
+                "limitations": [
+                  "verifies the resolver answers, its applied mode, the loaded policy, the scoped workload's resolver and the allowed/denied canary outcomes; direct-IP and DNS-over-HTTPS remain out-of-band boundaries"
+                ],
+                "version": null
+              }
+            }
+          ],
+          "id": "dns_resolution_control-coverage-gap",
+          "next_step": "close the uncovered path(s): DNS resolution control is not fully verified as functionally enforcing for the scoped workload",
+          "state": "degraded"
+        }
+      ],
+      "label": "DNS resolution control",
+      "required_next_step": null
+    },
+    {
+      "capability_ids": [
+        "secret_access_control"
+      ],
+      "claim_state": "not_covered",
+      "convergence": {
+        "configured": {
+          "evidence": [
+            {
+              "freshness": {
+                "age_seconds": 0,
+                "budget_seconds": 30,
+                "observed_at": "2026-09-27T11:58:36.367245722Z",
+                "state": "fresh"
+              },
+              "id": "secret_access_control-snapshot",
+              "integrity": "verified",
+              "kind": "control_snapshot",
+              "observed_at": "2026-09-27T11:58:36.367245722Z",
+              "redaction": [],
+              "source": {
+                "authority": "canonical",
+                "completeness": "partial",
+                "id": "secret-read-guard-kernel-probe",
+                "kind": "kernel_state",
+                "limitations": [
+                  "attests the attached program, armed mode and agent scope; it does not attest the host kernel",
+                  "the attached program's build was not recognised on this kernel, so the hook is confirmed present and armed but not confirmed to be the shipped one"
+                ],
+                "version": null
+              }
+            }
+          ],
+          "reason_code": "control_not_configured",
+          "state": "no"
+        },
+        "enforcing": {
+          "evidence": [
+            {
+              "freshness": {
+                "age_seconds": 0,
+                "budget_seconds": 30,
+                "observed_at": "2026-09-27T11:58:36.367245722Z",
+                "state": "fresh"
+              },
+              "id": "secret_access_control-snapshot",
+              "integrity": "verified",
+              "kind": "control_snapshot",
+              "observed_at": "2026-09-27T11:58:36.367245722Z",
+              "redaction": [],
+              "source": {
+                "authority": "canonical",
+                "completeness": "partial",
+                "id": "secret-read-guard-kernel-probe",
+                "kind": "kernel_state",
+                "limitations": [
+                  "attests the attached program, armed mode and agent scope; it does not attest the host kernel",
+                  "the attached program's build was not recognised on this kernel, so the hook is confirmed present and armed but not confirmed to be the shipped one"
+                ],
+                "version": null
+              }
+            }
+          ],
+          "reason_code": "control_not_configured",
+          "state": "no"
+        },
+        "loaded": {
+          "evidence": [
+            {
+              "freshness": {
+                "age_seconds": 0,
+                "budget_seconds": 30,
+                "observed_at": "2026-09-27T11:58:36.367245722Z",
+                "state": "fresh"
+              },
+              "id": "secret_access_control-snapshot",
+              "integrity": "verified",
+              "kind": "control_snapshot",
+              "observed_at": "2026-09-27T11:58:36.367245722Z",
+              "redaction": [],
+              "source": {
+                "authority": "canonical",
+                "completeness": "partial",
+                "id": "secret-read-guard-kernel-probe",
+                "kind": "kernel_state",
+                "limitations": [
+                  "attests the attached program, armed mode and agent scope; it does not attest the host kernel",
+                  "the attached program's build was not recognised on this kernel, so the hook is confirmed present and armed but not confirmed to be the shipped one"
+                ],
+                "version": null
+              }
+            }
+          ],
+          "reason_code": "control_not_configured",
+          "state": "no"
+        },
+        "running": {
+          "evidence": [
+            {
+              "freshness": {
+                "age_seconds": 0,
+                "budget_seconds": 30,
+                "observed_at": "2026-09-27T11:58:36.367245722Z",
+                "state": "fresh"
+              },
+              "id": "secret_access_control-snapshot",
+              "integrity": "verified",
+              "kind": "control_snapshot",
+              "observed_at": "2026-09-27T11:58:36.367245722Z",
+              "redaction": [],
+              "source": {
+                "authority": "canonical",
+                "completeness": "partial",
+                "id": "secret-read-guard-kernel-probe",
+                "kind": "kernel_state",
+                "limitations": [
+                  "attests the attached program, armed mode and agent scope; it does not attest the host kernel",
+                  "the attached program's build was not recognised on this kernel, so the hook is confirmed present and armed but not confirmed to be the shipped one"
+                ],
+                "version": null
+              }
+            }
+          ],
+          "reason_code": "control_not_configured",
+          "state": "no"
+        },
+        "verified_effective": {
+          "evidence": [],
+          "reason_code": "control_not_configured",
+          "state": "no"
+        }
+      },
+      "covered_action_classes": [],
+      "desired_mode": "disabled",
+      "disposition": "not_enabled",
+      "disposition_reason": "Secret access control has not been turned on on this host.",
+      "effective_mode": "disabled",
+      "effective_scope": [
+        {
+          "display_name": "agent workload `challenge-agent.service` (cgroup 13775145)",
+          "evidence": [
+            {
+              "freshness": {
+                "age_seconds": 0,
+                "budget_seconds": 30,
+                "observed_at": "2026-09-27T11:58:36.367245722Z",
+                "state": "fresh"
+              },
+              "id": "secret-read-guard-scope",
+              "integrity": "verified",
+              "kind": "kernel_runtime_probe",
+              "observed_at": "2026-09-27T11:58:36.367245722Z",
+              "redaction": [],
+              "source": {
+                "authority": "canonical",
+                "completeness": "complete",
+                "id": "secret-read-guard-kernel-probe",
+                "kind": "kernel_state",
+                "limitations": [
+                  "cgroup membership resolved via cgroupfs (namespace-independent)"
+                ],
+                "version": null
+              }
+            }
+          ],
+          "id": "cgroup:13775145",
+          "kind": "cgroup",
+          "verification": "host_verified"
+        }
+      ],
+      "evidence": [
+        {
+          "freshness": {
+            "age_seconds": 0,
+            "budget_seconds": 30,
+            "observed_at": "2026-09-27T11:58:36.367245722Z",
+            "state": "fresh"
+          },
+          "id": "secret_access_control-snapshot",
+          "integrity": "verified",
+          "kind": "control_snapshot",
+          "observed_at": "2026-09-27T11:58:36.367245722Z",
+          "redaction": [],
+          "source": {
+            "authority": "canonical",
+            "completeness": "partial",
+            "id": "secret-read-guard-kernel-probe",
+            "kind": "kernel_state",
+            "limitations": [
+              "attests the attached program, armed mode and agent scope; it does not attest the host kernel",
+              "the attached program's build was not recognised on this kernel, so the hook is confirmed present and armed but not confirmed to be the shipped one"
+            ],
+            "version": null
+          }
+        }
+      ],
+      "freshness": {
+        "age_seconds": 0,
+        "budget_seconds": 30,
+        "observed_at": "2026-09-27T11:58:36.367245722Z",
+        "state": "fresh"
+      },
+      "id": "secret_access_control-layer",
+      "known_gaps": [
+        {
+          "action_classes": [
+            "secret_read"
+          ],
+          "affected_scope": [
+            {
+              "display_name": "agent workload `challenge-agent.service` (cgroup 13775145)",
+              "evidence": [
+                {
+                  "freshness": {
+                    "age_seconds": 0,
+                    "budget_seconds": 30,
+                    "observed_at": "2026-09-27T11:58:36.367245722Z",
+                    "state": "fresh"
+                  },
+                  "id": "secret-read-guard-scope",
+                  "integrity": "verified",
+                  "kind": "kernel_runtime_probe",
+                  "observed_at": "2026-09-27T11:58:36.367245722Z",
+                  "redaction": [],
+                  "source": {
+                    "authority": "canonical",
+                    "completeness": "complete",
+                    "id": "secret-read-guard-kernel-probe",
+                    "kind": "kernel_state",
+                    "limitations": [
+                      "cgroup membership resolved via cgroupfs (namespace-independent)"
+                    ],
+                    "version": null
+                  }
+                }
+              ],
+              "id": "cgroup:13775145",
+              "kind": "cgroup",
+              "verification": "host_verified"
+            }
+          ],
+          "capability_id": "secret_access_control",
+          "evidence": [
+            {
+              "freshness": {
+                "age_seconds": 0,
+                "budget_seconds": 30,
+                "observed_at": "2026-09-27T11:58:36.367245722Z",
+                "state": "fresh"
+              },
+              "id": "secret_access_control-snapshot",
+              "integrity": "verified",
+              "kind": "control_snapshot",
+              "observed_at": "2026-09-27T11:58:36.367245722Z",
+              "redaction": [],
+              "source": {
+                "authority": "canonical",
+                "completeness": "partial",
+                "id": "secret-read-guard-kernel-probe",
+                "kind": "kernel_state",
+                "limitations": [
+                  "attests the attached program, armed mode and agent scope; it does not attest the host kernel",
+                  "the attached program's build was not recognised on this kernel, so the hook is confirmed present and armed but not confirmed to be the shipped one"
+                ],
+                "version": null
+              }
+            }
+          ],
+          "id": "secret_access_control-coverage-gap",
+          "next_step": "close the uncovered path(s): the declared secret-read protection is not fully verified for every declared path",
+          "state": "degraded"
+        }
+      ],
+      "label": "Secret access control",
+      "required_next_step": null
+    },
+    {
+      "capability_ids": [
+        "response_controls"
+      ],
+      "claim_state": "active",
+      "convergence": {
+        "configured": {
+          "evidence": [
+            {
+              "freshness": {
+                "age_seconds": 24,
+                "budget_seconds": 30,
+                "observed_at": "2026-09-27T11:58:11.371814785Z",
+                "state": "fresh"
+              },
+              "id": "response_controls-snapshot",
+              "integrity": "verified",
+              "kind": "control_snapshot",
+              "observed_at": "2026-09-27T11:58:11.371814785Z",
+              "redaction": [],
+              "source": {
+                "authority": "canonical",
+                "completeness": "complete",
+                "id": "response-verification",
+                "kind": "response_lifecycle",
+                "limitations": [
+                  "backend ufw; last functional verification 2026-09-27T11:49:43.659773990+00:00; 851 active block(s) (informational)"
+                ],
+                "version": "3"
+              }
+            }
+          ],
+          "reason_code": null,
+          "state": "yes"
+        },
+        "enforcing": {
+          "evidence": [
+            {
+              "freshness": {
+                "age_seconds": 24,
+                "budget_seconds": 30,
+                "observed_at": "2026-09-27T11:58:11.371814785Z",
+                "state": "fresh"
+              },
+              "id": "response_controls-snapshot",
+              "integrity": "verified",
+              "kind": "control_snapshot",
+              "observed_at": "2026-09-27T11:58:11.371814785Z",
+              "redaction": [],
+              "source": {
+                "authority": "canonical",
+                "completeness": "complete",
+                "id": "response-verification",
+                "kind": "response_lifecycle",
+                "limitations": [
+                  "backend ufw; last functional verification 2026-09-27T11:49:43.659773990+00:00; 851 active block(s) (informational)"
+                ],
+                "version": "3"
+              }
+            }
+          ],
+          "reason_code": null,
+          "state": "yes"
+        },
+        "loaded": {
+          "evidence": [
+            {
+              "freshness": {
+                "age_seconds": 24,
+                "budget_seconds": 30,
+                "observed_at": "2026-09-27T11:58:11.371814785Z",
+                "state": "fresh"
+              },
+              "id": "response_controls-snapshot",
+              "integrity": "verified",
+              "kind": "control_snapshot",
+              "observed_at": "2026-09-27T11:58:11.371814785Z",
+              "redaction": [],
+              "source": {
+                "authority": "canonical",
+                "completeness": "complete",
+                "id": "response-verification",
+                "kind": "response_lifecycle",
+                "limitations": [
+                  "backend ufw; last functional verification 2026-09-27T11:49:43.659773990+00:00; 851 active block(s) (informational)"
+                ],
+                "version": "3"
+              }
+            }
+          ],
+          "reason_code": null,
+          "state": "yes"
+        },
+        "running": {
+          "evidence": [
+            {
+              "freshness": {
+                "age_seconds": 24,
+                "budget_seconds": 30,
+                "observed_at": "2026-09-27T11:58:11.371814785Z",
+                "state": "fresh"
+              },
+              "id": "response_controls-snapshot",
+              "integrity": "verified",
+              "kind": "control_snapshot",
+              "observed_at": "2026-09-27T11:58:11.371814785Z",
+              "redaction": [],
+              "source": {
+                "authority": "canonical",
+                "completeness": "complete",
+                "id": "response-verification",
+                "kind": "response_lifecycle",
+                "limitations": [
+                  "backend ufw; last functional verification 2026-09-27T11:49:43.659773990+00:00; 851 active block(s) (informational)"
+                ],
+                "version": "3"
+              }
+            }
+          ],
+          "reason_code": null,
+          "state": "yes"
+        },
+        "verified_effective": {
+          "evidence": [
+            {
+              "freshness": {
+                "age_seconds": 24,
+                "budget_seconds": 30,
+                "observed_at": "2026-09-27T11:58:11.371814785Z",
+                "state": "fresh"
+              },
+              "id": "response_controls-snapshot",
+              "integrity": "verified",
+              "kind": "control_snapshot",
+              "observed_at": "2026-09-27T11:58:11.371814785Z",
+              "redaction": [],
+              "source": {
+                "authority": "canonical",
+                "completeness": "complete",
+                "id": "response-verification",
+                "kind": "response_lifecycle",
+                "limitations": [
+                  "backend ufw; last functional verification 2026-09-27T11:49:43.659773990+00:00; 851 active block(s) (informational)"
+                ],
+                "version": "3"
+              }
+            }
+          ],
+          "reason_code": null,
+          "state": "yes"
+        }
+      },
+      "covered_action_classes": [
+        "network_block",
+        "process_response"
+      ],
+      "desired_mode": "enforce",
+      "disposition": "proven",
+      "disposition_reason": "Response controls is blocking, and that was verified on this host.",
+      "effective_mode": "enforce",
+      "effective_scope": [
+        {
+          "display_name": "this host",
+          "evidence": [
+            {
+              "freshness": {
+                "age_seconds": 507,
+                "budget_seconds": 3600,
+                "observed_at": "2026-09-27T11:49:43.659773990Z",
+                "state": "fresh"
+              },
+              "id": "response-canary-scope",
+              "integrity": "verified",
+              "kind": "response_backend_canary",
+              "observed_at": "2026-09-27T11:49:43.659773990Z",
+              "redaction": [],
+              "source": {
+                "authority": "canonical",
+                "completeness": "complete",
+                "id": "response-verification-canary",
+                "kind": "runtime_probe",
+                "limitations": [
+                  "a firewall canary: `ufw` applied, read back and removed a real rule; 851 active block(s)"
+                ],
+                "version": null
+              }
+            }
+          ],
+          "id": "host",
+          "kind": "host",
+          "verification": "host_verified"
+        }
+      ],
+      "evidence": [
+        {
+          "freshness": {
+            "age_seconds": 24,
+            "budget_seconds": 30,
+            "observed_at": "2026-09-27T11:58:11.371814785Z",
+            "state": "fresh"
+          },
+          "id": "response_controls-snapshot",
+          "integrity": "verified",
+          "kind": "control_snapshot",
+          "observed_at": "2026-09-27T11:58:11.371814785Z",
+          "redaction": [],
+          "source": {
+            "authority": "canonical",
+            "completeness": "complete",
+            "id": "response-verification",
+            "kind": "response_lifecycle",
+            "limitations": [
+              "backend ufw; last functional verification 2026-09-27T11:49:43.659773990+00:00; 851 active block(s) (informational)"
+            ],
+            "version": "3"
+          }
+        }
+      ],
+      "freshness": {
+        "age_seconds": 24,
+        "budget_seconds": 30,
+        "observed_at": "2026-09-27T11:58:11.371814785Z",
+        "state": "fresh"
+      },
+      "id": "response_controls-layer",
+      "known_gaps": [],
+      "label": "Response controls",
+      "required_next_step": null
+    }
+  ],
+  "gaps": [
+    {
+      "action_classes": [
+        "process_execution"
+      ],
+      "affected_scope": [
+        {
+          "display_name": "agent workload `challenge-agent.service` (cgroup 13775145)",
+          "evidence": [
+            {
+              "freshness": {
+                "age_seconds": 0,
+                "budget_seconds": 30,
+                "observed_at": "2026-09-27T11:58:36.367245722Z",
+                "state": "fresh"
+              },
+              "id": "execution-gate-live-state",
+              "integrity": "verified",
+              "kind": "kernel_runtime_probe",
+              "observed_at": "2026-09-27T11:58:36.367245722Z",
+              "redaction": [],
+              "source": {
+                "authority": "canonical",
+                "completeness": "partial",
+                "id": "execution-gate-kernel-probe",
+                "kind": "kernel_state",
+                "limitations": [
+                  "verifies current map and BPF-LSM state; it does not attest the host kernel",
+                  "live convergence is a count superset of the signed baseline plus the divergence monitor, not a full rule-digest equivalence",
+                  "the enforcing program is attested by its kernel instruction-tag against the shipped gate; the host kernel and firmware beneath it are not attested here",
+                  "scope membership is resolved to a live workload via cgroupfs; a bare armed flag or member count alone would not prove it"
+                ],
+                "version": null
+              }
+            }
+          ],
+          "id": "cgroup:13775145",
+          "kind": "cgroup",
+          "verification": "host_verified"
+        }
+      ],
+      "capability_id": "kernel_execution_control",
+      "evidence": [
+        {
+          "freshness": {
+            "age_seconds": 0,
+            "budget_seconds": 30,
+            "observed_at": "2026-09-27T11:58:36.367245722Z",
+            "state": "fresh"
+          },
+          "id": "execution-gate-live-state",
+          "integrity": "verified",
+          "kind": "kernel_runtime_probe",
+          "observed_at": "2026-09-27T11:58:36.367245722Z",
+          "redaction": [],
+          "source": {
+            "authority": "canonical",
+            "completeness": "partial",
+            "id": "execution-gate-kernel-probe",
+            "kind": "kernel_state",
+            "limitations": [
+              "verifies current map and BPF-LSM state; it does not attest the host kernel",
+              "live convergence is a count superset of the signed baseline plus the divergence monitor, not a full rule-digest equivalence",
+              "the enforcing program is attested by its kernel instruction-tag against the shipped gate; the host kernel and firmware beneath it are not attested here",
+              "scope membership is resolved to a live workload via cgroupfs; a bare armed flag or member count alone would not prove it"
+            ],
+            "version": null
+          }
+        }
+      ],
+      "id": "kernel-execution-effectiveness-gap",
+      "next_step": "compare signed and live rule content or digests and verify the expected BPF program attachment and provenance",
+      "state": "unknown"
+    },
+    {
+      "action_classes": [
+        "dns_resolution"
+      ],
+      "affected_scope": [
+        {
+          "display_name": "this host",
+          "evidence": [],
+          "id": "host:local",
+          "kind": "host",
+          "verification": "configured"
+        }
+      ],
+      "capability_id": "dns_resolution_control",
+      "evidence": [
+        {
+          "freshness": {
+            "age_seconds": 0,
+            "budget_seconds": 30,
+            "observed_at": "2026-09-27T11:58:35.872168556Z",
+            "state": "fresh"
+          },
+          "id": "dns_resolution_control-snapshot",
+          "integrity": "verified",
+          "kind": "control_snapshot",
+          "observed_at": "2026-09-27T11:58:35.872168556Z",
+          "redaction": [],
+          "source": {
+            "authority": "canonical",
+            "completeness": "partial",
+            "id": "dns-guard-live-probe",
+            "kind": "runtime_probe",
+            "limitations": [
+              "verifies the resolver answers, its applied mode, the loaded policy, the scoped workload's resolver and the allowed/denied canary outcomes; direct-IP and DNS-over-HTTPS remain out-of-band boundaries"
+            ],
+            "version": null
+          }
+        }
+      ],
+      "id": "dns_resolution_control-coverage-gap",
+      "next_step": "close the uncovered path(s): DNS resolution control is not fully verified as functionally enforcing for the scoped workload",
+      "state": "degraded"
+    },
+    {
+      "action_classes": [
+        "secret_read"
+      ],
+      "affected_scope": [
+        {
+          "display_name": "agent workload `challenge-agent.service` (cgroup 13775145)",
+          "evidence": [
+            {
+              "freshness": {
+                "age_seconds": 0,
+                "budget_seconds": 30,
+                "observed_at": "2026-09-27T11:58:36.367245722Z",
+                "state": "fresh"
+              },
+              "id": "secret-read-guard-scope",
+              "integrity": "verified",
+              "kind": "kernel_runtime_probe",
+              "observed_at": "2026-09-27T11:58:36.367245722Z",
+              "redaction": [],
+              "source": {
+                "authority": "canonical",
+                "completeness": "complete",
+                "id": "secret-read-guard-kernel-probe",
+                "kind": "kernel_state",
+                "limitations": [
+                  "cgroup membership resolved via cgroupfs (namespace-independent)"
+                ],
+                "version": null
+              }
+            }
+          ],
+          "id": "cgroup:13775145",
+          "kind": "cgroup",
+          "verification": "host_verified"
+        }
+      ],
+      "capability_id": "secret_access_control",
+      "evidence": [
+        {
+          "freshness": {
+            "age_seconds": 0,
+            "budget_seconds": 30,
+            "observed_at": "2026-09-27T11:58:36.367245722Z",
+            "state": "fresh"
+          },
+          "id": "secret_access_control-snapshot",
+          "integrity": "verified",
+          "kind": "control_snapshot",
+          "observed_at": "2026-09-27T11:58:36.367245722Z",
+          "redaction": [],
+          "source": {
+            "authority": "canonical",
+            "completeness": "partial",
+            "id": "secret-read-guard-kernel-probe",
+            "kind": "kernel_state",
+            "limitations": [
+              "attests the attached program, armed mode and agent scope; it does not attest the host kernel",
+              "the attached program's build was not recognised on this kernel, so the hook is confirmed present and armed but not confirmed to be the shipped one"
+            ],
+            "version": null
+          }
+        }
+      ],
+      "id": "secret_access_control-coverage-gap",
+      "next_step": "close the uncovered path(s): the declared secret-read protection is not fully verified for every declared path",
+      "state": "degraded"
+    }
+  ],
+  "summary": "5 host controls: 1 protecting, 2 working, 1 not turned on, 1 we cannot confirm. 1 step is yours.",
+  "enforcing_count": 1,
+  "control_count": 5,
+  "verdict": {
+    "total": 5,
+    "protecting": 1,
+    "containing_unproven": 0,
+    "working": 2,
+    "not_enabled": 1,
+    "cannot_verify": 1,
+    "needs_operator": 0,
+    "on": 3,
+    "waiting": 1,
+    "softened": [],
+    "sentence": "5 host controls: 1 protecting, 2 working, 1 not turned on, 1 we cannot confirm. 1 step is yours.",
+    "calm": false
+  }
+}

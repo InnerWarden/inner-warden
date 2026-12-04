@@ -17,11 +17,16 @@ import type { ProtectionLayer } from "../api/v1";
  *  - `innerwarden`: it blocks, and the last proof (that the kernel program
  *    enforcing it is the one this server's sensor loaded) could not be read.
  *    Nothing for the reader to change; a new check reads it again.
+ *  - `optional`: the host reports it not turned on. Turning a guard on is the
+ *    reader's choice, never a fault, so it wears no "Your step" and names no
+ *    missing stage: every stage of a guard that is off is "no", and printing
+ *    "Missing: Configured" beside its card's "Nothing is wrong" gave the one
+ *    guard two readings. It is not counted among the steps that are yours.
  *
  * Read only from what the host sent (`convergence`, its reason codes and its
  * own sentences); a stage it did not explain reads `unknown`, never a guess.
  */
-export type LastStepOwner = "done" | "watch_only" | "you" | "innerwarden" | "unknown";
+export type LastStepOwner = "done" | "watch_only" | "you" | "innerwarden" | "optional" | "unknown";
 
 export type LastStep = {
   owner: LastStepOwner;
@@ -51,10 +56,21 @@ export function commandIn(sentence: string | null | undefined): string | undefin
 }
 
 /** PURE. See `LastStepOwner`. */
-export function lastStep(layer: Pick<ProtectionLayer, "convergence" | "disposition_reason" | "known_gaps">): LastStep {
+export function lastStep(layer: Pick<ProtectionLayer, "convergence" | "disposition_reason" | "known_gaps" | "disposition">): LastStep {
   const c = layer.convergence;
   const gapStep = layer.known_gaps.find((gap) => gap.next_step.trim() !== "")?.next_step;
   if (c.verified_effective.state === "yes") return { owner: "done", why: "Verified on this host." };
+  // Read from the host's own disposition, never guessed from the stages: a
+  // guard that is configured and failing also has stages at "no".
+  if (layer.disposition === "not_enabled") {
+    // The command stays on the guard's own card below, in the host's sentence;
+    // here it would sit under a line saying nothing is needed.
+    const how = commandIn(layer.disposition_reason) ?? commandIn(gapStep);
+    return {
+      owner: "optional",
+      why: `Not turned on, and that is your choice: nothing is wrong while it is off.${how === undefined ? "" : " Its card below has the command that turns it on."}`,
+    };
+  }
   if (c.enforcing.state === "not_applicable" && c.verified_effective.state === "not_applicable" && c.running.state === "yes") {
     if (c.enforcing.reason_code === "control_not_in_enforce") {
       return {

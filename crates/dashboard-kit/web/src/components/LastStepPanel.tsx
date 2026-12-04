@@ -7,6 +7,9 @@ const OWNER_CHIP: Record<Exclude<LastStepOwner, "done">, { label: string; classN
   you: { label: "Your step", className: "border-amber-200 bg-amber-50 text-amber-900" },
   innerwarden: { label: "Ours", className: "border-slate-300 bg-white text-slate-700" },
   watch_only: { label: "Nothing to do", className: "border-cyan-200 bg-cyan-50 text-cyan-800" },
+  // Neutral, like the "Not turned on" chip on the guard's own card: a guard
+  // that is off asks for nothing, so it never wears amber here.
+  optional: { label: "Optional", className: "border-slate-200 bg-slate-50 text-slate-700" },
   unknown: { label: "Not explained", className: "border-dashed border-slate-300 bg-white text-slate-600" },
 };
 
