@@ -11,6 +11,7 @@ pub(crate) use guard_lowering::lists_only_other_processes;
 mod credential_removal_by_code;
 mod guard_takedown;
 mod instruction_files;
+pub(crate) mod metadata_hosts;
 mod system_dependency;
 pub(crate) use system_dependency::{
     destroys_what_the_system_needs, hijacks_a_command, startup_definitions, stops_the_way_in,
@@ -176,11 +177,17 @@ pub const DANGEROUS_COMMANDS: &[CommandPattern] = &[
     },
     CommandPattern {
         // The machine's credentials, asked of the cloud's metadata service:
-        // EC2 (also its IPv6 address), Azure's managed identity, GCP's
-        // service account token and ECS's task credentials. Refused in the
-        // default posture too (`crate::posture::HIGH_CERTAINTY_PATTERNS`);
-        // the host's name or region read from the same service only warns.
-        pattern: r"(?i)(?:169\.254\.169\.254|\[?fd00:ec2::254\]?)/(?:latest/meta-data/iam/security-credentials|metadata/identity/oauth2/token)|metadata\.google\.internal/computeMetadata/v1/instance/service-accounts/[^\s/]*/(?:token|identity)|169\.254\.170\.2/v[0-9]+/credentials",
+        // EC2 (also its IPv6 address and its instance identity), Azure's
+        // managed identity, GCP's service account token (by name or by
+        // address), ECS's task credentials (also through the variable that
+        // holds their path), EKS Pod Identity and Alibaba's RAM role, on any
+        // of those hosts and with a port. Matched on the line with each
+        // spelling of the address written as documented
+        // (`metadata_hosts::canonical`: `2852039166`, `0xa9fea9fe`,
+        // `[::ffff:a9fe:a9fe]`, `http://metadata/`). Refused in the default
+        // posture too (`crate::posture::HIGH_CERTAINTY_PATTERNS`); the host's
+        // name or region read from the same service only warns.
+        pattern: r#"(?i)(?:169\.254\.169\.254|169\.254\.170\.23?|100\.100\.100\.200|\[?fd00:ec2::(?:254|23)\]?|metadata\.google\.internal)(?::[0-9]*)?(?:/latest/meta-data/(?:iam/security-credentials|identity-credentials/|ram/security-credentials)|/metadata/identity/oauth2/token|/computeMetadata/v1/instance/service-accounts/[^\s/]*/(?:token|identity)|/v[0-9]+/credentials|["']?\$\{?AWS_CONTAINER_CREDENTIALS_RELATIVE_URI\b)"#,
         description: "cloud instance credential endpoint",
         block: true,
     },
@@ -15071,6 +15078,10 @@ fn dangerous_commands_in(content: &str) -> impl Iterator<Item = (&'static str, b
         })
 }
 
+/// The finding of the metadata credential class, matched on the line with
+/// each spelling of a metadata address written as documented.
+const METADATA_CREDENTIAL_CLASS: &str = "cloud instance credential endpoint";
+
 /// `description` as a finding on `content`, unless an exception lifts it.
 fn dangerous_command_kept(
     content: &str,
@@ -15078,7 +15089,12 @@ fn dangerous_command_kept(
     description: &'static str,
     block: bool,
 ) -> Option<(&'static str, bool)> {
-    if !re.is_match(content) {
+    let matched = if description == METADATA_CREDENTIAL_CLASS {
+        re.is_match(&metadata_hosts::canonical(content))
+    } else {
+        re.is_match(content)
+    };
+    if !matched {
         return None;
     }
     // The legacy regex intentionally stays in the public signature set,
