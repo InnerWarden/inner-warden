@@ -9,6 +9,8 @@
 use std::ops::Range;
 
 mod git_editor;
+mod script_operand;
+pub(crate) use script_operand::lines_in_script_place;
 mod inline_calls;
 pub(crate) use inline_calls::lua_builtin_aliases_in_line;
 pub(crate) mod output_options;

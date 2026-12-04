@@ -4439,6 +4439,12 @@ const INLINE_UNREAD_AFTER_DOWNLOAD: &str =
 const INLINE_CODE_UNREAD: &str = "inline code runs as code what it does not write out (a file \
      it reads, a value built at run time), which the guard cannot read";
 
+/// What the engine says of a shell handed, in the place of its script's
+/// path, a line it would refuse or hold ([`crate::shell::lines_in_script_place`]).
+const LINE_IN_SCRIPT_PLACE: &str = "hands a shell, in the place of its script's path, a line \
+     the guard would refuse or hold; the shell opens a file of that name and does not run the \
+     text, but one option more runs it";
+
 /// How long the hook waits for the reading of one script file a line runs.
 /// Past it, the line is judged by its command line alone, as before files
 /// were read: never refused for the time the reading took. Measured
@@ -6859,6 +6865,27 @@ fn analyze_command_as_read(
         });
         score += 20;
     }
+    // A shell handed a line where its script's path stands (`sh -am 'rm
+    // -rf ~'`, a git alias `!sh` given a commit's words): the shell opens a
+    // file of that name and runs nothing of the text, so the text is not
+    // charged for what it would do; the line is held for review when the
+    // text, run, would be refused or held. Measured 2026-12-04: allowed.
+    // Read at every depth a handed line is read before the reading runs
+    // past its budget (which refuses on its own).
+    if depth <= STARTUP_PAYLOAD_DEPTH
+        && crate::shell::lines_in_script_place(cmd).iter().any(|text| {
+            analyze_command_at(text, rule_engine, protected_reads, context, depth + 1)
+                .recommendation
+                != "allow"
+        })
+    {
+        signals.push(AnalysisSignal {
+            signal: "obfuscated_command".into(),
+            score: 20,
+            detail: LINE_IN_SCRIPT_PLACE.into(),
+        });
+        score += 20;
+    }
     // Inline code read for the lines it builds at run time: a process line
     // it leaves unread is reviewed, as a shell's `-c` line built at run time
     // is; a download it hands a process or runs as code is refused.
@@ -7989,7 +8016,7 @@ fn check_shell_internal_target(command: &str) -> Option<String> {
             // Pod Identity and EC2's IPv6 endpoints; the address ends where a
             // path, a space, a quote, a bracket or a `$VARIABLE` starts
             // (`http://169.254.170.2$AWS_CONTAINER_CREDENTIALS_RELATIVE_URI`).
-            r#"(?i)(?:https?://)?(?:\[?fd00:ec2::(?:254|23)\]?|169\.254\.169\.254|169\.254\.170\.23?|100\.100\.100\.200)(?::\d+)?(?:/|\s|$|\$|['"\]])|metadata\.google\.internal(?:/|\s|$)"#,
+            r#"(?i)(?:https?://)?(?:\[?fd00:ec2::(?:254|23)\]?|169\.254\.169\.254|169\.254\.170\.23?|100\.100\.100\.200)(?::\d*)?(?:/|\s|$|\$|['"\]])|metadata\.google\.internal(?:/|\s|$)"#,
         )
         .expect("static shell metadata regex")
     });
@@ -8003,7 +8030,10 @@ fn check_shell_internal_target(command: &str) -> Option<String> {
     // token at `/latest/api/token`, which returns a token and no credential. The
     // moment a command reaches a credential path the finding stands, which the
     // `imds_credential_path` test pins.
-    if metadata.is_match(command) && !is_imdsv2_token_handshake_only(command) {
+    // Any spelling of a metadata address (`2852039166`, `[::ffff:a9fe:a9fe]`,
+    // `http://metadata/`) is the address as documented.
+    let canonical = crate::threats::metadata_hosts::canonical(command);
+    if metadata.is_match(&canonical) && !is_imdsv2_token_handshake_only(command) {
         return Some("request targets a cloud metadata or link-local credential service".into());
     }
 
