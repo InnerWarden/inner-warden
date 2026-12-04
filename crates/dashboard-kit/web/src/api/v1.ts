@@ -507,6 +507,30 @@ export type AgentSubject = {
    * absent from every producer but Active Defence (see `AgentKernel`).
    */
   kernel?: AgentKernel;
+  /**
+   * A person's stop holds the agent (`held`), or nothing of its systemd unit
+   * runs (`stopped`), as the host read it. Absent when the agent runs, has no
+   * unit, or was not read: absence is never read as running or stopped. Only
+   * Active Defence sends it.
+   */
+  hold?: AgentHold;
+};
+
+/** A step the host writes for a person: what it does, the command, one line on it. */
+export type AgentStep = { label: string; command: string; line: string };
+
+/**
+ * `frozen` is the unit's freezer as read (`null`: not read). `words` is the
+ * host's own sentence for the row. Only a held agent carries `resume_step`,
+ * the person's way to let it run again; InnerWarden did not stop a
+ * `stopped` one, so it has none.
+ */
+export type AgentHold = {
+  state: "held" | "stopped";
+  unit: string;
+  frozen: boolean | null;
+  words: string;
+  resume_step?: AgentStep;
 };
 
 export type AgentInventory = {

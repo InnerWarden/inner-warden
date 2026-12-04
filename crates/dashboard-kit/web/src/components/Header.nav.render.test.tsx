@@ -1,7 +1,7 @@
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
 
-import { Header, navScrollLeft, type HeaderNavigationItem } from "./Header";
+import { Header, navFade, navScrollLeft, type HeaderNavigationItem } from "./Header";
 
 const SIX: HeaderNavigationItem<string>[] = ["Overview", "Protection", "Agents", "Cases", "Changes", "Compliance"].map((label) => ({ route: label.toLowerCase(), label }));
 
@@ -74,5 +74,20 @@ describe("navScrollLeft brings the open tab into view by moving the row", () => 
   it("moves back for a tab before the left edge, never below zero", () => {
     expect(navScrollLeft(200, 288, 50, 80)).toBe(50);
     expect(navScrollLeft(200, 288, -4, 80)).toBe(0);
+  });
+});
+
+describe("navFade marks the edge that hides tabs", () => {
+  it("fades nothing when the row shows every tab, within a pixel of rounding", () => {
+    expect(navFade(0, 900, 900)).toBeUndefined();
+    expect(navFade(0, 288, 288.6)).toBeUndefined();
+  });
+  it("fades the right edge at the start of a row with more tabs past it", () => {
+    // The 320 px case measured in the preview: 187 px of row, 509 px of tabs.
+    expect(navFade(0, 187, 509)).toBe("linear-gradient(to right, #000 calc(100% - 2rem), transparent)");
+  });
+  it("fades both edges in the middle and only the left edge at the end", () => {
+    expect(navFade(100, 187, 509)).toBe("linear-gradient(to right, transparent, #000 2rem, #000 calc(100% - 2rem), transparent)");
+    expect(navFade(322, 187, 509)).toBe("linear-gradient(to right, transparent, #000 2rem)");
   });
 });

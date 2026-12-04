@@ -3,6 +3,7 @@ import {
   DASHBOARD_SCHEMA_VERSION,
   PLAN_STATES,
   type AgentCapabilityState,
+  type AgentHold,
   type AgentInventory,
   type AgentKernel,
   type AgentLayerReport,
@@ -635,6 +636,48 @@ function agentKernelOf(value: unknown, path: string): Pick<AgentSubject, "kernel
   }
 }
 
+const HOLD_UNIT = /^[A-Za-z0-9][A-Za-z0-9._:@-]{0,250}\.service$/;
+
+function holdWords(value: unknown, path: string, max: number): string {
+  const words = text(value, path);
+  if (words.trim() === "") throw new Error(`${path}: empty`);
+  if (words.length > max) throw new Error(`${path}: longer than ${max} characters`);
+  return words;
+}
+
+function agentHold(value: unknown, path: string): AgentHold {
+  const item = record(value, path);
+  const state = oneOf(item.state, ["held", "stopped"] as const, `${path}.state`);
+  if (typeof item.unit !== "string" || !HOLD_UNIT.test(item.unit)) throw new Error(`${path}.unit: not a systemd service unit`);
+  if (item.frozen !== null && typeof item.frozen !== "boolean") throw new Error(`${path}.frozen: expected a boolean or null`);
+  const words = holdWords(item.words, `${path}.words`, 300);
+  if (item.resume_step === undefined) return { state, unit: item.unit, frozen: item.frozen, words };
+  // Only a held agent has a way back to offer; InnerWarden did not stop a stopped one.
+  if (state === "stopped") throw new Error(`${path}.resume_step: a stopped agent has no resume step`);
+  const step = record(item.resume_step, `${path}.resume_step`);
+  return {
+    state,
+    unit: item.unit,
+    frozen: item.frozen,
+    words,
+    resume_step: {
+      label: holdWords(step.label, `${path}.resume_step.label`, 120),
+      command: holdWords(step.command, `${path}.resume_step.command`, 400),
+      line: holdWords(step.line, `${path}.resume_step.line`, 300),
+    },
+  };
+}
+
+/** `hold` when it is there and holds its shape; nothing otherwise: a malformed one is dropped alone, as if not read. */
+function agentHoldOf(value: unknown, path: string): Pick<AgentSubject, "hold"> {
+  if (value === undefined || value === null) return {};
+  try {
+    return { hold: agentHold(value, path) };
+  } catch {
+    return {};
+  }
+}
+
 function agentSubject(value: unknown, path: string): AgentSubject {
   const item = record(value, path);
   const parsed: AgentSubject = {
@@ -657,6 +700,7 @@ function agentSubject(value: unknown, path: string): AgentSubject {
     guardrail_recorded_activity: item.guardrail_recorded_activity === undefined ? null : nullableInteger(item.guardrail_recorded_activity, `${path}.guardrail_recorded_activity`),
     guardrail_last_observed_at: item.guardrail_last_observed_at === undefined ? null : nullableText(item.guardrail_last_observed_at, `${path}.guardrail_last_observed_at`),
     ...agentKernelOf(item.kernel, `${path}.kernel`),
+    ...agentHoldOf(item.hold, `${path}.hold`),
   };
   if (parsed.identity_confidence === "host_verified"
     && !parsed.identity_evidence.some((entry) => entry.integrity === "verified")) {

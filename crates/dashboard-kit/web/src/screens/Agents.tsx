@@ -1,5 +1,5 @@
 import { useState } from "react";
-import type { AgentInventory, AgentSubject, IdentityConfidence } from "../api/v1";
+import type { AgentHold, AgentInventory, AgentSubject, IdentityConfidence } from "../api/v1";
 import { AskAgent, CommandCopy, SkillLine, type AgentAsk } from "../components/AskAgent";
 import { joinClasses } from "../components/cardGrid";
 import { StatusBadge } from "../components/StatusBadge";
@@ -90,6 +90,24 @@ export const AGENT_IDENTITY_SLOT = "data-agent-identity-slot";
 
 /** PURE. The rule that hides the kit's own identity badge on a row whose identity slot a host layer filled. */
 export const IDENTITY_YIELD_STYLE = `[data-agent-head]:has([${AGENT_IDENTITY_SLOT}]:not(:empty)) [data-kit-identity]{display:none}`;
+
+/**
+ * PURE. The row's status line. A held or stopped agent reads the host's own
+ * sentence, never green: a guardrail last seen before a person's stop must
+ * not make a stopped agent look like it runs. Otherwise the guardrail line.
+ */
+export function agentStatusLine(subject: AgentSubject, nowMs: number): { text: string; observed: boolean } {
+  if (subject.hold) return { text: subject.hold.words, observed: false };
+  return guardrailStatusLine(subject, nowMs);
+}
+
+/** The chip a held or stopped agent shows in its head, beside its identity, never hidden by it. */
+export function holdBadge(hold: AgentHold): { status: string; label: string; title: string } {
+  if (hold.state === "held") {
+    return { status: "held", label: "Held by a person", title: `A person's stop holds ${hold.unit}: it cannot start again until a person resumes it.` };
+  }
+  return { status: "stopped", label: "Not running", title: `Nothing of ${hold.unit} runs on this host now. InnerWarden did not stop it.` };
+}
 
 export function guardrailStatusLine(subject: AgentSubject, nowMs: number): { text: string; observed: boolean } {
   if (!subject.guardrail_mode && subject.guardrail_configured_at == null && subject.guardrail_recorded_activity == null && subject.guardrail_last_observed_at == null) {
@@ -283,13 +301,15 @@ export function agentAsk(agent: AgentSubject, nowMs: number): AgentAsk {
   const display = agentDisplay(agent);
   return {
     task: `Explain what InnerWarden shows for my AI agent ${display.heading}, and tell me whether anything needs doing.`,
-    context: [`The dashboard says: ${guardrailStatusLine(agent, nowMs).text}.`],
+    context: [`The dashboard says: ${agentStatusLine(agent, nowMs).text.replace(/\.$/, "")}.`],
   };
 }
 
 function AgentCard({ agent, stale, nowMs, open, onToggle, single }: { agent: AgentSubject; stale: boolean; nowMs: number; open: boolean; onToggle: () => void; single: boolean }) {
   const display = agentDisplay(agent);
-  const status = guardrailStatusLine(agent, nowMs);
+  const status = agentStatusLine(agent, nowMs);
+  const hold = agent.hold ? holdBadge(agent.hold) : undefined;
+  const resume = agent.hold?.resume_step;
   const tooltip = identityTooltip(agent.identity_confidence);
   const bodyId = `agent-body-${agent.agent_id}`;
   const detailRows: Array<[string, string | null]> = [
@@ -324,6 +344,11 @@ function AgentCard({ agent, stale, nowMs, open, onToggle, single }: { agent: Age
           {/* One grid column: the host's proven identity when a layer draws
               it, else the agent's own record. */}
           <span className="relative z-10 inline-flex shrink-0 items-center gap-2 lg:justify-self-end">
+            {hold ? (
+              <span data-agent-hold={hold.status} title={hold.title} className="inline-flex">
+                <StatusBadge status={hold.status} label={hold.label} />
+              </span>
+            ) : null}
             <span {...{ [AGENT_IDENTITY_SLOT]: agent.agent_id }} className="inline-flex empty:hidden" />
             <span data-kit-identity="" title={tooltip} className="inline-flex">
               <StatusBadge status={stale ? "stale" : agent.identity_confidence} />
@@ -349,6 +374,15 @@ function AgentCard({ agent, stale, nowMs, open, onToggle, single }: { agent: Age
               </div>
             ))}
           </dl>
+        ) : null}
+        {resume ? (
+          // The way back from a person's stop is the person's own step: a
+          // command to copy, never something to ask an agent to run.
+          <div data-agent-resume="" className="mb-3">
+            <p className="text-sm font-semibold text-slate-900">{resume.label}</p>
+            <p className="text-sm text-slate-700">{resume.line}</p>
+            <CommandCopy command={resume.command} className="mt-1.5" />
+          </div>
         ) : null}
         <AskAgent ask={agentAsk(agent, nowMs)} label="Ask your AI agent about it" />
       </div>

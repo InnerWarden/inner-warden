@@ -20,13 +20,15 @@ import { fileURLToPath } from "node:url";
  * the bundle where both plans draw one layout: Protection in parts with
  * rules and settings, the last-step panel, the ask-your-agent control and
  * one agents list. No new dependency came with it; the growth is copy and
- * markup.
+ * markup. Raised from 660,400 to the next hundred above 663,090, the same
+ * layout with an agent a person's stop holds named on its row and the edge
+ * fade of the one-row nav on a phone.
  * CSS: 60,800 bytes. Raised from 56,000 to the next hundred above 60,796,
  * the same bundle. The gradient on the plan card (about 1.5 KB of the
  * shared stylesheet) and `divide-y` (about 0.5 KB) are listed for a later
  * trim.
  */
-export const MAX_JS_BYTES = 660_400;
+export const MAX_JS_BYTES = 663_100;
 export const MAX_CSS_BYTES = 60_800;
 
 const webRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..");

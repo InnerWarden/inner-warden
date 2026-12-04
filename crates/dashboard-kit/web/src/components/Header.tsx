@@ -43,6 +43,21 @@ export function navScrollLeft(scrollLeft: number, rowWidth: number, tabLeft: num
   return scrollLeft;
 }
 
+/**
+ * PURE. The fade at an edge of a one-row nav that says more tabs sit past
+ * that edge, as a CSS mask; `undefined` when the row shows every tab (a wide
+ * screen, where the nav wraps and never scrolls). A one-pixel slack absorbs
+ * the rounding of fractional widths.
+ */
+export function navFade(scrollLeft: number, rowWidth: number, contentWidth: number): string | undefined {
+  const before = scrollLeft > 1;
+  const after = scrollLeft + rowWidth < contentWidth - 1;
+  if (before && after) return "linear-gradient(to right, transparent, #000 2rem, #000 calc(100% - 2rem), transparent)";
+  if (after) return "linear-gradient(to right, #000 calc(100% - 2rem), transparent)";
+  if (before) return "linear-gradient(to right, transparent, #000 2rem)";
+  return undefined;
+}
+
 export function Header<Route extends string>({
   editionLabel,
   version,
@@ -103,6 +118,7 @@ export function Header<Route extends string>({
   const menuButton = useRef<HTMLButtonElement>(null);
   const menuPanel = useRef<HTMLDivElement>(null);
   const navRow = useRef<HTMLElement>(null);
+  const [navMask, setNavMask] = useState<string | undefined>(undefined);
 
   // The one-row nav scrolls inside itself on a phone: the open tab is brought
   // into view by moving the row, never the page.
@@ -111,6 +127,22 @@ export function Header<Route extends string>({
     const open = row?.querySelector<HTMLElement>('[aria-current="page"]');
     if (row && open) row.scrollLeft = navScrollLeft(row.scrollLeft, row.clientWidth, open.offsetLeft - row.offsetLeft, open.offsetWidth);
   }, [activeRoute]);
+
+  // A scrolled row hides tabs past its edges, so the edge that hides some
+  // fades out; without it a phone shows two tabs and no hint of the rest.
+  // Inline, so the shared stylesheet carries no class for it.
+  useEffect(() => {
+    const row = navRow.current;
+    if (!row) return;
+    const measure = () => setNavMask(navFade(row.scrollLeft, row.clientWidth, row.scrollWidth));
+    measure();
+    row.addEventListener("scroll", measure, { passive: true });
+    window.addEventListener("resize", measure);
+    return () => {
+      row.removeEventListener("scroll", measure);
+      window.removeEventListener("resize", measure);
+    };
+  }, [activeRoute, navigation.length]);
 
   // The menu floats over the page, so it closes the ways a floating menu
   // does: Escape (focus back on its button), a press anywhere outside it,
@@ -210,6 +242,7 @@ export function Header<Route extends string>({
               className="flex min-w-0 flex-1 flex-nowrap gap-1 overflow-x-auto [scrollbar-width:none] sm:flex-wrap sm:overflow-visible [&::-webkit-scrollbar]:hidden"
               aria-label="Dashboard views"
               data-tour="nav"
+              style={navMask ? { maskImage: navMask, WebkitMaskImage: navMask } : undefined}
             >
               {navigation.map((item) => navButton(item))}
             </nav>
