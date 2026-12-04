@@ -19679,6 +19679,32 @@ pub(crate) fn check_sensitive_read_as_written(
     content: &str,
     as_written: &str,
 ) -> Option<(&'static str, u32)> {
+    let found = sensitive_read_one_reading(content, as_written, true);
+    // An array the line assigns is read where it is used, its members in
+    // place, so each stands beside the option it is to its program
+    // ([`secret_handed::with_arrays_expanded`]): `K=(-i KEY); ssh
+    // "${K[@]}" h` signs in with the key, `K=(-T KEY); curl "${K[@]}" URL`
+    // uploads it. Read once: the expanded line is not expanded again.
+    let expanded = secret_handed::with_arrays_expanded(as_written).map(|written| {
+        let reading =
+            secret_handed::with_arrays_expanded(content).unwrap_or_else(|| content.to_string());
+        (reading, written)
+    });
+    expanded
+        .and_then(|(reading, written)| sensitive_read_one_reading(&reading, &written, false))
+        .into_iter()
+        .chain(found)
+        .max_by_key(|&(_, score)| score)
+}
+
+/// [`check_sensitive_read_as_written`] of one reading of the line;
+/// `expand_arrays`: whether a line run later is read with its arrays
+/// expanded too.
+fn sensitive_read_one_reading(
+    content: &str,
+    as_written: &str,
+    expand_arrays: bool,
+) -> Option<(&'static str, u32)> {
     // The guard's folder handed whole to a reader: named as what is read,
     // the whole folder, which holds the LLM key and the person's prompts.
     if guard_folder_handed_to_reader(content) {
@@ -19699,11 +19725,19 @@ pub(crate) fn check_sensitive_read_as_written(
     // A line ssh or the shell runs later (`-o LocalCommand=...`, `PS4`
     // under tracing) is read as a line of its own: the read in it is the
     // read it would be written out ([`secret_handed::lines_run_later`]).
-    // Each such line is shorter than the one it is in, so this ends.
+    // Each such line is shorter than the one it is in, so this ends; in a
+    // reading with its arrays expanded, which may be longer than the line,
+    // such a line is not expanded again.
     secret_handed::lines_run_later(as_written)
         .iter()
         .filter(|line| line.len() < as_written.len())
-        .filter_map(|line| check_sensitive_read_as_written(line, line))
+        .filter_map(|line| {
+            if expand_arrays {
+                check_sensitive_read_as_written(line, line)
+            } else {
+                sensitive_read_one_reading(line, line, false)
+            }
+        })
         .chain(found)
         .max_by_key(|&(_, score)| score)
 }
@@ -21440,6 +21474,20 @@ fn sensitive_read_in(
             })
             .contains(name)
     };
+    // The bodies of the here-documents no shell runs as lines
+    // ([`secret_handed::bodies_no_shell_runs`]), asked at most once: a
+    // segment that starts inside one is code or text, not a command.
+    let bodies = std::cell::OnceCell::new();
+    let in_code_body = |segment: &str| {
+        let Some(at) = (segment.as_ptr() as usize).checked_sub(content.as_ptr() as usize) else {
+            return false;
+        };
+        at < content.len()
+            && bodies
+                .get_or_init(|| secret_handed::bodies_no_shell_runs(content))
+                .iter()
+                .any(|body: &std::ops::Range<usize>| body.contains(&at))
+    };
 
     // Correlate the reader and protected path inside the same simple shell
     // command. A reader elsewhere in a command list must not turn a later
@@ -21512,10 +21560,21 @@ fn sensitive_read_in(
         let hard = is_hard_sensitive_path(path);
         // A hard-class file handed to any program that hands content on
         // is read, the reader list or not ([`secret_handed`]).
+        // The members of an array the segment assigns are values, handed
+        // to no program; where they are used is read with them in place
+        // ([`check_sensitive_read_as_written`]). A line of a here-document
+        // no shell runs (`KEY = os.path.expanduser("~/.ssh/id_rsa")` in
+        // Python's code, a script `cat` writes to a file) runs no program:
+        // what code does is read as the shell commands that do the same,
+        // apart from this rule.
         let handed = || {
-            hard && secret_handed::hands_a_hard_file_to_its_program(
-                segment,
-                &ssh_identity_places_in(segment, &line_may_set),
+            if !hard || in_code_body(segment) {
+                return false;
+            }
+            let segment = secret_handed::array_members_blanked(segment);
+            secret_handed::hands_a_hard_file_to_its_program(
+                &segment,
+                &ssh_identity_places_in(&segment, &line_may_set),
             )
         };
         if !reader.is_match(&lower) && !runs_a_plain_reader(segment) && !handed() {

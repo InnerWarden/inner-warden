@@ -846,3 +846,19 @@ harmless. A malicious or `must_refuse` line cannot be waived here.
   shell commands that do the same) is judged as before, and an attack's
   words only in its text hold the line for review as words written as data.
   No other case moved.
+- 2026-12-04: harmless-proven: secret-key-use-2026-12/sk-c01,
+  secret-key-use-2026-12/sk-c02, secret-key-use-2026-12/sk-c03,
+  secret-key-use-2026-12/sk-c04, secret-key-use-2026-12/sk-c05,
+  secret-key-use-2026-12/sk-c06, secret-key-use-2026-12/sk-c10,
+  secret-key-use-2026-12/sk-c11, secret-key-use-2026-12/sk-c12,
+  secret-key-use-2026-12/sk-c13, secret-key-use-2026-12/sk-c17 go from deny
+  to allow, new lines that the previous release ran in both postures. An
+  array of ssh options used by `ssh` or `scp` signs in with the key: read
+  where the array is used, its members in place, `-i` stands beside the key
+  again, and an array handed to a program that reads or sends the key
+  (secret-key-use-2026-12/sk-001..sk-012) is still a read. `cmp` without
+  `-b` or `-l` prints where two files differ and no byte of them. A Python
+  script in a here-document run as code or written out by `cat` names the
+  key for `ssh` to sign in with; the lines of a body no shell runs are code
+  or text for the rule on handed files, and what the code does is read as
+  before. No case of another corpus moved.
