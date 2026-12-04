@@ -1215,6 +1215,15 @@ export function heredocGist(command: string): HeredocGist | undefined {
   return { program, lines: script.length, telling };
 }
 
+/**
+ * The empty slot on a Recent activity line where a paid host's layer draws
+ * which agent the line is about. The slot names the line's case
+ * (`data-case-id`) and the layer matches by it, never by the line's place in
+ * the list: the two read the Overview at different moments. A line with no
+ * case has no slot; on Community nothing fills it.
+ */
+export const RECENT_AGENT_SLOT = "data-recent-agent-slot";
+
 function RecentActivityEntry({ item, clickable }: { item: DecisionSummary; clickable: boolean }) {
   const recommendation = item.recommendation ?? "unknown";
   const when = item.recorded_at_ms == null || !Number.isFinite(item.recorded_at_ms) ? undefined : item.recorded_at_ms;
@@ -1248,6 +1257,7 @@ function RecentActivityEntry({ item, clickable }: { item: DecisionSummary; click
           <p data-inline-script="" className="mt-0.5 truncate text-xs text-slate-500">{`${gist.program} script, ${gist.lines} ${gist.lines === 1 ? "line" : "lines"}`}</p>
         )}
         {categories.length === 0 ? null : <p className="mt-0.5 truncate text-xs text-slate-500">{categories.join(" · ")}</p>}
+        {item.case_id ? <span {...{ [RECENT_AGENT_SLOT]: "" }} data-case-id={item.case_id} /> : null}
         {stopped === undefined ? null : (
           <p className="mt-1 break-words text-xs leading-5 text-slate-700 [overflow-wrap:anywhere]">{kernelStoppedDetail(item, stopped)}</p>
         )}
