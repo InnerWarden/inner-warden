@@ -15,6 +15,7 @@ import type {
   LayerDisposition,
   LocalModelReport,
   MeasuredValue,
+  PostureVerdict,
   ProtectionLayer,
   RuntimeConvergence,
   ScopeRef,
@@ -997,16 +998,23 @@ const COUNT_DOT: Record<StateCount["key"], string> = {
  */
 function PostureHero({ pills, current, posture, onCheckNow, children }: { pills: ControlPill[]; current: boolean; posture: DashboardPosture; onCheckNow?: () => void | Promise<void>; children: ReactNode }) {
   const [technical] = useTechnicalDetail();
-  const total = pills.length;
-  const needing = pills.filter((pill) => needsOperator(pill.disposition)).length;
-  const working = pills.filter((pill) => pill.disposition === "proven" || pill.disposition === "working_as_configured").length;
+  // The host's one verdict when it sends one, so the ring, the Host guards
+  // card and the last-step panel cannot count the same guards three ways;
+  // otherwise this page's own count, as before.
+  const verdict = current ? posture.verdict : undefined;
+  const total = verdict?.total ?? pills.length;
+  const needing = verdict?.needs_operator ?? pills.filter((pill) => needsOperator(pill.disposition)).length;
+  // What the ring lights. The host's `on` counts a control containing but not
+  // proven too, so it is never called "working".
+  const working = verdict?.on ?? pills.filter((pill) => pill.disposition === "proven" || pill.disposition === "working_as_configured").length;
+  const litWord = verdict === undefined ? "working" : "on";
   const checked = latestCheck(posture.layers);
   const clock = checked === undefined ? undefined : formatClock(checked, new Date(), technical ? "UTC" : undefined);
   const ringLabel = !current
     ? `${total} host controls, refreshing`
     : needing > 0
       ? `${needing} of ${total} host controls need you`
-      : `${working} of ${total} host controls working`;
+      : `${working} of ${total} host controls ${litWord}`;
   return (
     <div className="flex flex-col items-center gap-5 px-5 py-5 sm:flex-row sm:items-center sm:gap-7 sm:px-6">
       <Ring parts={ringParts(pills, current)} size={144} stroke={12} label={ringLabel}>
@@ -1020,7 +1028,7 @@ function PostureHero({ pills, current, posture, onCheckNow, children }: { pills:
         ) : (
           <>
             <span className="text-4xl font-semibold text-slate-950">{working}</span>
-            <span className="mt-0.5 text-xs font-medium text-slate-500">of {total} working</span>
+            <span className="mt-0.5 text-xs font-medium text-slate-500">of {total} {litWord}</span>
           </>
         )}
       </Ring>
@@ -1112,17 +1120,31 @@ export const CODE_UNBROKEN_MAX = 32;
  * read: whether a host guard needs the reader, in the verdict's own words. Nothing for a
  * part whose reading lives in another layer, and nothing while refreshing.
  */
+/**
+ * PURE. The Host guards card's line from the host's verdict: who it waits on
+ * first, then the steps that are the reader's, then calm only when the host
+ * said "Nothing needs you.", else how many it lights (never "working").
+ */
+export function verdictWords(verdict: PostureVerdict): { words: string; attention?: boolean } {
+  if (verdict.needs_operator > 0) return { words: `${verdict.needs_operator} ${verdict.needs_operator === 1 ? "needs" : "need"} you`, attention: true };
+  if (verdict.waiting > 0) return { words: `${verdict.waiting} ${verdict.waiting === 1 ? "step is" : "steps are"} yours, when ready` };
+  if (verdict.calm) return { words: "Nothing needs you" };
+  return { words: `${verdict.on} of ${verdict.total} on` };
+}
+
 export function partStatus(
   plan: string,
   pills: readonly ControlPill[],
   current: boolean,
   layers: readonly Pick<ProtectionLayer, "convergence" | "disposition_reason" | "known_gaps">[],
   rules?: ProtectionMoreReport | null,
+  verdict?: PostureVerdict,
 ): Partial<Record<ProtectionSection, { words: string; attention?: boolean }>> {
   const out: Partial<Record<ProtectionSection, { words: string; attention?: boolean }>> = {};
   const rulesState = rulesStatus(rules);
   if (rulesState !== undefined) out.rules = rulesState;
   if (plan === "community" || !current || layers.length === 0) return out;
+  if (verdict !== undefined) return { ...out, guards: verdictWords(verdict) };
   const needing = pills.filter((pill) => needsOperator(pill.disposition)).length;
   if (needing > 0) return { ...out, guards: { words: `${needing} ${needing === 1 ? "needs" : "need"} you`, attention: true } };
   // Not a "working" count: the ring counts a control containing but not
@@ -1179,7 +1201,7 @@ export function Posture({
   const compactGaps = operatorGaps.length === 0 && unconfirmed.length > 0;
   const plan = usePlan();
   const moreReport = useProtectionMoreReport();
-  const status = partStatus(plan, pills, current, posture.layers, moreReport);
+  const status = partStatus(plan, pills, current, posture.layers, moreReport, posture.verdict);
   const needing = (Object.entries(status) as [ProtectionSection, { attention?: boolean }][]).find(([, state]) => state.attention === true)?.[0];
   const [section, setSection, sections] = useProtectionSection(plan, needing);
 
@@ -1235,7 +1257,7 @@ export function Posture({
       {plan === "community" ? null : (<>
       <section data-section="guards" aria-labelledby="posture-controls-title">
         <h3 id="posture-controls-title" className="sr-only">Control details</h3>
-        {posture.layers.length > 0 && current ? <LastStepPanel layers={posture.layers} labelOf={(layer) => controlName(layer).name} /> : null}
+        {posture.layers.length > 0 && current ? <LastStepPanel layers={posture.layers} labelOf={(layer) => controlName(layer).name} verdict={posture.verdict} /> : null}
         {posture.layers.length > 0 ? (
           <>
             {/* The five stages once, over the column every row's ladder sits

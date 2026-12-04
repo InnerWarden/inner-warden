@@ -42,6 +42,15 @@ export function joinClasses(...parts: (string | undefined | false | null)[]): st
 }
 
 /**
+ * The line between rows of a list, drawn above every row but the first.
+ * Built from classes the shared stylesheet already has, where Tailwind's
+ * divider utility would add a rule of its own to it.
+ */
+export function rowLine(index: number, color = "border-slate-100"): string {
+  return index > 0 ? `border-t ${color}` : "";
+}
+
+/**
  * The column class for a container holding `count` cards.
  *
  * Returns an empty string when the grid should stay one column, which is both

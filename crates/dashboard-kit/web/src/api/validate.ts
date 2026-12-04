@@ -492,7 +492,45 @@ export function parseDashboardPosture(value: unknown): DashboardPosture {
     // failed when malformed: the tally is a split that must add up, and one
     // that does not is no reason to lose every host control above it.
     ...agentCommandsOf(item.agent_commands),
+    ...postureVerdictOf(item.verdict),
   };
+}
+
+const VERDICT_LAYER = /^[a-z0-9][a-z0-9_.-]{0,127}$/;
+// Control and format characters, including the invisible ones that can hide
+// words inside a sentence that looks short.
+const VERDICT_HIDDEN = /[\u0000-\u001f\u007f-\u009f\u00ad\u061c\u180e\u200b-\u200f\u202a-\u202e\u2060-\u206f\ufeff\ufff9-\ufffb]/u;
+
+function verdictCount(value: unknown): number | undefined {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0 ? value : undefined;
+}
+
+/**
+ * PURE. The host's verdict, or nothing. Dropped whole, never repaired: when
+ * its parts do not add up to its total, `on` is not what it lights,
+ * `softened` does not name each softened control, or it calls itself calm
+ * over a control that waits, a screen saying it would be the contradiction it
+ * exists to end. The page then counts the layers as it did before.
+ */
+export function postureVerdictOf(value: unknown): Pick<DashboardPosture, "verdict"> {
+  if (value === null || typeof value !== "object" || Array.isArray(value)) return {};
+  const v = value as Record<string, unknown>;
+  const keys = ["total", "protecting", "containing_unproven", "working", "not_enabled", "cannot_verify", "needs_operator", "on", "waiting"] as const;
+  const n = {} as Record<(typeof keys)[number], number>;
+  for (const key of keys) {
+    const count = verdictCount(v[key]);
+    if (count === undefined) return {};
+    n[key] = count;
+  }
+  const parts = n.protecting + n.containing_unproven + n.working + n.not_enabled + n.cannot_verify + n.needs_operator;
+  if (parts !== n.total || n.on !== n.protecting + n.containing_unproven + n.working || n.waiting > n.total) return {};
+  if (!Array.isArray(v.softened) || v.softened.length !== n.containing_unproven) return {};
+  if (!v.softened.every((id) => typeof id === "string" && VERDICT_LAYER.test(id))) return {};
+  if (typeof v.sentence !== "string" || typeof v.calm !== "boolean") return {};
+  const sentence = v.sentence.trim();
+  if (sentence.length === 0 || sentence.length > 300 || VERDICT_HIDDEN.test(sentence)) return {};
+  if (v.calm !== sentence.endsWith("Nothing needs you.") || (v.calm && (n.waiting > 0 || n.needs_operator > 0))) return {};
+  return { verdict: { ...n, softened: v.softened as string[], sentence, calm: v.calm } };
 }
 
 function metricValue(value: unknown, path: string): Metric["value"] {

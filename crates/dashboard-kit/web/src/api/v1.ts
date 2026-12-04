@@ -351,6 +351,27 @@ export type AgentLayerReport = {
   summary: string;
 };
 
+/** `posture.verdict` on the wire. `summary` carries the same sentence. */
+export type PostureVerdict = {
+  total: number;
+  protecting: number;
+  /** Reported proven, but the host's own claim does not carry it now. */
+  containing_unproven: number;
+  working: number;
+  not_enabled: number;
+  cannot_verify: number;
+  needs_operator: number;
+  /** Protecting, containing and working: what a ring may light. Never called "working". */
+  on: number;
+  /** Controls waiting on a person or carrying their command, each counted once. */
+  waiting: number;
+  /** The layer ids counted in `containing_unproven`. */
+  softened: string[];
+  sentence: string;
+  /** The sentence says "Nothing needs you.": the only verdict a screen may call calm. */
+  calm: boolean;
+};
+
 export type DashboardPosture = {
   schema_version: typeof DASHBOARD_SCHEMA_VERSION;
   generated_at: string;
@@ -373,6 +394,15 @@ export type DashboardPosture = {
   enforcing_count?: number;
   /** Total controls the host counted, the denominator of `enforcing_count`. */
   control_count?: number;
+  /**
+   * The one verdict about the host's guards, counted by the host off the
+   * layers it serves after the same softening the page's assurance veto
+   * applies. The ring, the Host guards card and the last-step panel read it,
+   * so the same guards never get two verdicts on one page. Absent from a
+   * Community or older host, and dropped whole when its parts do not add up:
+   * the page then counts the layers itself, as it did before.
+   */
+  verdict?: PostureVerdict;
   /**
    * The on-device model, in its own section rather than in `layers`.
    *
