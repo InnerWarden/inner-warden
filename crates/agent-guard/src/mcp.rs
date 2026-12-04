@@ -6875,6 +6875,24 @@ fn analyze_command_as_read(
             },
         );
         score += 40;
+        // What is not read there names a fetch and a way to run code: a
+        // fetch-and-execute the guard could not analyse, refused as one, so
+        // a level more (`bash -c 'eval ...'`) never takes a refused line to
+        // a warning. Measured 2026-12-04: reading `eval` as a level made
+        // four such lines, refused in the default posture before, run there.
+        if crate::unparsed::fetch_and_run(scan_cmd).is_some() {
+            push_unique_signal(
+                &mut signals,
+                AnalysisSignal {
+                    signal: "fetch_exec_unanalyzable".into(),
+                    score: 40,
+                    detail: "hands a line that names a fetch and a way to run code through more \
+                             levels than the guard reads, so it is treated as hostile"
+                        .into(),
+                },
+            );
+            score += 40;
+        }
     }
     // A substitution deeper than the reading of substitutions follows is
     // not read where it stands: refused as a line read past its budget.
