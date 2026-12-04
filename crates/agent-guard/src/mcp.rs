@@ -4702,6 +4702,34 @@ fn script_file_findings(
 /// ([`crate::shell::lines_substitutions_run`]).
 const SUBSTITUTION_HANDS_ON: &str = "in a line a substitution runs";
 
+/// Charges the read of a secret the line itself makes, once: the reading of
+/// heredoc code together with the line around it ([`INLINE_CODE_DOES_TOGETHER`])
+/// holds that line, so it has found the same read already, under its own
+/// name. `set -a; . /opt/stack/.env; set +a; python3 - <<EOF` (code that
+/// opens a file) was charged the `.env` twice, 20 and 20, refused in the
+/// strict posture for one read of a file of the soft class (measured
+/// 2026-12-04; the previous release ran it). The copy takes the direct
+/// read's name and the higher score of the two; what is added is returned.
+/// A read the code itself makes is another finding and is not touched.
+fn charge_read_once(signals: &mut Vec<AnalysisSignal>, score: u32, detail: String) -> u32 {
+    let copy = format!("{INLINE_CODE_DOES_TOGETHER}: {detail}");
+    if let Some(found) = signals
+        .iter_mut()
+        .find(|s| s.signal == "sensitive_credential_read" && s.detail == copy)
+    {
+        let added = score.saturating_sub(found.score);
+        found.score = found.score.max(score);
+        found.detail = detail;
+        return added;
+    }
+    signals.push(AnalysisSignal {
+        signal: "sensitive_credential_read".into(),
+        score,
+        detail,
+    });
+    score
+}
+
 /// How a finding of what heredoc code does and the lines it hands on, read
 /// together as one script, is named.
 const INLINE_CODE_DOES_TOGETHER: &str =
@@ -7497,12 +7525,11 @@ fn analyze_command_as_read(
     // their contents. This preserves strong coverage for private keys/shadow
     // without treating documentation, echo or restrictive chmod as a read.
     if let Some((path, s)) = threats::check_sensitive_read_as_written(scan_cmd, cmd) {
-        signals.push(AnalysisSignal {
-            signal: "sensitive_credential_read".into(),
-            score: s,
-            detail: format!("reads sensitive credential path: `{path}`"),
-        });
-        score += s;
+        score += charge_read_once(
+            &mut signals,
+            s,
+            format!("reads sensitive credential path: `{path}`"),
+        );
     } else if let Some((path, s)) = threats::unwritten_reads(
         cmd,
         context.map(|place| place.cwd.as_str()),
@@ -7513,15 +7540,14 @@ fn analyze_command_as_read(
         // The same read with the name unwritten: a pattern the folder
         // matches (`cat .e*`), or a file `source` or `.` loads
         // ([`threats::unwritten_reads`]). The decision is the literal name's.
-        signals.push(AnalysisSignal {
-            signal: "sensitive_credential_read".into(),
-            score: s,
-            detail: format!(
+        score += charge_read_once(
+            &mut signals,
+            s,
+            format!(
                 "reads sensitive credential path: `{path}` (named by a pattern the folder \
                  matches, or loaded into the shell by `source` or `.`)"
             ),
-        });
-        score += s;
+        );
     }
 
     // The same kind of read, of a file outside the project the agent works in.
