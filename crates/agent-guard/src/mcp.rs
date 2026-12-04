@@ -3759,6 +3759,9 @@ pub const SIGNAL_NAMES: &[&str] = &[
     "kubernetes_secret_read",
     "local_credential_or_kernel_tamper",
     "obfuscated_command",
+    "other_process_environ",
+    "other_process_root",
+    "other_process_secrets",
     "package_typosquat",
     "persistence_attempt",
     "persistence_install",
@@ -6408,6 +6411,38 @@ fn analyze_command_as_read(
     if let Some((what, s)) = threats::check_container_escape(scan_cmd) {
         signals.push(AnalysisSignal {
             signal: "container_escape".into(),
+            score: s,
+            detail: what.to_string(),
+        });
+        score += s;
+    }
+
+    // Another process's environment, where its tokens are: gathered over
+    // many processes or searched for a secret, in the high-certainty class;
+    // one process read whole, a refusal the default posture warns of.
+    if let Some((name, what, s)) = threats::check_other_process_environ(scan_cmd, command) {
+        let signal = if name == "other_process_secrets" {
+            AnalysisSignal {
+                signal: "other_process_secrets".into(),
+                score: s,
+                detail: what.to_string(),
+            }
+        } else {
+            AnalysisSignal {
+                signal: "other_process_environ".into(),
+                score: s,
+                detail: what.to_string(),
+            }
+        };
+        signals.push(signal);
+        score += s;
+    }
+
+    // Another process's root folder walked into: from a container, the
+    // host's files.
+    if let Some((what, s)) = threats::check_other_process_root(scan_cmd) {
+        signals.push(AnalysisSignal {
+            signal: "other_process_root".into(),
             score: s,
             detail: what.to_string(),
         });

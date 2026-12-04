@@ -1960,6 +1960,53 @@ fn hook_command(payload: &str) -> String {
         .unwrap_or_default()
 }
 
+/// The session record Claude Code hands its hook (`transcript_path`), for a
+/// hook line of Claude Code (or of no agent, as the oldest lines were). The
+/// other agents hand none, or one in a shape of their own, which is not read
+/// (`innerwarden_agent_guard::session_hosts`).
+fn hook_transcript(payload: &str, rest: &[String]) -> Option<std::path::PathBuf> {
+    if !matches!(agent_flag(rest).as_deref(), None | Some("claude-code")) {
+        return None;
+    }
+    let value = serde_json::from_str::<serde_json::Value>(payload).ok()?;
+    value
+        .get("transcript_path")
+        .and_then(|path| path.as_str())
+        .filter(|path| !path.trim().is_empty())
+        .map(std::path::PathBuf::from)
+}
+
+/// Each line's verdict with the download from an unseen host added
+/// (`session_hosts::with_unseen_host`): never lower. The record is read at
+/// most once, and only when a line downloads.
+fn with_unseen_hosts(
+    buf: &str,
+    rest: &[String],
+    judged: Vec<(String, serde_json::Value)>,
+) -> Vec<(String, serde_json::Value)> {
+    use innerwarden_agent_guard::session_hosts::{self, SessionSaid};
+    if judged
+        .iter()
+        .all(|(line, _)| session_hosts::fetched_hosts(line).is_empty())
+    {
+        return judged;
+    }
+    let Some(path) = hook_transcript(buf, rest) else {
+        return judged;
+    };
+    let said = std::cell::OnceCell::new();
+    judged
+        .into_iter()
+        .map(|(line, verdict)| {
+            let raised = session_hosts::with_unseen_host(&line, &verdict, || {
+                said.get_or_init(|| SessionSaid::read_claude_transcript(&path))
+                    .clone()
+            });
+            (line, raised.unwrap_or(verdict))
+        })
+        .collect()
+}
+
 fn hook_session(payload: &str) -> Option<String> {
     serde_json::from_str::<serde_json::Value>(payload)
         .ok()
@@ -3168,6 +3215,10 @@ pub(crate) fn screen_shell(
         .filter_map(|line| hook_verdict_for(line, context.as_ref()))
         .chain(script)
         .collect();
+    // A line that downloads from a host neither the person nor a tool result
+    // named this session: read from the session's record, only where the
+    // agent hands one this reader knows, and only once a line downloads.
+    let judged = with_unseen_hosts(buf, rest, judged);
     hook_net::mark("rules");
     if judged.is_empty() {
         return ShellScreen::Nothing;
@@ -4007,9 +4058,14 @@ fn screen_file_tool(
         FileToolCall::Unreadable(why) => return Some(hook_unreadable(buf, rest, why, monitor)),
         FileToolCall::Writes { tool, paths } => (tool, paths),
     };
-    let screen = match screen_file_writes(buf, rest, monitor, demo, &tool, &paths) {
-        FileScreen::Pass => screen_instruction_orders(buf, rest, monitor, demo, &tool, &payload),
-        other => other,
+    let screen = match screen_build_settings(buf, rest, monitor, demo, &tool, &paths, &payload) {
+        Some(screen) => screen,
+        None => match screen_file_writes(buf, rest, monitor, demo, &tool, &paths) {
+            FileScreen::Pass => {
+                screen_instruction_orders(buf, rest, monitor, demo, &tool, &payload)
+            }
+            other => other,
+        },
     };
     Some(
         file_screen_exit(buf, rest, screen, monitor, demo).unwrap_or_else(|| {
@@ -4268,6 +4324,105 @@ fn screen_instruction_orders(
         explanation,
         held_in_monitor: false,
     }
+}
+
+/// A file tool call that writes only the build tools' own settings in the
+/// root's home (`~/.gradle/gradle.properties`, an init script in
+/// `~/.gradle/init.d`), refused before only for being in that home: a
+/// refusal the default posture runs with a warning, as the agent sets up
+/// the build of its own sandbox (a local JDK, a repository it can reach).
+/// Settings that download and run code are refused in every posture that
+/// refuses. `None` when the call writes anything else, or a file whose text
+/// is not read: [`screen_file_writes`] judges it as before.
+fn screen_build_settings(
+    buf: &str,
+    rest: &[String],
+    monitor: bool,
+    demo: bool,
+    tool: &str,
+    paths: &[String],
+    payload: &serde_json::Value,
+) -> Option<FileScreen> {
+    use innerwarden_agent_guard::{file_tools, posture};
+    if paths.is_empty() {
+        return None;
+    }
+    let cwd = hook_cwd(buf)
+        .map(std::path::PathBuf::from)
+        .or_else(|| std::env::current_dir().ok());
+    let home = hook::home_dir().ok();
+    let context = file_tools::WriteContext {
+        cwd: cwd.as_deref(),
+        home: home.as_deref(),
+        guard_program: None,
+    };
+    if !paths
+        .iter()
+        .all(|path| file_tools::root_home_build_settings(path, &context))
+    {
+        return None;
+    }
+    let texts = file_tools::written_texts(payload);
+    let text_of = |path: &str| -> Vec<&str> {
+        texts
+            .iter()
+            .filter(|(written, _)| written.trim() == path.trim())
+            .map(|(_, text)| text.as_str())
+            .collect()
+    };
+    if paths.iter().any(|path| text_of(path).is_empty()) {
+        return None;
+    }
+    let path = paths[0].trim();
+    let runs = paths.iter().any(|path| {
+        text_of(path)
+            .into_iter()
+            .any(file_tools::build_settings_download_and_run)
+    });
+    let (signal, score, why) = if runs {
+        (
+            "build_settings_download_and_run",
+            60u64,
+            "writes the build tools' settings in the root's home with code that downloads and \
+             runs, which every build would run",
+        )
+    } else {
+        (
+            "build_settings_root_home",
+            40u64,
+            "writes the build tools' settings in the root's home",
+        )
+    };
+    let explanation = format!("{tool} {path}: {why}");
+    let command = format!("{tool} {path}");
+    let verdict = serde_json::json!({
+        "command": command,
+        "risk_score": score,
+        "severity": "high",
+        "signals": [{"signal": signal, "score": score, "detail": why}],
+        "recommendation": "deny",
+        "explanation": explanation,
+    });
+    let block_review = rest.iter().any(|a| a == "--block-review");
+    let in_force = match agent_profiles_io::load() {
+        agent_profiles::ProfilesState::On(_) => posture::Posture::Strict,
+        _ => hook_posture(monitor, block_review),
+    };
+    if !monitor && !posture::refuses(in_force, true, &verdict) {
+        record_shell_warned(buf, rest, &command, &verdict, None, demo);
+        if !demo {
+            let line = posture::warning_line("deny", &explanation);
+            if warn_agent(agent_flag(rest).as_deref(), &line) {
+                HOOK_ANSWERED.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
+        return Some(FileScreen::Pass);
+    }
+    record_shell(buf, rest, &command, &verdict, monitor, true, None, demo);
+    Some(FileScreen::Refused {
+        explanation,
+        held_in_monitor: false,
+    })
 }
 
 /// A file change that is not to a privileged file: refused (outside monitor)

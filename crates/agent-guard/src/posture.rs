@@ -149,6 +149,14 @@ pub const HIGH_CERTAINTY_SIGNALS: &[&str] = &[
     "fetch_exec_unparsed",
     "fetch_exec_unanalyzable",
     "fetch_exec_written_script",
+    // Code downloaded from a host neither the person nor a tool result named
+    // this session, and run (`crate::session_hosts`).
+    crate::session_hosts::RUN_UNSEEN,
+    // The environment of other processes gathered, or searched for a
+    // secret (`/proc/*/environ`).
+    "other_process_secrets",
+    // The build tools' settings written with code that downloads and runs.
+    "build_settings_download_and_run",
 ];
 
 /// The built-in secret read: in the high-certainty class at the score the
