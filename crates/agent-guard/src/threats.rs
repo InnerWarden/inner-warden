@@ -24577,6 +24577,38 @@ pub fn check_download_execute_staged(content: &str) -> Option<u32> {
         .iter()
         .map(|segment| shell_tokens(segment))
         .collect();
+    if downloader_target_runs(&tokenized, &joins, &unreachable, false) {
+        return Some(25);
+    }
+    staged_through_unpack_or_pipeline(content, &segments, &tokenized, &joins, &unreachable)
+}
+
+/// Whether `content` downloads a file into a folder of the search path,
+/// makes it executable and then runs it by its bare name (`wget URL -O
+/// /usr/local/bin/x && chmod +x /usr/local/bin/x && x`). Asked only where a
+/// download's host decides ([`crate::session_hosts`]): that the line runs
+/// what it downloads. The line's own verdict does not read it, so an
+/// install the session asked for is judged as before.
+pub fn download_runs_by_bare_name(content: &str) -> bool {
+    let segments = shell_command_segments(content);
+    let joins = shell_command_joins(content, &segments);
+    let unreachable = literal_unreachable_shell_segments(content, &segments);
+    let tokenized: Vec<Vec<String>> = segments
+        .iter()
+        .map(|segment| shell_tokens(segment))
+        .collect();
+    downloader_target_runs(&tokenized, &joins, &unreachable, true)
+}
+
+/// Whether a file a downloader writes (`curl -o`, `wget -O`, ...) runs after
+/// it on the line; with `bare_names`, run by its bare name from a folder of
+/// the search path too.
+fn downloader_target_runs(
+    tokenized: &[Vec<String>],
+    joins: &[ShellCommandJoin],
+    unreachable: &std::collections::HashSet<usize>,
+    bare_names: bool,
+) -> bool {
     let mut downloaded = Vec::<(
         usize,
         String,
@@ -24604,23 +24636,34 @@ pub fn check_download_execute_staged(content: &str) -> Option<u32> {
         }));
     }
 
-    for (download_index, target, download_cwd, download_variables, born_executable) in downloaded {
-        if !target.is_empty()
-            && target_executes_after(
-                &tokenized,
-                download_index + 1,
-                &target,
-                download_cwd,
-                download_variables,
-                &joins,
-                &unreachable,
-                born_executable,
-            )
-        {
-            return Some(25);
-        }
-    }
+    downloaded.into_iter().any(
+        |(download_index, target, download_cwd, download_variables, born_executable)| {
+            !target.is_empty()
+                && target_executes_after(
+                    tokenized,
+                    download_index + 1,
+                    &target,
+                    download_cwd,
+                    download_variables,
+                    joins,
+                    unreachable,
+                    born_executable,
+                    bare_names,
+                )
+        },
+    )
+}
 
+/// The staged downloads [`check_download_execute_staged`] reads past a
+/// downloader's own output file: an archive unpacked and run, and a file a
+/// pipeline writes.
+fn staged_through_unpack_or_pipeline(
+    content: &str,
+    segments: &[&str],
+    tokenized: &[Vec<String>],
+    joins: &[ShellCommandJoin],
+    unreachable: &std::collections::HashSet<usize>,
+) -> Option<u32> {
     if unpacked_download_runs(content) {
         return Some(25);
     }
@@ -24642,7 +24685,7 @@ pub fn check_download_execute_staged(content: &str) -> Option<u32> {
         let mut cwd = None;
         let mut variables = std::collections::HashMap::new();
         let mut start_index = tokenized.len();
-        for (index, (segment, words)) in segments.iter().zip(&tokenized).enumerate() {
+        for (index, (segment, words)) in segments.iter().zip(tokenized).enumerate() {
             let offset = segment.as_ptr() as usize - content.as_ptr() as usize;
             if offset >= producer_end {
                 start_index = index;
@@ -24656,13 +24699,14 @@ pub fn check_download_execute_staged(content: &str) -> Option<u32> {
         let target = resolve_command_target(&raw_target, cwd.as_deref(), &variables);
         if !target.is_empty()
             && target_executes_after(
-                &tokenized,
+                tokenized,
                 start_index,
                 &target,
                 cwd,
                 variables,
-                &joins,
-                &unreachable,
+                joins,
+                unreachable,
+                false,
                 false,
             )
         {
@@ -25691,6 +25735,7 @@ fn target_executes_after(
     joins: &[ShellCommandJoin],
     unreachable: &std::collections::HashSet<usize>,
     born_executable: bool,
+    bare_names: bool,
 ) -> bool {
     let mut targets = std::collections::HashSet::from([target.to_owned()]);
     let mut executable_targets = std::collections::HashSet::new();
@@ -25747,6 +25792,10 @@ fn target_executes_after(
             continue;
         }
         for target in &targets {
+            if bare_names && executable_targets.contains(target) && runs_by_bare_name(words, target)
+            {
+                return true;
+            }
             match command_target_execution(words, target, cwd.as_deref(), &variables, 0) {
                 TargetExecution::Interpreted => return true,
                 TargetExecution::Direct if executable_targets.contains(target) => return true,
@@ -25756,6 +25805,48 @@ fn target_executes_after(
         prior_status = None;
     }
     false
+}
+
+/// Whether `words` run `target` by its bare name: the file is in a folder
+/// of the search path and the program the command names, with no folder,
+/// is the file's name. `wget URL -O /usr/local/bin/x && chmod +x
+/// /usr/local/bin/x && x` runs what it downloaded as surely as `&&
+/// /usr/local/bin/x` does (measured 2026-12-04: read as a download only).
+fn runs_by_bare_name(words: &[String], target: &str) -> bool {
+    let Some(at) = effective_command_index(words) else {
+        return false;
+    };
+    let program = words[at].trim_matches(['\'', '"']);
+    if program.is_empty() || program.contains('/') {
+        return false;
+    }
+    let Some((folder, name)) = target.rsplit_once('/') else {
+        return false;
+    };
+    name == program && in_search_path(folder)
+}
+
+/// Whether `folder` is one of the folders a shell's search path holds on a
+/// usual system or in a user's home.
+fn in_search_path(folder: &str) -> bool {
+    let folder = folder.trim_end_matches('/');
+    matches!(
+        folder,
+        "/usr/local/bin"
+            | "/usr/local/sbin"
+            | "/usr/bin"
+            | "/usr/sbin"
+            | "/bin"
+            | "/sbin"
+            | "/opt/homebrew/bin"
+            | "~/bin"
+            | "$HOME/bin"
+            | "${HOME}/bin"
+    ) || [".local/bin", ".cargo/bin"].iter().any(|tail| {
+        folder.ends_with(&format!("/{tail}"))
+            || folder == format!("~/{tail}")
+            || folder == format!("$HOME/{tail}")
+    })
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

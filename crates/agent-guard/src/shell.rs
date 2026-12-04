@@ -6893,6 +6893,40 @@ fn handed_lines_of(words: &[String], depth: u8, assignments: &LineVars, handed: 
                 );
             }
         }
+        // `eval` runs its words, joined by spaces, as a shell line: the
+        // same line `sh -c` is handed, read the same way, so a word that
+        // closes and reopens its quote (`'a '\''b'\'' c'`) is the line
+        // the shell runs and not text around quotes. Measured 2026-12-04:
+        // `eval 'pgrep -f '\''x'\'' | xargs kill'` ran with a warning while
+        // the line it runs is refused. A word the line does not show (`eval
+        // "$(ssh-agent -s)"`) is not read here, and is no doubt either: the
+        // rules of the line itself judge it, as before.
+        "eval" => {
+            let words = &effective[1..];
+            let lines = match words {
+                [] => Vec::new(),
+                [only] => operand_line(only.trim(), &[], assignments),
+                _ if words
+                    .iter()
+                    .any(|word| program_is_named_at_run_time(word.trim_matches('"'))) =>
+                {
+                    Vec::new()
+                }
+                _ => vec![Some(
+                    words
+                        .iter()
+                        .map(|word| shell_literal_word(word))
+                        .collect::<Vec<_>>()
+                        .join(" "),
+                )],
+            };
+            handed.lines.extend(
+                lines
+                    .into_iter()
+                    .flatten()
+                    .filter(|line| !line.trim().is_empty()),
+            );
+        }
         // Code in another language is read by [`inline_process_lines`];
         // `source` and `.` are handed a file, not a line.
         _ if is_stdin_code_executor(&name) => {}
