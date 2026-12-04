@@ -77,6 +77,20 @@ function configuredClause(subject: AgentSubject, nowMs: number): string {
  */
 export const NO_GUARDRAIL = "No guardrail recorded for this agent";
 
+/**
+ * Where a host layer says what it PROVED about the agent's running instance
+ * (its trust, read by the host), in the row's head beside the kit's badge.
+ * The kit's badge is what the agent's own record says ("Declared only"): one
+ * card read "Declared only" above a live "Host verified" instance. When a
+ * layer fills this slot, the kit's badge yields to it (`IDENTITY_YIELD_STYLE`):
+ * the host's proof is the stronger reading, and two answers to one question
+ * on one row was the defect.
+ */
+export const AGENT_IDENTITY_SLOT = "data-agent-identity-slot";
+
+/** PURE. The rule that hides the kit's own identity badge on a row whose identity slot a host layer filled. */
+export const IDENTITY_YIELD_STYLE = `[data-agent-head]:has([${AGENT_IDENTITY_SLOT}]:not(:empty)) [data-kit-identity]{display:none}`;
+
 export function guardrailStatusLine(subject: AgentSubject, nowMs: number): { text: string; observed: boolean } {
   if (!subject.guardrail_mode && subject.guardrail_configured_at == null && subject.guardrail_recorded_activity == null && subject.guardrail_last_observed_at == null) {
     return { text: NO_GUARDRAIL, observed: false };
@@ -233,6 +247,7 @@ export function Agents({ inventory, stale = false, nowMs }: { inventory: AgentIn
   };
   return (
     <div data-tour="agents" className="space-y-6">
+      <style>{IDENTITY_YIELD_STYLE}</style>
       <div className="flex flex-col gap-3 sm:flex-row sm:items-end sm:justify-between">
         <div>
           <p className={EYEBROW_CYAN_WIDE}>Agents</p>
@@ -306,8 +321,13 @@ function AgentCard({ agent, stale, nowMs, open, onToggle, single }: { agent: Age
         {/* Under the status on a phone, their own columns from lg. */}
         <div className="col-span-2 flex flex-wrap items-center gap-2 empty:hidden lg:contents">
           <span data-agent-head-slot={agent.agent_id} className="relative z-10 inline-flex lg:justify-self-end" />
-          <span title={tooltip} className="relative z-10 inline-flex shrink-0 lg:justify-self-end">
-            <StatusBadge status={stale ? "stale" : agent.identity_confidence} />
+          {/* One grid column: the host's proven identity when a layer draws
+              it, else the agent's own record. */}
+          <span className="relative z-10 inline-flex shrink-0 items-center gap-2 lg:justify-self-end">
+            <span {...{ [AGENT_IDENTITY_SLOT]: agent.agent_id }} className="inline-flex empty:hidden" />
+            <span data-kit-identity="" title={tooltip} className="inline-flex">
+              <StatusBadge status={stale ? "stale" : agent.identity_confidence} />
+            </span>
           </span>
         </div>
         {single ? (

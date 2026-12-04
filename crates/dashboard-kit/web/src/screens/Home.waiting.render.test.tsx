@@ -185,15 +185,15 @@ describe("the waiting count beside the lane cards", () => {
    */
   it("says how many are outside the lanes when the chips add up to less", () => {
     const cards = [card("agent_messages", 0), card("agent_actions", 2), card("server_attacks", 0)];
-    expect(waitingAcrossLanes({ count: 3, window: "7d" }, cards)).toBe("1 more is outside the lanes above.");
-    expect(waitingAcrossLanes({ count: 5, window: "7d" }, cards)).toBe("3 more are outside the lanes above.");
+    expect(waitingAcrossLanes({ count: 3, window: "7d" }, cards)).toBe("1 more is outside the lanes below.");
+    expect(waitingAcrossLanes({ count: 5, window: "7d" }, cards)).toBe("3 more are outside the lanes below.");
     const html = renderToStaticMarkup(<WaitingLine overview={{ ...withAddresses, waiting: { count: 3, window: "7d" } }} cards={cards} />);
-    expect(html).toContain("1 more is outside the lanes above.");
+    expect(html).toContain("1 more is outside the lanes below.");
   });
 
   it("says which span the cards count when it is not the count's", () => {
     const cards = [card("agent_messages", 0), card("agent_actions", 2), card("server_attacks", 1)];
-    expect(waitingAcrossLanes({ count: 145, window: "all" }, cards)).toBe("The cards above count the last 7 days.");
+    expect(waitingAcrossLanes({ count: 145, window: "all" }, cards)).toBe("The cards below count the last 7 days.");
   });
 
   it("says nothing it cannot back", () => {
@@ -209,13 +209,13 @@ describe("the waiting count beside the lane cards", () => {
     expect(waitingAcrossLanes({ count: 3, window: "7d" }, undefined)).toBeUndefined();
   });
 
-  it("is drawn on the lanes Overview from the cards above it", () => {
+  it("is drawn on the lanes Overview from the cards below it", () => {
     // The fixture's cards count different spans, which the intro says; here
     // every card counts the last 7 days.
     const lanes = structuredClone(serverLanesOverview.lanes) as Record<string, Record<string, unknown>>;
     for (const lane of Object.values(lanes)) lane.window = "7d";
     const html = render({ ...withAddresses, lanes, waiting: { count: 145, window: "all", today: 1 } } as unknown as Overview);
-    expect(html).toContain("The cards above count the last 7 days.");
-    expect(render({ ...withAddresses, waiting: { count: 145, window: "all", today: 1 } })).not.toContain("The cards above count");
+    expect(html).toContain("The cards below count the last 7 days.");
+    expect(render({ ...withAddresses, waiting: { count: 145, window: "all", today: 1 } })).not.toContain("The cards below count");
   });
 });

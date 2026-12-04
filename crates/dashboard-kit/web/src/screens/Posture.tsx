@@ -1,8 +1,9 @@
 import { Children, type ReactNode } from "react";
-import { ProtectionTabs, SectionHeading, useProtectionSection } from "../components/ProtectionSections";
+import { PartEmpty, ProtectionTabs, SectionHeading, useProtectionSection, type ProtectionSection } from "../components/ProtectionSections";
 import { ProLine } from "../components/ProOnly";
-import { ProtectionMore } from "../components/ProtectionMore";
+import { ProtectionMore, rulesStatus, useProtectionMoreReport, type ProtectionMoreReport } from "../components/ProtectionMore";
 import { LastStepPanel } from "../components/LastStepPanel";
+import { lastStep } from "../posture/lastStep";
 import { usePlan } from "../plan-of";
 import type {
   AgentLayerReport,
@@ -116,6 +117,15 @@ export function reasonAddsToBadge(disposition: LayerDisposition, softened: boole
 export function scopeDisplay(scopes: ScopeRef[]): string {
   if (scopes.length === 0) return "No scope reported";
   return scopes.map((scope) => scope.display_name ?? scope.id).join("; ");
+}
+
+/**
+ * PURE. The scope in the plain view: without the kernel's number for the
+ * group ("(cgroup 13775145)"), which says nothing to a reader and stays one
+ * switch away.
+ */
+export function plainScope(display: string): string {
+  return display.replace(/\s*\(cgroup \d+\)/g, "");
 }
 
 /** The full scope record, for the disclosure. */
@@ -1076,9 +1086,13 @@ function CheckNowButton({ onCheckNow }: { onCheckNow: () => void | Promise<void>
  * The host's sentence with each backticked command drawn as code, so a
  * command the reader runs looks like one, and no backtick is printed.
  */
-export function withCode(sentence: string): ReactNode[] {
+export function withCode(sentence: string, shownAbove?: string): ReactNode[] {
   return sentence.split(/`([^`]+)`/).map((part, index) =>
-    index % 2 === 1 ? (
+    index % 2 === 1 && part === shownAbove ? (
+      // The panel over the rows shows this command with its Copy button; a
+      // second copy here was the same command twice on one screen.
+      <a key={index} href="#last-step-title" className="font-medium text-cyan-800 underline decoration-cyan-300 underline-offset-2 hover:text-cyan-950">the command under your steps above</a>
+    ) : index % 2 === 1 ? (
       // A short command or name is one unbroken chip ("challenge-" over
       // "agent.service" read as two things on a phone); only a long one may
       // break, anywhere, to fit.
@@ -1098,14 +1112,28 @@ export const CODE_UNBROKEN_MAX = 32;
  * read: whether a host guard needs the reader, in the verdict's own words. Nothing for a
  * part whose reading lives in another layer, and nothing while refreshing.
  */
-export function partStatus(plan: string, pills: readonly ControlPill[], current: boolean, layers: number): Partial<Record<"guards", { words: string; attention?: boolean }>> {
-  if (plan === "community" || !current || layers === 0) return {};
+export function partStatus(
+  plan: string,
+  pills: readonly ControlPill[],
+  current: boolean,
+  layers: readonly Pick<ProtectionLayer, "convergence" | "disposition_reason" | "known_gaps">[],
+  rules?: ProtectionMoreReport | null,
+): Partial<Record<ProtectionSection, { words: string; attention?: boolean }>> {
+  const out: Partial<Record<ProtectionSection, { words: string; attention?: boolean }>> = {};
+  const rulesState = rulesStatus(rules);
+  if (rulesState !== undefined) out.rules = rulesState;
+  if (plan === "community" || !current || layers.length === 0) return out;
   const needing = pills.filter((pill) => needsOperator(pill.disposition)).length;
-  if (needing > 0) return { guards: { words: `${needing} ${needing === 1 ? "needs" : "need"} you`, attention: true } };
+  if (needing > 0) return { ...out, guards: { words: `${needing} ${needing === 1 ? "needs" : "need"} you`, attention: true } };
   // Not a "working" count: the ring counts a control containing but not
   // proven as working and the verdict's sentence does not, so a count here
   // would agree with one and contradict the other.
-  return { guards: { words: "Nothing needs you" } };
+  // A step that is the reader's to take when ready (a guard set to watch
+  // first, on purpose) is said too: the card read "Nothing needs you" over a
+  // panel saying "1 step is yours", and the step was only found by scrolling.
+  const yours = layers.filter((layer) => lastStep(layer).owner === "you").length;
+  if (yours > 0) return { ...out, guards: { words: `${yours} ${yours === 1 ? "step is" : "steps are"} yours, when ready` } };
+  return { ...out, guards: { words: "Nothing needs you" } };
 }
 
 export function Posture({
@@ -1150,7 +1178,10 @@ export function Posture({
   // their own layout.
   const compactGaps = operatorGaps.length === 0 && unconfirmed.length > 0;
   const plan = usePlan();
-  const [section, setSection, sections] = useProtectionSection(plan);
+  const moreReport = useProtectionMoreReport();
+  const status = partStatus(plan, pills, current, posture.layers, moreReport);
+  const needing = (Object.entries(status) as [ProtectionSection, { attention?: boolean }][]).find(([, state]) => state.attention === true)?.[0];
+  const [section, setSection, sections] = useProtectionSection(plan, needing);
 
   return (
     <div className="space-y-6" data-protection-tab={section}>
@@ -1171,13 +1202,16 @@ export function Posture({
         {onCheckNow && posture.layers.length === 0 ? <CheckNowButton onCheckNow={onCheckNow} /> : null}
       </div>
 
-      <ProtectionTabs sections={sections} value={section} onChange={setSection} status={partStatus(plan, pills, current, posture.layers.length)} />
+      <ProtectionTabs sections={sections} value={section} onChange={setSection} status={status} />
       <SectionHeading section={section} />
+      <PartEmpty />
 
       {plan === "community" ? (
         <>
-          <ProLine about="host-controls">
-            Pro adds the host controls: kernel guards that stop an agent's command even when its hook is bypassed (Execution Gate, Secret Read Guard, DNS Guard, network, files and signals), each proven on this machine.
+          {/* On the agents part only: it said the same on Rules, under that
+              part's own Pro line, two offers on one page. */}
+          <ProLine about="host-controls" section="agents">
+            Pro adds the host controls: kernel guards that stop an agent's command even when the agent gets around its own screening (Execution Gate, Secret Read Guard, DNS Guard, network, files and signals), each proven on this machine.
           </ProLine>
           {/* The landmark the Footprint card is placed after, with nothing in it. */}
           <section aria-labelledby="posture-gaps-title" hidden><h2 id="posture-gaps-title">Coverage gaps</h2></section>
@@ -1224,6 +1258,7 @@ export function Posture({
           {posture.layers.map((layer, index) => (
             <ControlRow
               key={layer.id}
+              shownAbove={current ? lastStep(layer).command : undefined}
               layer={layer}
               bootstrap={bootstrap}
               current={current}
@@ -1274,7 +1309,7 @@ export function Posture({
           neither renders everything above and nothing here, unchanged. Side
           by side on a wide screen, each holding its own figure. */}
       <div data-section="rules">
-        <ProtectionMore />
+        <ProtectionMore shared={{ report: moreReport }} />
       </div>
 
       <AgentBand>
@@ -1299,7 +1334,14 @@ function AgentBand({ children }: { children: ReactNode }) {
   // and the two end together. The technical view adds the screening's
   // record to one of them, and a grid row stretched the other to its height:
   // 757 px of empty card on the challenge box.
-  return <div data-section="agents" data-agent-band={technical ? "stacked" : "paired"} className={sections.length > 1 ? `grid gap-4 ${technical ? "" : "lg:grid-cols-2"}` : undefined}>{sections}</div>;
+  // The separation said once, over the band: on each card it was the same
+  // line twice, under the part's own heading.
+  return (
+    <div data-section="agents" className="space-y-2">
+      <p className="text-xs font-semibold uppercase tracking-[0.16em] text-slate-500">In the agent, not a host control</p>
+      <div data-agent-band={technical ? "stacked" : "paired"} className={sections.length > 1 ? `grid gap-4 ${technical ? "" : "lg:grid-cols-2"}` : undefined}>{sections}</div>
+    </div>
+  );
 }
 
 /** The chrome both agent-side sections share, so the separation from the host
@@ -1318,10 +1360,7 @@ function AgentSideSection({
       aria-labelledby={titleId}
       className="rounded-2xl border border-dashed border-slate-300 bg-slate-50/70 p-4 sm:p-5"
     >
-      <p className="text-xs font-semibold uppercase tracking-[0.16em] text-slate-500">
-        In the agent, not a host control
-      </p>
-      <h2 id={titleId} className="mt-1 text-xl font-semibold tracking-tight text-slate-950">{title}</h2>
+      <h2 id={titleId} className="text-xl font-semibold tracking-tight text-slate-950">{title}</h2>
       {children}
     </section>
   );
@@ -1594,7 +1633,10 @@ function ControlRow({
   assurance,
   evaluatedAt,
   latestCheckedAt,
+  shownAbove,
 }: {
+  /** The command the last-step panel above already shows for this control, with its Copy button. */
+  shownAbove?: string;
   layer: ProtectionLayer;
   bootstrap: DashboardBootstrap;
   current: boolean;
@@ -1658,7 +1700,7 @@ function ControlRow({
             {scoped ? (
               <p className="break-words text-xs text-slate-600 [overflow-wrap:anywhere]">
                 <span className="text-slate-500">Covers </span>
-                {withCode(scopeDisplay(layer.effective_scope))}
+                {withCode(technical ? scopeDisplay(layer.effective_scope) : plainScope(scopeDisplay(layer.effective_scope)))}
               </p>
             ) : null}
           </div>
@@ -1693,7 +1735,7 @@ function ControlRow({
           control protecting, or working as set up, it restated the badge;
           it is the provenance of that good state, one switch away. */}
       {current && (technical || reasonAddsToBadge(disposition, softened, reason)) ? (
-        <p className="mt-2 text-sm leading-6 text-slate-600">{withCode(reason)}</p>
+        <p className="mt-2 text-sm leading-6 text-slate-600">{withCode(reason, shownAbove)}</p>
       ) : null}
 
       <details className="mt-2 border-t border-slate-100 pt-2">

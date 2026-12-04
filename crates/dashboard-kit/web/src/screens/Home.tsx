@@ -1,5 +1,7 @@
 import { useEffect, useState, type ReactNode } from "react";
 import { SetupNudge } from "../components/SetupNudge";
+import { AskAgent, CommandCopy, type AgentAsk } from "../components/AskAgent";
+import { planLabel, usePlan, type Plan } from "../plan-of";
 import { headline, type Headline } from "../components/HeadlineAnswer";
 import { TechnicalOnly, useTechnicalDetail } from "../components/TechnicalDetail";
 import {
@@ -18,7 +20,7 @@ import { MachineIntelligence } from "../components/MachineIntelligence";
 import { Outcome } from "../components/Outcome";
 import { SensorActivity } from "../components/SensorActivity";
 import { Verdict } from "../components/Verdict";
-import { overviewLaneCards, type LaneCard } from "../lanes";
+import { LANE_COPY, overviewLaneCards, type LaneCard } from "../lanes";
 import { OVERVIEW_AGENTS_TOUR_STEP_KEY, OVERVIEW_SENSOR_TOUR_STEP_KEY, TOUR_ABSENT_ATTRIBUTE } from "../components/tourKeys";
 import { hasControlCharacters, humanizeToken, normaliseMode, formatCount } from "../presentation";
 import { When } from "../components/When";
@@ -490,13 +492,19 @@ function LanesOverview({
 
       <LaneCards
         cards={cardsWithWaitingFloor(laneCards, waitingCount(overview.waiting))}
+        // What waits on the person comes first, under the page's heading and
+        // before the cards: under them, "51 waiting on you" was the last line
+        // of the third card.
+        beforeCards={waitingCount(overview.waiting) === undefined && overview.host_attention === undefined ? (
+          lanesWaiting(laneCards).length === 0 ? undefined : <LanesWaiting cards={laneCards} onOpenLane={onOpenLane} />
+        ) : (
+          <WaitingLine overview={overview} onOpenQueue={onOpenQueue} cards={laneCards} />
+        )}
         edition={edition}
         onOpenLane={onOpenLane}
         onOpenCase={onOpenCase === undefined ? undefined : (caseId, lane, window) => onOpenCase(caseId, lane, window)}
         onOpenActivity={() => onOpenActivity()}
       />
-
-      <WaitingLine overview={overview} onOpenQueue={onOpenQueue} cards={laneCards} />
 
       {showRecord && record !== undefined ? (
         <DecisionRecordSection
@@ -773,8 +781,11 @@ export function dashboardAccessClaim(
 ///
 /// Unknown edition keeps the neutral brand rather than guessing: claiming
 /// either tier before the bootstrap resolves would be a claim we cannot back.
-export function editionLabel(edition?: "community" | "enterprise"): string {
-  if (edition === "enterprise") return "InnerWarden Enterprise";
+export function editionLabel(edition?: "community" | "enterprise", plan: Plan = "pro"): string {
+  // The paid shell draws both plans on one layout, so its name is the plan's
+  // (the header's own word), never "Enterprise": a Community host served by
+  // that shell read "InnerWarden Enterprise" under a header saying Community.
+  if (edition === "enterprise") return `InnerWarden ${planLabel(plan)}`;
   if (edition === "community") return "InnerWarden Community";
   return "InnerWarden";
 }
@@ -844,6 +855,7 @@ export const POSTURES: Record<GuardrailMode, { label: string; title: string; bod
 // that spreading two objects works, not that this screen honours the host.
 export function PostureHero({ mode, edition, decisions, sessions, guardedAgents, hostHeadline, headingLevel = "h1", accessClaim, onOpenAuditTrail }: { mode: GuardrailMode; edition?: "community" | "enterprise"; decisions: number; sessions: number; guardedAgents?: number; hostHeadline?: { label: string; title: string; body: string }; /** `h2` where the page already has its `h1` (the lanes layout). */ headingLevel?: "h1" | "h2"; /** What this dashboard can change, from `dashboardAccessClaim`; no line when absent. */ accessClaim?: string; /** Opens the admin audit trail the claim names, when the shell has it. */ onOpenAuditTrail?: () => void }) {
   const Heading = headingLevel;
+  const plan = usePlan();
   // The `unknown` copy is written for Community: "this version records guardrail
   // decisions" describes the free hook, and the decision count is the free
   // product's headline. On an Enterprise host that hook is often not installed
@@ -879,7 +891,7 @@ export function PostureHero({ mode, edition, decisions, sessions, guardedAgents,
               </span>
             )}
           </div>
-          <p className="mt-5 text-xs font-semibold uppercase tracking-[0.16em] text-cyan-700">{editionLabel(edition)}</p>
+          <p className="mt-5 text-xs font-semibold uppercase tracking-[0.16em] text-cyan-700">{editionLabel(edition, plan)}</p>
           <Heading id="posture-title" className="mt-2 max-w-3xl text-2xl font-semibold tracking-tight text-slate-950 sm:text-3xl">
             {posture.title}
           </Heading>
@@ -1175,12 +1187,41 @@ export function kernelStoppedDetail(item: Pick<DecisionSummary, "recommendation"
   return verdict === undefined ? `${stopped}.` : `${stopped}; ${who} ${verdict}.`;
 }
 
+/**
+ * A command that feeds a script to a program inline (`python3 - <<'PY'`), in
+ * the few words a row has room for: the script's first line that tells it
+ * apart (not an import, a comment or a blank), which program runs it, and how
+ * long it is. Four rows of a week read `python3 - <<'PY' import os imp...`,
+ * the same words cut at the same place; what each script did was past the cut.
+ */
+export type HeredocGist = { program: string; lines: number; telling: string };
+
+const HEREDOC = /<<-?\s*(['"]?)([A-Za-z_][A-Za-z0-9_]*)\1/;
+const UNTELLING = /^\s*(?:$|#|\/\/|import\s|from\s+\S+\s+import\s|set\s+-|use\s+strict|require\s*\(|"use strict")/;
+
+/** PURE. The gist of an inline script, or `undefined` for any other command. */
+export function heredocGist(command: string): HeredocGist | undefined {
+  const match = HEREDOC.exec(command);
+  if (match === null) return undefined;
+  const head = command.slice(0, match.index);
+  const firstNewline = command.indexOf("\n", match.index);
+  if (firstNewline === -1) return undefined;
+  const body = command.slice(firstNewline + 1).split("\n");
+  const end = body.findIndex((line) => line.trim() === match[2]);
+  const script = (end === -1 ? body : body.slice(0, end)).filter((line) => line.trim() !== "");
+  if (script.length === 0) return undefined;
+  const program = head.trim().split(/\s+/)[0]?.replace(/^.*\//, "") || "shell";
+  const telling = (script.find((line) => !UNTELLING.test(line)) ?? script[0]).trim();
+  return { program, lines: script.length, telling };
+}
+
 function RecentActivityEntry({ item, clickable }: { item: DecisionSummary; clickable: boolean }) {
   const recommendation = item.recommendation ?? "unknown";
   const when = item.recorded_at_ms == null || !Number.isFinite(item.recorded_at_ms) ? undefined : item.recorded_at_ms;
   const sessionLabel = item.session === "local" ? "Local session" : item.session;
   const stopped = kernelStopped(item);
   const categories = item.categories.slice(0, 2).map(humanizeToken);
+  const gist = heredocGist(item.command);
   return (
     <>
       <div className="col-start-1 row-start-1 min-w-0 sm:col-start-auto sm:row-start-auto">
@@ -1202,7 +1243,10 @@ function RecentActivityEntry({ item, clickable }: { item: DecisionSummary; click
         )}
       </div>
       <div className="col-span-2 min-w-0 sm:col-span-1">
-        <code className="block truncate text-sm font-medium text-slate-900" title={item.command}>{item.command}</code>
+        <code className="block truncate text-sm font-medium text-slate-900" title={item.command}>{gist === undefined ? item.command : gist.telling}</code>
+        {gist === undefined ? null : (
+          <p data-inline-script="" className="mt-0.5 truncate text-xs text-slate-500">{`${gist.program} script, ${gist.lines} ${gist.lines === 1 ? "line" : "lines"}`}</p>
+        )}
         {categories.length === 0 ? null : <p className="mt-0.5 truncate text-xs text-slate-500">{categories.join(" · ")}</p>}
         {stopped === undefined ? null : (
           <p className="mt-1 break-words text-xs leading-5 text-slate-700 [overflow-wrap:anywhere]">{kernelStoppedDetail(item, stopped)}</p>
@@ -1344,12 +1388,12 @@ export function waitingAcrossLanes(waiting: WaitingCount, cards: readonly LaneCa
   const spans = new Set(counted.map((card) => card.window));
   if (spans.size !== 1) return undefined;
   const [span] = spans;
-  if (span !== waiting.window) return `The cards above count ${WINDOW_WORDS[span].span}.`;
+  if (span !== waiting.window) return `The cards below count ${WINDOW_WORDS[span].span}.`;
   if (counted.some((card) => card.waiting === undefined)) return undefined;
   const inLanes = counted.reduce((sum, card) => sum + (card.waiting ?? 0), 0);
   const rest = waiting.count - inLanes;
   if (rest <= 0) return undefined;
-  return `${formatCount(rest)} more ${rest === 1 ? "is" : "are"} outside the lanes above.`;
+  return `${formatCount(rest)} more ${rest === 1 ? "is" : "are"} outside the lanes below.`;
 }
 
 /**
@@ -1379,10 +1423,62 @@ function todaySubset(count: number, today: number): string {
 }
 
 /**
- * The line under the lane cards: the server's one waiting count when it sent
+ * The line over the lane cards: the server's one waiting count when it sent
  * one, and the host's address line otherwise (`HostAttention`), which is
  * every host older than the count.
  */
+/** One lane that has cases waiting on the person, for the line at the top. */
+export type LaneWaiting = { lane: CaseLane; name: string; waiting: number; complete: boolean; window: CaseListWindow };
+
+/**
+ * PURE. The lanes with something waiting on the person, from the cards' own
+ * counts, for a host that sends no single waiting count. Nothing when none
+ * waits: a calm line here would only repeat the cards.
+ */
+export function lanesWaiting(cards: readonly LaneCard[]): LaneWaiting[] {
+  return cards.flatMap((card): LaneWaiting[] =>
+    card.state === "available" && (card.waiting ?? 0) > 0
+      ? [{ lane: card.lane, name: LANE_COPY[card.lane].name, waiting: card.waiting ?? 0, complete: card.waitingComplete !== false, window: card.window }]
+      : [],
+  );
+}
+
+/**
+ * What waits on the person, at the top of the Overview, from the lane cards
+ * when the host sends no single count: one line, and a way into each lane's
+ * waiting cases. Amber, because a person is waited on.
+ */
+export function LanesWaiting({ cards, onOpenLane }: { cards: readonly LaneCard[]; onOpenLane?: (lane: CaseLane, options: LaneOpenOptions) => void }) {
+  const lanes = lanesWaiting(cards);
+  if (lanes.length === 0) return null;
+  const total = lanes.reduce((sum, lane) => sum + lane.waiting, 0);
+  const complete = lanes.every((lane) => lane.complete);
+  return (
+    <section data-needs-you="" aria-labelledby="needs-you-title" className="rounded-xl border border-amber-200 bg-amber-50 p-4 shadow-sm">
+      <h2 id="needs-you-title" className="text-sm font-semibold text-amber-900">
+        {`${countWords(total, complete, "floor", "sentence")} ${total === 1 && complete ? "case is" : "cases are"} waiting on you`}
+      </h2>
+      <ul className="mt-2 flex flex-wrap gap-x-5 gap-y-1">
+        {lanes.map((lane) => (
+          <li key={lane.lane} data-needs-you-lane={lane.lane} className="min-w-0 text-sm text-amber-900">
+            {onOpenLane === undefined ? (
+              `${countWords(lane.waiting, lane.complete, "floor", "inline")} in ${lane.name}`
+            ) : (
+              <button
+                type="button"
+                onClick={() => onOpenLane(lane.lane, { window: lane.window, status: "waiting" })}
+                className="text-left font-semibold underline decoration-amber-400 underline-offset-4 hover:text-amber-950"
+              >
+                {`${countWords(lane.waiting, lane.complete, "floor", "inline")} in ${lane.name}`} <span aria-hidden="true">→</span>
+              </button>
+            )}
+          </li>
+        ))}
+      </ul>
+    </section>
+  );
+}
+
 export function WaitingLine({ overview, onOpenQueue, cards }: {
   overview: Overview;
   onOpenQueue?: (options?: QueueOpenOptions) => void;
@@ -1700,16 +1796,69 @@ function RiskSignals({ items, sent, max }: { items: Overview["top_categories"]; 
  *
  * Both were verified against the shipped CLIs rather than assumed.
  */
-export function enforceCommand(edition?: "community" | "enterprise"): string {
-  return edition === "enterprise" ? "innerwarden exec-gate enforce" : "innerwarden enforce";
+export function enforceCommand(edition?: "community" | "enterprise", plan: Plan = "pro"): string {
+  // The plan, not the shell: the paid shell draws Community hosts too, and
+  // its commands are not theirs. The paid one is the ctl's own spelling (the
+  // Execution Gate needs the agent's process and a clean rehearsal first);
+  // `innerwarden exec-gate` is a command no CLI has.
+  return onPaidPlan(edition, plan) ? "sudo innerwarden-ctl exec-gate enforce --pid <agent pid>" : "innerwarden enforce";
 }
 
-export function enforceHint(edition?: "community" | "enterprise"): string {
-  return edition === "enterprise"
+export function enforceHint(edition?: "community" | "enterprise", plan: Plan = "pro"): string {
+  return onPaidPlan(edition, plan)
     // The paid gate refuses a blind flip: it enforces only after an
     // observe-armed, scoped, zero-would-block rehearsal.
     ? "Flip the kernel gate to deny, after a clean rehearsal."
     : "Block deny decisions on supported integrations.";
+}
+
+/** PURE. Whether this page speaks for a Pro host: the paid shell on the Pro plan. */
+export function onPaidPlan(edition: "community" | "enterprise" | undefined, plan: Plan): boolean {
+  return edition === "enterprise" && plan === "pro";
+}
+
+export type OnboardingStepCopy = { number: string; title: string; command?: string; body: string };
+
+/**
+ * PURE. The three steps for a guardrail with nothing recorded, in the
+ * commands of the plan this host runs (read from the public skill, never
+ * invented). On Pro the second step has no command: its decisions are on this
+ * page, and `innerwarden dashboard` there opens the free one.
+ */
+export function onboardingSteps(edition: "community" | "enterprise" | undefined, plan: Plan): OnboardingStepCopy[] {
+  const paid = onPaidPlan(edition, plan);
+  return [
+    paid
+      ? { number: "1", title: "Connect safely", command: "sudo innerwarden-ctl agent connect --unit <systemd unit>", body: "Pair the agent's service with this server, so the guards follow it." }
+      : { number: "1", title: "Connect safely", command: "innerwarden setup", body: "Detect agents and begin in monitor mode." },
+    paid
+      ? { number: "2", title: "Review evidence", body: "Its shell, MCP and one-off decisions appear on this page." }
+      : { number: "2", title: "Review evidence", command: "innerwarden dashboard", body: "Inspect captured shell, MCP and one-off decisions here." },
+    { number: "3", title: "Enforce when ready", command: enforceCommand(edition, plan), body: enforceHint(edition, plan) },
+  ];
+}
+
+/**
+ * PURE. What the onboarding panel asks the reader's own agent to do: find the
+ * agents and say how to connect each one, never the choice of watching or
+ * blocking, which is the person's.
+ */
+export function onboardingAsk(edition: "community" | "enterprise" | undefined, plan: Plan, guardedAgents?: number): AgentAsk {
+  const context = [
+    "No agent guardrail decision is recorded on this server yet.",
+    ...(guardedAgents == null ? [] : [`Agent integrations configured: ${guardedAgents}.`]),
+  ];
+  return onPaidPlan(edition, plan)
+    ? {
+        task: "Help me connect the AI agent that runs as a service on this server to InnerWarden Pro (docs/managing-pro.md in the skill). Tell me which systemd unit runs it before you connect anything.",
+        command: "sudo innerwarden-ctl agent connect --unit <systemd unit>",
+        context,
+      }
+    : {
+        task: "Find which AI agents are on this machine and which InnerWarden does not guard yet, then tell me the command that connects each one. I choose whether it starts by watching or by blocking.",
+        command: "innerwarden agents list",
+        context,
+      };
 }
 
 /**
@@ -1722,6 +1871,7 @@ export function enforceHint(edition?: "community" | "enterprise"): string {
  * line above has just contradicted.
  */
 function ZeroState({ guardedAgents, edition }: { guardedAgents?: number; edition?: "community" | "enterprise" }) {
+  const plan = usePlan();
   const hasConfiguredAgent = guardedAgents != null && guardedAgents > 0;
   return (
     <section className="rounded-2xl border border-dashed border-slate-300 bg-white p-6 sm:p-8" aria-labelledby="zero-state-title">
@@ -1735,23 +1885,27 @@ function ZeroState({ guardedAgents, edition }: { guardedAgents?: number; edition
         </p>
       </div>
       <ol className="mx-auto mt-7 grid max-w-3xl gap-3 sm:grid-cols-3">
-        <OnboardingStep number="1" title="Connect safely" command="innerwarden setup">Detect agents and begin in monitor mode.</OnboardingStep>
-        <OnboardingStep number="2" title="Review evidence" command="innerwarden dashboard">Inspect captured shell, MCP and one-off decisions here.</OnboardingStep>
-        <OnboardingStep number="3" title="Enforce when ready" command={enforceCommand(edition)}>{enforceHint(edition)}</OnboardingStep>
+        {onboardingSteps(edition, plan).map((step) => (
+          <OnboardingStep key={step.number} step={step} />
+        ))}
       </ol>
+      <div className="mx-auto mt-5 max-w-3xl">
+        <AskAgent ask={onboardingAsk(edition, plan, guardedAgents)} />
+      </div>
     </section>
   );
 }
 
-function OnboardingStep({ number, title, command, children }: { number: string; title: string; command: string; children: ReactNode }) {
+function OnboardingStep({ step }: { step: OnboardingStepCopy }) {
   return (
-    <li className="rounded-xl border border-slate-200 bg-slate-50 p-4 text-left">
+    <li className="min-w-0 rounded-xl border border-slate-200 bg-slate-50 p-4 text-left">
       <div className="flex items-center gap-2">
-        <span className="flex h-6 w-6 items-center justify-center rounded-full bg-slate-900 text-xs font-semibold text-white">{number}</span>
-        <span className="font-semibold text-slate-900">{title}</span>
+        <span className="flex h-6 w-6 items-center justify-center rounded-full bg-slate-900 text-xs font-semibold text-white">{step.number}</span>
+        <span className="font-semibold text-slate-900">{step.title}</span>
       </div>
-      <p className="mt-2 text-xs leading-5 text-slate-600">{children}</p>
-      <code className="mt-3 block overflow-x-auto rounded-md bg-white px-2.5 py-2 text-[11px] text-slate-800 ring-1 ring-slate-200">{command}</code>
+      <p className="mt-2 text-xs leading-5 text-slate-600">{step.body}</p>
+      {/* The one look a command has on every screen: with its Copy button. */}
+      {step.command === undefined ? null : <CommandCopy command={step.command} />}
     </li>
   );
 }

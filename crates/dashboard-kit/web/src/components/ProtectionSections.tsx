@@ -15,7 +15,10 @@ export type ProtectionSection = "guards" | "agents" | "rules" | "sensors" | "foo
 type SectionCopy = { label: string; lead: string; card: string };
 
 export const SECTION_COPY: Record<ProtectionSection, SectionCopy> = {
-  guards: { label: "Host guards", card: "What the kernel stops on this server", lead: "What the kernel enforces on this server, each control proven here, and any gap in its coverage." },
+  // "Host controls", the name the verdict, the Overview card and the Pro
+  // line already use: the part was "Host guards" over a verdict counting
+  // "host controls", two names for one thing.
+  guards: { label: "Host controls", card: "What the kernel stops on this server", lead: "What the kernel enforces on this server, each control proven here, and any gap in its coverage." },
   agents: { label: "Agent screening", card: "How your AI agents' commands are judged", lead: "How each command and prompt of your AI agents is judged before it runs, and by which model." },
   rules: { label: "Rules and settings", card: "Rules, exceptions, alerts and checks", lead: "Which rules are on, the exceptions people made, who is told when a case waits, and the checks of this server." },
   sensors: { label: "Sensors", card: "What this server is watching", lead: "Everything this server is watching, live, and what each collector saw today." },
@@ -39,28 +42,47 @@ const SLOT_SECTION: Record<string, ProtectionSection> = {
   "data-footprint-slot": "footprint",
 };
 
-/** PURE. The rules that hide every part but the chosen one, inside `[data-protection-tab]`. */
+/**
+ * PURE. The rules that hide every part but the chosen one, inside
+ * `[data-protection-tab]`, and the one that says so when the chosen part has
+ * nothing in it (`PartEmpty`): an empty or failed part was a bare heading.
+ * A Pro line alone does not fill a part: it says what the part would hold.
+ */
 export function sectionStyle(): string {
   const all: ProtectionSection[] = ["guards", "agents", "rules", "sensors", "footprint"];
-  return all
-    .flatMap((tab) => [
-      `[data-protection-tab="${tab}"] > [data-section]:not([data-section="${tab}"]){display:none}`,
-      ...Object.entries(SLOT_SECTION)
-        .filter(([, section]) => section !== tab)
-        .map(([slot]) => `[data-protection-tab="${tab}"] > [${slot}]{display:none}`),
-    ])
-    .join("\n");
+  return [
+    "[data-part-empty]{display:none}",
+    ...all.flatMap((tab) => {
+      const slots = Object.entries(SLOT_SECTION).filter(([, section]) => section === tab).map(([slot]) => `> [${slot}]:not(:empty)`);
+      const filled = [`> [data-section="${tab}"]:not(:empty):not([data-pro-line])`, ...slots].join(", ");
+      return [
+        `[data-protection-tab="${tab}"] > [data-section]:not([data-section="${tab}"]){display:none}`,
+        ...Object.entries(SLOT_SECTION)
+          .filter(([, section]) => section !== tab)
+          .map(([slot]) => `[data-protection-tab="${tab}"] > [${slot}]{display:none}`),
+        `[data-protection-tab="${tab}"]:not(:has(${filled})) > [data-part-empty]{display:block}`,
+      ];
+    }),
+  ].join("\n");
 }
 
-function fromLocation(sections: readonly ProtectionSection[]): ProtectionSection {
-  const asked = new URLSearchParams(globalThis.location?.search ?? "").get("section");
-  return sections.find((section) => section === asked) ?? sections[0];
+/** PURE. The part a visit opens: the one the address names, else the first that needs the reader, else the first. */
+export function openingSection(sections: readonly ProtectionSection[], asked: string | null, needing?: ProtectionSection): ProtectionSection {
+  return sections.find((section) => section === asked) ?? sections.find((section) => section === needing) ?? sections[0];
 }
 
-/** The chosen part, kept in the address so a link or a reload opens the same one. */
-export function useProtectionSection(plan: Plan): [ProtectionSection, (next: ProtectionSection) => void, ProtectionSection[]] {
+function fromLocation(sections: readonly ProtectionSection[], needing?: ProtectionSection): ProtectionSection {
+  return openingSection(sections, new URLSearchParams(globalThis.location?.search ?? "").get("section"), needing);
+}
+
+/**
+ * The chosen part, kept in the address so a link or a reload opens the same
+ * one. A visit that names none opens the first part that needs the reader
+ * (`needing`), so what waits on them is not behind a card they did not pick.
+ */
+export function useProtectionSection(plan: Plan, needing?: ProtectionSection): [ProtectionSection, (next: ProtectionSection) => void, ProtectionSection[]] {
   const sections = sectionsFor(plan);
-  const [chosen, setChosen] = useState<ProtectionSection>(() => fromLocation(sections));
+  const [chosen, setChosen] = useState<ProtectionSection>(() => fromLocation(sections, needing));
   const current = sections.includes(chosen) ? chosen : sections[0];
   // Back, forward and the guided tour move between parts by the address.
   const key = sections.join(",");
@@ -158,6 +180,15 @@ export function ProtectionTabs({ sections, value, onChange, status = {} }: {
         })}
       </div>
     </nav>
+  );
+}
+
+/** The line a part shows when nothing in it was drawn (see `sectionStyle`): never a bare heading. */
+export function PartEmpty() {
+  return (
+    <p data-part-empty="" className="rounded-lg border border-slate-200 bg-slate-50 px-4 py-3 text-sm leading-6 text-slate-600">
+      Nothing to show in this part yet: this server has not sent it. This page reads it again on its next check.
+    </p>
   );
 }
 

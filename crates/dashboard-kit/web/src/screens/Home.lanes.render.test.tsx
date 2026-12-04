@@ -129,7 +129,10 @@ describe("an Overview whose host answers the three questions", () => {
     expect(html.match(/data-lane="/g)).toHaveLength(3);
     expect(html.match(/<h1/g)).toHaveLength(1);
     expect(html).toContain('<h1 id="lanes-title"');
-    expect(html.indexOf('data-lane="agent_messages"')).toBeLessThan(html.indexOf("host-attention-title"));
+    // What waits on the person is under the page's heading and over the
+    // cards: under them it was the last line of the third card.
+    expect(html.indexOf('<h1 id="lanes-title"')).toBeLessThan(html.indexOf("host-attention-title"));
+    expect(html.indexOf("host-attention-title")).toBeLessThan(html.indexOf('data-lane="agent_messages"'));
   });
 
   /**

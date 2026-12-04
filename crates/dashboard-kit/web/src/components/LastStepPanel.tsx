@@ -1,5 +1,6 @@
 import type { ProtectionLayer } from "../api/v1";
 import { lastStep, type LastStepOwner } from "../posture/lastStep";
+import { CommandCopy } from "./AskAgent";
 
 const OWNER_CHIP: Record<Exclude<LastStepOwner, "done">, { label: string; className: string }> = {
   you: { label: "Your step", className: "border-amber-200 bg-amber-50 text-amber-900" },
@@ -44,9 +45,9 @@ export function LastStepPanel({ layers, labelOf }: { layers: readonly Protection
                 <div className="min-w-0 text-sm leading-6 text-slate-600">
                   {step.missing === undefined ? null : <span className="font-medium text-slate-800">Missing: {step.missing}. </span>}
                   {step.why}
-                  {step.command === undefined ? null : (
-                    <code className="mt-1 block w-fit max-w-full overflow-x-auto whitespace-nowrap rounded-md bg-slate-950 px-2 py-1 font-mono text-xs text-slate-100">{step.command}</code>
-                  )}
+                  {/* The one look a command has on every screen, with its Copy
+                      button; the row below points here instead of repeating it. */}
+                  {step.command === undefined ? null : <CommandCopy command={step.command} className="mt-1.5" />}
                 </div>
               </li>
             );

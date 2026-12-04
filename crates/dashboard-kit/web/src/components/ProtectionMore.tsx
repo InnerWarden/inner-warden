@@ -2,6 +2,7 @@ import { useEffect, useRef, useState, type ReactNode } from "react";
 import { ProLine } from "./ProOnly";
 import { usePlan } from "../plan-of";
 import { When } from "./When";
+import { AskAgent, type AgentAsk } from "./AskAgent";
 
 /**
  * The rest of what protects this host, below the host controls: which rules
@@ -183,7 +184,9 @@ function Rules({ report }: { report: ProtectionMoreReport }) {
 }
 
 const OWN_STATE: Record<OwnRule["state"], { label: string; tone: "ok" | "attention" | "off" }> = {
-  runs: { label: "Runs", tone: "ok" },
+  // Neutral: the sensor's parser loads it, which is not a confirmed reading
+  // of it matching anything (emerald is for that alone).
+  runs: { label: "Runs", tone: "off" },
   disabled: { label: "Turned off", tone: "off" },
   wont_load: { label: "Does not load", tone: "attention" },
 };
@@ -213,6 +216,7 @@ function OwnRules({ rules }: { rules: OwnRule[] }) {
                 {rule.added ? <>{", added "}<When at={rule.added} relative /></> : null}
                 {rule.state === "wont_load" && rule.reason ? <span className="text-amber-800">{`. Why: ${rule.reason}. innerwarden-ctl rule validate says the same.`}</span> : null}
               </p>
+              {rule.state === "wont_load" ? <AskAgent ask={wontLoadAsk(rule)} className="mt-1.5" /> : null}
             </li>
           ))}
         </ul>
@@ -233,7 +237,9 @@ function Exceptions({ report }: { report: ProtectionMoreReport }) {
           {report.exceptions.map((entry) => (
             <li key={`${entry.kind}${entry.what}`} data-exception={entry.kind} className="py-2">
               <p className="flex min-w-0 flex-wrap items-center gap-2 text-sm text-slate-900">
-                <Chip tone="attention">{entry.kind === "allow" ? "Let through" : "Not flagged"}</Chip>
+                {/* Neutral: an exception is a decision a person already made;
+                    nothing waits on anyone (amber is for that alone). */}
+                <Chip tone="off">{entry.kind === "allow" ? "Let through" : "Not flagged"}</Chip>
                 <code className="min-w-0 break-words font-mono text-[13px]">{entry.what}</code>
               </p>
               <p className="mt-0.5 text-xs text-slate-500">
@@ -259,13 +265,81 @@ function Notifications({ report }: { report: ProtectionMoreReport }) {
       <div className="min-w-0">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <h3 id="protection-notify-title" className={TITLE}>Notifications</h3>
-          <Chip tone={on ? "ok" : "attention"}>{on ? "On" : "Off"}</Chip>
+          {/* "On" is a channel set, not an alert seen to arrive: neutral. */}
+          <Chip tone={on ? "off" : "attention"}>{on ? "On" : "Off"}</Chip>
         </div>
         <p className={SUB}>{on ? `A case that waits for a person is sent to ${channels.join(", ")}.` : "Nobody is told when a case waits for a person."}</p>
+        {on ? null : <AskAgent ask={notifyAsk(report)} className="mt-3" />}
       </div>
       {next ? <CommandStep step={next} className="mt-4 lg:mt-0" /> : null}
     </section>
   );
+}
+
+/**
+ * PURE. What the person's own agent is asked when nobody is told about a
+ * waiting case. No command: writing a channel is the person's (the guard
+ * refuses it to an agent, and the token is theirs). The agent explains the
+ * step and checks a test alert once the person says it is set.
+ */
+export function notifyAsk(report: ProtectionMoreReport): AgentAsk {
+  const next = report.notifications.step;
+  return {
+    task: "InnerWarden on this server tells nobody when a case waits for a person. Walk me through setting an alert channel: I type the command and any token or webhook in my own terminal, never you. When I say it is set, help me check that a test alert arrives.",
+    context: ["Notifications: off.", ...(next === undefined ? [] : [`The dashboard's step for it: ${next.label}: ${next.command}. ${next.line}`])],
+  };
+}
+
+/** PURE. What the person's own agent is asked about a rule file that does not load: find why and show the fix first. */
+export function wontLoadAsk(rule: OwnRule): AgentAsk {
+  return {
+    task: "A rule file I added to InnerWarden does not load. Read the file, tell me in plain words why it does not load and what to change, and show me the change before you write it.",
+    context: [`Rule: ${rule.title} (${rule.type}).`, `File: ${rule.file}.`, ...(rule.reason === undefined ? [] : [`Why it does not load, as the server says: ${rule.reason}.`])],
+  };
+}
+
+/**
+ * PURE. The state the Rules and settings card says, from the same report:
+ * what waits on the person there (a rule that does not load, nobody told
+ * about a waiting case), or that nothing does.
+ */
+export function rulesStatus(report: ProtectionMoreReport | null | undefined): { words: string; attention?: boolean } | undefined {
+  if (report === undefined || report === null) return undefined;
+  const broken = (report.own_rules ?? []).filter((rule) => rule.state === "wont_load").length;
+  const needs = [
+    ...(broken > 0 ? [`${broken} ${broken === 1 ? "rule does" : "rules do"} not load`] : []),
+    ...(report.notifications.on ? [] : ["nobody is told"]),
+  ];
+  if (needs.length === 0) return { words: "Nothing needs you" };
+  const words = needs.join(", ");
+  return { words: words.charAt(0).toUpperCase() + words.slice(1), attention: true };
+}
+
+/**
+ * The report, read once for the screen: the Rules part draws it and the
+ * part's card says its state. `undefined` while reading, `null` for a host
+ * that does not serve it or an answer this screen cannot read.
+ */
+export function useProtectionMoreReport(fetchImplementation: typeof globalThis.fetch = globalThis.fetch, enabled = true): ProtectionMoreReport | null | undefined {
+  const plan = usePlan();
+  const [report, setReport] = useState<ProtectionMoreReport | null>();
+  useEffect(() => {
+    if (!enabled) return undefined;
+    const controller = new AbortController();
+    let active = true;
+    void fetchImplementation
+      .call(globalThis, PROTECTION_MORE_URL, { method: "GET", cache: "no-store", credentials: "same-origin", headers: { accept: "application/json" }, signal: controller.signal })
+      .then(async (response) => (response.ok ? parseProtectionMore(await response.json()) ?? null : null))
+      .catch(() => null)
+      .then((next) => {
+        if (active) setReport(next);
+      });
+    return () => {
+      active = false;
+      controller.abort("protection-more-route-changed");
+    };
+  }, [fetchImplementation, plan, enabled]);
+  return report;
 }
 
 function Hardening({ report }: { report: ProtectionMoreReport }) {
@@ -337,7 +411,7 @@ export function glanceOf(report: ProtectionMoreReport, pro: boolean): Glance[] {
   const out: Glance[] = [
     { target: "protection-rules-title", words: broken > 0 ? `${total} rules on, ${broken} not loading` : `${total} rules on`, tone: broken > 0 ? "attention" : "off" },
     { target: "protection-exceptions-title", words: report.exceptions.length === 0 ? "No exceptions" : `${report.exceptions.length} ${report.exceptions.length === 1 ? "exception" : "exceptions"}`, tone: "off" },
-    { target: "protection-notify-title", words: report.notifications.on ? "Notifications on" : "Notifications off", tone: report.notifications.on ? "ok" : "attention" },
+    { target: "protection-notify-title", words: report.notifications.on ? "Notifications on" : "Notifications off", tone: report.notifications.on ? "off" : "attention" },
   ];
   if (pro && report.hardening !== undefined) {
     const fix = report.hardening.findings.filter((finding) => finding.state === "suggest").length;
@@ -374,25 +448,24 @@ function AtAGlance({ report, pro }: { report: ProtectionMoreReport; pro: boolean
   );
 }
 
-export function ProtectionMore({ fetchImplementation = globalThis.fetch }: { fetchImplementation?: typeof globalThis.fetch }) {
+export function ProtectionMore({ shared, fetchImplementation }: {
+  /** The report the screen already read (it also says the part's state from it). Absent: this card reads its own. */
+  shared?: { report: ProtectionMoreReport | null | undefined };
+  fetchImplementation?: typeof globalThis.fetch;
+}) {
   const plan = usePlan();
-  const [report, setReport] = useState<ProtectionMoreReport | null>();
-  useEffect(() => {
-    const controller = new AbortController();
-    let active = true;
-    void fetchImplementation
-      .call(globalThis, PROTECTION_MORE_URL, { method: "GET", cache: "no-store", credentials: "same-origin", headers: { accept: "application/json" }, signal: controller.signal })
-      .then(async (response) => (response.ok ? parseProtectionMore(await response.json()) ?? null : null))
-      .catch(() => null)
-      .then((next) => {
-        if (active) setReport(next);
-      });
-    return () => {
-      active = false;
-      controller.abort("protection-more-route-changed");
-    };
-  }, [fetchImplementation, plan]);
-  if (report === undefined || report === null) return null;
+  const own = useProtectionMoreReport(fetchImplementation, shared === undefined);
+  const report = shared === undefined ? own : shared.report;
+  // Never a bare heading: while reading, and when the host did not answer,
+  // the part says so.
+  if (report === undefined) return <p data-protection-more-state="reading" className="text-sm text-slate-500">Reading the rules and settings of this server.</p>;
+  if (report === null) {
+    return (
+      <p data-protection-more-state="unanswered" className="rounded-lg border border-slate-200 bg-slate-50 px-4 py-3 text-sm leading-6 text-slate-600">
+        This server did not answer for its rules and settings. Nothing here is guessed; open this part again to read it once more.
+      </p>
+    );
+  }
   return (
     <section aria-labelledby="protection-more-title" data-protection-more="" data-tour="protection-rules" className="space-y-6">
       <h2 id="protection-more-title" className="sr-only">Rules and settings</h2>

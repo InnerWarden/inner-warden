@@ -32,6 +32,17 @@ export function closesMenu(key: string): boolean {
   return key === "Escape";
 }
 
+/**
+ * PURE. Where a one-row nav scrolls to so its open tab is in full view: left
+ * as it is when the tab already is, else just far enough. `tabLeft` is the
+ * tab's offset from the row's start.
+ */
+export function navScrollLeft(scrollLeft: number, rowWidth: number, tabLeft: number, tabWidth: number): number {
+  if (tabLeft < scrollLeft) return Math.max(0, tabLeft);
+  if (tabLeft + tabWidth > scrollLeft + rowWidth) return tabLeft + tabWidth - rowWidth;
+  return scrollLeft;
+}
+
 export function Header<Route extends string>({
   editionLabel,
   version,
@@ -43,10 +54,14 @@ export function Header<Route extends string>({
   account,
   navLayout = "wrap",
   technicalLabel,
+  offersSetup = false,
 }: {
   /**
-   * "wrap" (the default, today's markup): below the small breakpoint the tabs
-   * wrap onto a second line. "fit": below it they share ONE row in equal
+   * "wrap" (the default): below the small breakpoint the tabs keep ONE row
+   * that scrolls sideways inside itself (the page never does), the open tab
+   * scrolled into view; six tabs wrapped onto two rows at 320 px and pushed
+   * the page down. From the small breakpoint up they wrap as before. "fit":
+   * below it they share ONE row in equal
    * columns with smaller type, for a shell with few, short tabs (Community's
    * five), so a phone does not lose a row to one orphan tab. From the small
    * breakpoint up, "fit" also spends a little less space between the tabs and
@@ -59,6 +74,12 @@ export function Header<Route extends string>({
    * is "Show technical detail" either way.
    */
   technicalLabel?: string;
+  /**
+   * Whether this shell has the Setup page (`?view=setup`, a contributed
+   * screen). Absent, no Setup & help link is drawn: on a shell without the
+   * page it would land on the Overview and say nothing.
+   */
+  offersSetup?: boolean;
   editionLabel: string;
   version?: string;
   navigation: HeaderNavigationItem<Route>[];
@@ -81,6 +102,15 @@ export function Header<Route extends string>({
   const [technical] = useTechnicalDetail();
   const menuButton = useRef<HTMLButtonElement>(null);
   const menuPanel = useRef<HTMLDivElement>(null);
+  const navRow = useRef<HTMLElement>(null);
+
+  // The one-row nav scrolls inside itself on a phone: the open tab is brought
+  // into view by moving the row, never the page.
+  useEffect(() => {
+    const row = navRow.current;
+    const open = row?.querySelector<HTMLElement>('[aria-current="page"]');
+    if (row && open) row.scrollLeft = navScrollLeft(row.scrollLeft, row.clientWidth, open.offsetLeft - row.offsetLeft, open.offsetWidth);
+  }, [activeRoute]);
 
   // The menu floats over the page, so it closes the ways a floating menu
   // does: Escape (focus back on its button), a press anywhere outside it,
@@ -109,6 +139,28 @@ export function Header<Route extends string>({
     setMenuOpen(false);
     onNavigate(route);
   };
+
+  const navButton = (item: HeaderNavigationItem<Route>) => (
+    <button
+      key={item.route}
+      type="button"
+      // The route, not only its label: this nav is the one place that
+      // knows which screens this shell really offers, and the product
+      // tour reads it back from here so it cannot walk an operator to
+      // a tab that does not exist (see `stepsForShell`).
+      data-route={item.route}
+      onClick={() => navigate(item.route)}
+      aria-current={activeRoute === item.route ? "page" : undefined}
+      aria-pressed={activeRoute === item.route}
+      className={`rounded-lg ${navLayout === "fit" ? "min-w-0 px-1 py-2 text-xs sm:px-2 sm:text-sm" : "shrink-0 whitespace-nowrap px-3 py-2 text-sm"} font-semibold transition-colors ${
+        activeRoute === item.route
+          ? "bg-slate-900 text-white"
+          : "text-slate-600 hover:bg-slate-100 hover:text-slate-950"
+      }`}
+    >
+      {item.label}
+    </button>
+  );
 
   return (
     <header className="relative border-b border-slate-200 bg-white">
@@ -148,37 +200,33 @@ export function Header<Route extends string>({
           </a>
         ) : null}
 
-        {navigation.length > 0 ? (
+        {navigation.length > 0 && navLayout === "wrap" ? (
+          // Below the small breakpoint: one row, the tabs scrolling inside it
+          // and Setup & help at its end, always in sight (it used to sit
+          // behind the menu button on a phone).
+          <div data-nav-row="" className="order-3 flex w-full min-w-0 items-center gap-2 border-t border-slate-100 pt-2 sm:order-none sm:w-auto sm:border-0 sm:pt-0">
+            <nav
+              ref={navRow}
+              className="flex min-w-0 flex-1 flex-nowrap gap-1 overflow-x-auto [scrollbar-width:none] sm:flex-wrap sm:overflow-visible [&::-webkit-scrollbar]:hidden"
+              aria-label="Dashboard views"
+              data-tour="nav"
+            >
+              {navigation.map((item) => navButton(item))}
+            </nav>
+            {offersSetup ? (
+              <a href="?view=setup" onClick={openInDashboard} data-header-setup-row="" className="shrink-0 rounded-lg border border-slate-200 px-2 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-100 hover:text-slate-950 sm:hidden">
+                Setup &amp; help
+              </a>
+            ) : null}
+          </div>
+        ) : null}
+        {navigation.length > 0 && navLayout === "fit" ? (
           <nav
-            // Wraps to a second line on a narrow screen rather than pushing the
-            // page sideways: five tabs do not fit in 320 px on one.
-            className={navLayout === "fit"
-              ? "order-3 grid w-full auto-cols-fr grid-flow-col gap-1 sm:gap-0.5 border-t border-slate-100 pt-2 sm:order-none sm:flex sm:w-auto sm:flex-wrap sm:border-0 sm:pt-0"
-              : "order-3 flex w-full flex-wrap gap-1 gap-y-1 border-t border-slate-100 pt-2 sm:order-none sm:w-auto sm:border-0 sm:pt-0"}
+            className="order-3 grid w-full auto-cols-fr grid-flow-col gap-1 sm:gap-0.5 border-t border-slate-100 pt-2 sm:order-none sm:flex sm:w-auto sm:flex-wrap sm:border-0 sm:pt-0"
             aria-label="Dashboard views"
             data-tour="nav"
           >
-            {navigation.map((item) => (
-              <button
-                key={item.route}
-                type="button"
-                // The route, not only its label: this nav is the one place that
-                // knows which screens this shell really offers, and the product
-                // tour reads it back from here so it cannot walk an operator to
-                // a tab that does not exist (see `stepsForShell`).
-                data-route={item.route}
-                onClick={() => navigate(item.route)}
-                aria-current={activeRoute === item.route ? "page" : undefined}
-                aria-pressed={activeRoute === item.route}
-                className={`rounded-lg ${navLayout === "fit" ? "min-w-0 px-1 py-2 text-xs sm:px-2 sm:text-sm" : "px-3 py-2 text-sm"} font-semibold transition-colors ${
-                  activeRoute === item.route
-                    ? "bg-slate-900 text-white"
-                    : "text-slate-600 hover:bg-slate-100 hover:text-slate-950"
-                }`}
-              >
-                {item.label}
-              </button>
-            ))}
+            {navigation.map((item) => navButton(item))}
           </nav>
         ) : null}
 
@@ -212,9 +260,11 @@ export function Header<Route extends string>({
             )}
             {/* What to do next and where to get help, one click from any
                 screen (`?view=setup`, a contributed screen with no tab). */}
-            <a href="?view=setup" onClick={openInDashboard} data-header-setup="" className="text-xs font-semibold text-slate-600 hover:text-slate-950">
-              Setup &amp; help
-            </a>
+            {offersSetup ? (
+              <a href="?view=setup" onClick={openInDashboard} data-header-setup="" className={`text-xs font-semibold text-slate-600 hover:text-slate-950 ${navLayout === "wrap" && navigation.length > 0 ? "hidden sm:inline" : ""}`}>
+                Setup &amp; help
+              </a>
+            ) : null}
             <TechnicalDetailToggle label={technicalLabel} />
           </div>
           {/* Who is signed in opens their account: password, codes, sessions. */}

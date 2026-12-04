@@ -31,11 +31,11 @@ export function openInDashboard(event: MouseEvent<HTMLAnchorElement>): void {
  * adds, never a wall. Only where Pro installs (`offersPro`: a Linux host); a
  * Mac or a PC is never offered what it could not run.
  */
-export function ProLine({ children, className = "", about }: { children: ReactNode; className?: string; about?: ProTopic }) {
+export function ProLine({ children, className = "", about, section }: { children: ReactNode; className?: string; about?: ProTopic; /** The Protection part it belongs to (`data-section`), so it shows on that part only. */ section?: string }) {
   const offers = useOffersPro();
   if (!offers) return null;
   return (
-    <p data-pro-line={about ?? ""} className={`flex min-w-0 items-start gap-2 rounded-xl border border-dashed border-slate-300 bg-slate-50 px-4 py-3 text-sm leading-6 text-slate-700 ${className}`}>
+    <p data-pro-line={about ?? ""} data-section={section} className={`flex min-w-0 items-start gap-2 rounded-xl border border-dashed border-slate-300 bg-slate-50 px-4 py-3 text-sm leading-6 text-slate-700 ${className}`}>
       <span className="mt-0.5 shrink-0 rounded-full border border-violet-200 bg-violet-50 px-2 py-0 text-[11px] font-semibold text-violet-800">Pro</span>
       <span className="min-w-0 [overflow-wrap:anywhere]">
         {children}{" "}
