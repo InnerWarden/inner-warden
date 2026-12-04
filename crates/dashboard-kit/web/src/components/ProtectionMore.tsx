@@ -17,6 +17,11 @@ export const PROTECTION_MORE_URL = "/api/dashboard/v1/protection-more";
 
 export type Step = { label: string; command: string; line: string };
 type RuleSet = { id: string; label: string; on: number; off: number; where: string };
+/**
+ * One exception a person made. `undo` is the host's sentence for how to
+ * remove it ("Revoke exc-1a2b3c4d on the Exclusions page"), set as text: a
+ * command to type comes only as a `Step`, with its Copy button.
+ */
 type Exception = { what: string; kind: "allow" | "mute"; since: string; by?: string; undo: string };
 type Finding = { state: "ok" | "suggest"; title: string; fix?: string };
 /**
@@ -308,7 +313,9 @@ function Exceptions({ report }: { report: ProtectionMoreReport }) {
                 Since <When at={entry.since} relative />
                 {entry.by ? `, by ${entry.by}` : ""}
                 {". Remove: "}
-                <code className="font-mono [overflow-wrap:anywhere]">{entry.undo}</code>
+                {/* A sentence from the host, not a command: in monospace it
+                    reads as something to type into a shell. */}
+                <span data-exception-undo="" className="[overflow-wrap:anywhere]">{entry.undo}</span>
               </p>
             </li>
           ))}

@@ -4,7 +4,7 @@ import { describe, expect, it } from "vitest";
 import { glanceOf, isWhole, parseProtectionMore, ProtectionMore, type ProtectionMoreReport } from "./ProtectionMore";
 
 const RULES = [{ id: "atr", label: "Agent screening (ATR)", on: 85, off: 1, where: "built in" }];
-const ALLOW = { what: "npm test", kind: "allow", since: "2026-12-01T10:00:00Z", undo: "innerwarden allow --remove 'npm test'" };
+const ALLOW = { what: "npm test", kind: "allow", since: "2026-12-01T10:00:00Z", undo: "Revoke exc-1a2b3c4d on the Exclusions page" };
 const CHECK = { label: "See every exception", command: "sudo innerwarden-ctl allow list", line: "Lists the exceptions from every place this server keeps them." };
 
 /** A host body, parsed the way the screen parses it. */

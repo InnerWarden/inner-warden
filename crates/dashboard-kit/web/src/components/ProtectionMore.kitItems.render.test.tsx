@@ -9,7 +9,7 @@ afterEach(() => setPlanOf("pro"));
 
 const report = (over: Partial<ProtectionMoreReport> = {}): ProtectionMoreReport => ({
   rules: [{ id: "sigma", label: "Sigma rules", on: 12, off: 0, where: "/etc/innerwarden/rules" }],
-  exceptions: [{ what: "npm test", kind: "allow", since: "2026-12-01T10:00:00Z", undo: "innerwarden allow --remove 'npm test'" }],
+  exceptions: [{ what: "npm test", kind: "allow", since: "2026-12-01T10:00:00Z", undo: "Revoke exc-1a2b3c4d on the Exclusions page" }],
   notifications: { on: true, channels: ["slack"] },
   own_rules: [{ id: "a", title: "My rule", type: "sigma", file: "/etc/innerwarden/rules/mine.yml", state: "runs" }],
   ...over,
