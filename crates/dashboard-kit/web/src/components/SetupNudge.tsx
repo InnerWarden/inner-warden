@@ -128,10 +128,10 @@ export function SetupNudge({ fetchImplementation = globalThis.fetch }: { fetchIm
   // The link and the ask side by side: a button inside a link is not valid,
   // and a click on the ask must not open Setup.
   return (
-    <div data-setup-nudge="" className="flex min-w-0 flex-wrap items-center gap-x-4 gap-y-2 rounded-xl border border-amber-200 bg-amber-50/70 px-4 py-3 text-sm">
-      <a href="?view=setup" onClick={openInDashboard} className="group flex min-w-0 flex-1 basis-full flex-wrap items-center gap-x-4 gap-y-2 sm:basis-0">
+    <div data-setup-nudge="" className="flex min-w-0 flex-wrap items-center gap-x-4 gap-y-2 rounded-xl border border-amber-200 bg-amber-50/60 px-4 py-3 text-sm">
+      <a href="?view=setup" onClick={openInDashboard} className="group flex min-w-0 flex-[1_1_100%] flex-wrap items-center gap-x-4 gap-y-2 sm:flex-1">
         <span className="flex items-center gap-2 font-semibold text-amber-950">
-          <span className="h-2 w-16 overflow-hidden rounded-full bg-amber-100" aria-hidden="true">
+          <span className="h-2 w-12 overflow-hidden rounded-full bg-white" aria-hidden="true">
             <span className="block h-full rounded-full bg-amber-500" style={{ width: `${(progress.done / progress.total) * 100}%` }} />
           </span>
           {`Setup: ${progress.done} of ${progress.total} done`}
@@ -141,7 +141,7 @@ export function SetupNudge({ fetchImplementation = globalThis.fetch }: { fetchIm
         <span className="w-full min-w-0 text-amber-900 sm:w-auto sm:flex-1">
           Next: {progress.next}
         </span>
-        <span className="font-semibold text-amber-900 group-hover:underline">Open Setup <span aria-hidden="true">→</span></span>
+        <span className="font-semibold text-amber-900 underline decoration-amber-400 underline-offset-4">Open Setup <span aria-hidden="true">→</span></span>
       </a>
       <AskAgent ask={setupNudgeAsk(progress)} />
     </div>

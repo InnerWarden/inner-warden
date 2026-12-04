@@ -2,7 +2,7 @@
  * The Warden's mark alone, the rounded square of the logo without its words,
  * for a place that has room for a sign and not for a name.
  */
-export function WardenMark({ className = "h-12 w-12" }: { className?: string }) {
+export function WardenMark({ className = "h-11 w-11" }: { className?: string }) {
   return (
     <svg viewBox="22 24 120 120" className={className} aria-hidden="true" focusable="false">
       <defs>

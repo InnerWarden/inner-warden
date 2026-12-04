@@ -36,10 +36,10 @@ export function ProLine({ children, className = "", about, section }: { children
   if (!offers) return null;
   return (
     <p data-pro-line={about ?? ""} data-section={section} className={`flex min-w-0 items-start gap-2 rounded-xl border border-dashed border-slate-300 bg-slate-50 px-4 py-3 text-sm leading-6 text-slate-700 ${className}`}>
-      <span className="mt-0.5 shrink-0 rounded-full border border-violet-200 bg-violet-50 px-2 py-0 text-[11px] font-semibold text-violet-800">Pro</span>
+      <span className="mt-0.5 shrink-0 rounded-full border border-violet-200 bg-violet-50 px-2 text-[11px] font-semibold text-violet-800">Pro</span>
       <span className="min-w-0 [overflow-wrap:anywhere]">
         {children}{" "}
-        <a href={proHref(about)} onClick={openInDashboard} data-pro-link="" className="whitespace-nowrap font-semibold text-violet-800 underline decoration-violet-300 underline-offset-2 hover:decoration-violet-700">
+        <a href={proHref(about)} onClick={openInDashboard} data-pro-link="" className="whitespace-nowrap font-semibold text-violet-800 underline underline-offset-2 hover:opacity-80">
           What Pro adds<span aria-hidden="true"> →</span>
         </a>
       </span>

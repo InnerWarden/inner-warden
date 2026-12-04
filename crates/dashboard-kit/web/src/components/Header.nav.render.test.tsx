@@ -23,7 +23,8 @@ function classesOf(html: string, marker: string): string[] {
 describe("the header nav on a phone", () => {
   it("keeps six tabs on ONE row that scrolls inside itself (it wrapped to two at 320 px)", () => {
     const nav = classesOf(render({}), 'aria-label="Dashboard views"');
-    expect(nav).toContain("flex-nowrap");
+    // One row is the flex default: no wrap below the small breakpoint.
+    expect(nav).toContain("flex");
     expect(nav).toContain("overflow-x-auto");
     expect(nav).not.toContain("flex-wrap");
     // From the small breakpoint up the row wraps as it did.
@@ -42,7 +43,7 @@ describe("the header nav on a phone", () => {
     expect(row).toContain("Setup &amp; help");
     expect(classesOf(html, "data-header-setup-row")).toContain("sm:hidden");
     // The menu's own copy is for the desk only, so a phone shows one, not two.
-    expect(classesOf(html, 'data-header-setup=""')).toEqual(expect.arrayContaining(["hidden", "sm:inline"]));
+    expect(classesOf(html, 'data-header-setup=""')).toEqual(expect.arrayContaining(["hidden", "sm:inline-block"]));
   });
 
   it("draws no Setup link on a shell without the Setup page (it landed on the Overview)", () => {

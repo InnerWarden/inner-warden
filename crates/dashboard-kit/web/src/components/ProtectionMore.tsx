@@ -1,8 +1,9 @@
-import { useEffect, useRef, useState, type ReactNode } from "react";
+import { useEffect, useState, type ReactNode } from "react";
 import { ProLine } from "./ProOnly";
 import { usePlan } from "../plan-of";
 import { When } from "./When";
-import { AskAgent, type AgentAsk } from "./AskAgent";
+import { AskAgent, CommandCopy, type AgentAsk } from "./AskAgent";
+import { rowLine } from "./cardGrid";
 
 /**
  * The rest of what protects this host, below the host controls: which rules
@@ -129,29 +130,10 @@ function Chip({ tone, children }: { tone: "ok" | "attention" | "off"; children: 
 
 /** A command for a person to run, with a Copy button and the line that says what it does. */
 export function CommandStep({ step: value, className = "mt-4" }: { step: Step; className?: string }) {
-  const [copied, setCopied] = useState(false);
-  const timer = useRef<ReturnType<typeof setTimeout>>(undefined);
-  useEffect(() => () => clearTimeout(timer.current), []);
-  const onCopy = () => {
-    try {
-      void navigator.clipboard?.writeText(value.command).then(() => {
-        setCopied(true);
-        clearTimeout(timer.current);
-        timer.current = setTimeout(() => setCopied(false), 1_500);
-      }, () => undefined);
-    } catch {
-      // No clipboard here: the command is still on screen to select.
-    }
-  };
   return (
     <div data-command-step="" className={className}>
       <p className="text-xs font-semibold text-slate-700">{value.label}</p>
-      <div className="mt-1 flex min-w-0 items-start gap-2 rounded-lg border border-slate-200 bg-slate-50 py-1.5 pl-3 pr-1.5">
-        <code className="min-w-0 flex-1 break-words py-0.5 font-mono text-[13px] leading-5 text-slate-900">{value.command}</code>
-        <button type="button" onClick={onCopy} aria-label={`Copy the command ${value.command}`} className="shrink-0 rounded-md border border-slate-300 bg-white px-2 py-1 text-xs font-semibold text-slate-700 hover:bg-slate-100">
-          {copied ? "Copied" : "Copy"}
-        </button>
-      </div>
+      <CommandCopy command={value.command} className="mt-1" />
       <p className="mt-1 text-xs leading-5 text-slate-600">{value.line}</p>
     </div>
   );
@@ -163,9 +145,9 @@ function Rules({ report }: { report: ProtectionMoreReport }) {
     <section aria-labelledby="protection-rules-title" className={CARD}>
       <h3 id="protection-rules-title" className={TITLE}>Rules on</h3>
       <p className={SUB}>{`${total} rules judge what happens here. Each one is a file you can read.`}</p>
-      <ul className="mt-3 divide-y divide-slate-100">
-        {report.rules.map((set) => (
-          <li key={set.id} data-rule-set={set.id} className="flex min-w-0 items-baseline justify-between gap-3 py-2">
+      <ul className="mt-3">
+        {report.rules.map((set, index) => (
+          <li key={set.id} data-rule-set={set.id} className={`flex min-w-0 items-baseline justify-between gap-3 py-2 ${rowLine(index)}`}>
             <span className="min-w-0">
               <span className="block text-sm font-medium text-slate-900">{set.label}</span>
               <span className="block text-xs text-slate-500 [overflow-wrap:anywhere]">{set.where}</span>
@@ -195,17 +177,17 @@ const OWN_STATE: Record<OwnRule["state"], { label: string; tone: "ok" | "attenti
 function OwnRules({ rules }: { rules: OwnRule[] }) {
   const broken = rules.filter((rule) => rule.state === "wont_load").length;
   return (
-    <details data-own-rules="" open={broken > 0} className="mt-3 rounded-xl border border-slate-200 bg-slate-50/60">
+    <details data-own-rules="" open={broken > 0} className="mt-3 rounded-xl border border-slate-200 bg-slate-50">
       <summary className="cursor-pointer px-3 py-2 text-sm font-semibold text-slate-900">
         Rules you added ({rules.length})
-        {broken > 0 ? <span className="ml-2 text-xs font-semibold text-amber-800">{broken} {broken === 1 ? "does" : "do"} not load</span> : null}
+        {broken > 0 ? <span className="ml-1 text-xs font-semibold text-amber-800">{broken} {broken === 1 ? "does" : "do"} not load</span> : null}
       </summary>
       {rules.length === 0 ? (
         <p className="px-3 pb-3 text-sm text-slate-600">None yet. A rule file you add is listed here with what the sensor does with it.</p>
       ) : (
-        <ul className="divide-y divide-slate-100 border-t border-slate-200 bg-white">
-          {rules.map((rule) => (
-            <li key={rule.id} data-own-rule={rule.state} className="px-3 py-2">
+        <ul className="border-t border-slate-200 bg-white">
+          {rules.map((rule, index) => (
+            <li key={rule.id} data-own-rule={rule.state} className={`px-3 py-2 ${rowLine(index)}`}>
               <p className="flex min-w-0 flex-wrap items-center gap-2 text-sm text-slate-900">
                 <Chip tone={OWN_STATE[rule.state].tone}>{OWN_STATE[rule.state].label}</Chip>
                 <span className="min-w-0 font-medium">{rule.title}</span>
@@ -233,14 +215,14 @@ function Exceptions({ report }: { report: ProtectionMoreReport }) {
       {report.exceptions.length === 0 ? (
         <p className="mt-3 text-sm text-slate-700">None. Every rule applies.</p>
       ) : (
-        <ul className="mt-3 divide-y divide-slate-100">
-          {report.exceptions.map((entry) => (
-            <li key={`${entry.kind}${entry.what}`} data-exception={entry.kind} className="py-2">
+        <ul className="mt-3">
+          {report.exceptions.map((entry, index) => (
+            <li key={`${entry.kind}${entry.what}`} data-exception={entry.kind} className={`py-2 ${rowLine(index)}`}>
               <p className="flex min-w-0 flex-wrap items-center gap-2 text-sm text-slate-900">
                 {/* Neutral: an exception is a decision a person already made;
                     nothing waits on anyone (amber is for that alone). */}
                 <Chip tone="off">{entry.kind === "allow" ? "Let through" : "Not flagged"}</Chip>
-                <code className="min-w-0 break-words font-mono text-[13px]">{entry.what}</code>
+                <code className="min-w-0 break-words font-mono text-xs">{entry.what}</code>
               </p>
               <p className="mt-0.5 text-xs text-slate-500">
                 Since <When at={entry.since} relative />
@@ -355,9 +337,9 @@ function Hardening({ report }: { report: ProtectionMoreReport }) {
       <p className={SUB}>
         The server's own settings, checked <When at={hardening.at} relative />. InnerWarden suggests; it never changes them for you.
       </p>
-      <ul className="mt-3 divide-y divide-slate-100">
-        {hardening.findings.map((finding) => (
-          <li key={finding.title} data-hardening={finding.state} className="flex min-w-0 items-start gap-2 py-2">
+      <ul className="mt-3">
+        {hardening.findings.map((finding, index) => (
+          <li key={finding.title} data-hardening={finding.state} className={`flex min-w-0 items-start gap-2 py-2 ${rowLine(index)}`}>
             <Chip tone={finding.state === "ok" ? "ok" : "attention"}>{finding.state === "ok" ? "OK" : "Fix"}</Chip>
             <span className="min-w-0 text-sm text-slate-900">
               {finding.title}
@@ -436,7 +418,7 @@ function AtAGlance({ report, pro }: { report: ProtectionMoreReport; pro: boolean
               event.preventDefault();
               document.getElementById(entry.target)?.scrollIntoView({ behavior: "smooth", block: "center" });
             }}
-            className={`inline-flex items-center gap-1.5 rounded-full border px-3 py-1 text-xs font-semibold hover:underline ${
+            className={`inline-flex items-center gap-1.5 rounded-full border px-3 py-1 text-xs font-semibold hover:opacity-80 ${
               entry.tone === "ok" ? "border-emerald-200 bg-emerald-50 text-emerald-900" : entry.tone === "attention" ? "border-amber-200 bg-amber-50 text-amber-900" : "border-slate-200 bg-white text-slate-800"
             }`}
           >

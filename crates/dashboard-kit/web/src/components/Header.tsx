@@ -235,7 +235,7 @@ export function Header<Route extends string>({
             href={proHref()}
             onClick={openInDashboard}
             data-get-pro=""
-            className="hidden items-center rounded-full border border-violet-200 bg-violet-50 px-2.5 py-1 text-xs font-semibold text-violet-800 hover:border-violet-300 hover:bg-violet-100 min-[400px]:inline-flex"
+            className="hidden items-center rounded-full border border-violet-200 bg-violet-50 px-2.5 py-1 text-xs font-semibold text-violet-800 hover:opacity-80 min-[400px]:inline-flex"
           >
             Get Pro
           </a>
@@ -248,7 +248,7 @@ export function Header<Route extends string>({
           <div data-nav-row="" className="order-3 flex w-full min-w-0 items-center gap-2 border-t border-slate-100 pt-2 sm:order-none sm:w-auto sm:border-0 sm:pt-0">
             <nav
               ref={navRow}
-              className="flex min-w-0 flex-1 flex-nowrap gap-1 overflow-x-auto [scrollbar-width:none] sm:flex-wrap sm:overflow-visible [&::-webkit-scrollbar]:hidden"
+              className="flex min-w-0 flex-1 gap-1 overflow-x-auto [scrollbar-width:none] sm:flex-wrap sm:overflow-visible [&::-webkit-scrollbar]:hidden"
               aria-label="Dashboard views"
               data-tour="nav"
               style={navMask ? { maskImage: navMask, WebkitMaskImage: navMask } : undefined}
@@ -303,7 +303,7 @@ export function Header<Route extends string>({
             {/* What to do next and where to get help, one click from any
                 screen (`?view=setup`, a contributed screen with no tab). */}
             {offersSetup ? (
-              <a href="?view=setup" onClick={openInDashboard} data-header-setup="" className={`text-xs font-semibold text-slate-600 hover:text-slate-950 ${navLayout === "wrap" && navigation.length > 0 ? "hidden sm:inline" : ""}`}>
+              <a href="?view=setup" onClick={openInDashboard} data-header-setup="" className={`text-xs font-semibold text-slate-600 hover:text-slate-950 ${navLayout === "wrap" && navigation.length > 0 ? "hidden sm:inline-block" : ""}`}>
                 Setup &amp; help
               </a>
             ) : null}
@@ -311,7 +311,7 @@ export function Header<Route extends string>({
           </div>
           {/* Who is signed in opens their account: password, codes, sessions. */}
           {account === undefined ? status : (
-            <a href="?view=account" onClick={openInDashboard} data-header-account-link="" title="Your account: password, codes and sessions" className="rounded-full hover:opacity-80">
+            <a href="?view=account" onClick={openInDashboard} data-header-account-link="" title="Your account: password, codes and sessions" className="min-w-0 max-w-full rounded-full hover:opacity-80">
               {status}
             </a>
           )}

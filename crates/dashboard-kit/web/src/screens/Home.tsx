@@ -1075,7 +1075,7 @@ export function RecentActivity({ items, edition, onOpen, onOpenCase }: {
         // small card: the verdict and when on top, the command, then how.
         <div className="overflow-hidden rounded-xl border border-slate-200 bg-white shadow-sm">
         <ul data-activity-table="" className="sm:grid sm:grid-cols-[max-content_minmax(0,1fr)_max-content_minmax(5.5rem,auto)]">
-          <li aria-hidden="true" className="hidden border-b border-slate-200 bg-slate-50 text-[11px] font-semibold uppercase tracking-wide text-slate-500 sm:col-span-4 sm:grid sm:grid-cols-subgrid sm:gap-x-4 sm:px-4 sm:py-2">
+          <li aria-hidden="true" className="hidden border-b border-slate-200 bg-slate-50 text-[11px] font-semibold uppercase tracking-wide text-slate-500 sm:col-span-4 sm:grid sm:grid-cols-subgrid sm:gap-x-4 sm:px-4 sm:py-3">
             <span>Verdict</span>
             <span>What the agent tried</span>
             <span>How it was decided</span>
@@ -1128,7 +1128,7 @@ export function RecentActivity({ items, edition, onOpen, onOpenCase }: {
  * `sm` up the four cells of the table's row, centred on the row's line.
  */
 const ACTIVITY_ROW =
-  "grid w-full min-w-0 grid-cols-[minmax(0,1fr)_auto] items-start gap-x-3 gap-y-1.5 px-3 py-3 text-left sm:col-span-4 sm:grid-cols-subgrid sm:items-center sm:gap-x-4 sm:px-4 sm:py-2.5";
+  "grid w-full min-w-0 grid-cols-[minmax(0,1fr)_auto] items-start gap-x-3 gap-y-1 px-3 py-3 text-left sm:col-span-4 sm:grid-cols-subgrid sm:items-center sm:gap-x-4 sm:px-4 sm:py-3";
 
 /**
  * The program the kernel refused to start during this decision, when the host
@@ -1258,7 +1258,7 @@ function RecentActivityEntry({ item, clickable }: { item: DecisionSummary; click
       </div>
       <div className="col-start-2 row-start-1 min-w-0 text-right text-xs text-slate-500 sm:col-start-auto sm:row-start-auto">
         {when !== undefined && <div className="whitespace-nowrap font-medium text-slate-600"><When at={when} relative /></div>}
-        <div className="truncate sm:max-w-40" title={sessionLabel}>{sessionLabel}</div>
+        <div className="truncate sm:max-w-28" title={sessionLabel}>{sessionLabel}</div>
         {clickable && (
           <span className="hidden font-semibold text-cyan-700 opacity-0 transition-opacity group-hover:opacity-100 group-focus-visible:opacity-100 sm:inline-block">Open →</span>
         )}

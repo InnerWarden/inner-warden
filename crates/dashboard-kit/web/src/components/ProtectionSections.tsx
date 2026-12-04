@@ -188,11 +188,11 @@ export function ProtectionTabs({ sections, value, onChange, status = {} }: {
               aria-selected={selected}
               aria-controls="protection-part"
               onClick={() => onChange(section)}
-              className={`relative flex min-h-[4.5rem] min-w-0 flex-col items-start gap-0.5 rounded-xl border px-3 py-2.5 text-left transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-cyan-700 ${
-                selected ? "border-cyan-700 bg-cyan-50 shadow-sm ring-1 ring-cyan-700" : "border-slate-200 bg-white hover:border-slate-300 hover:bg-slate-50"
+              className={`relative flex min-w-0 flex-col items-start gap-y-0.5 rounded-xl border px-3 py-2.5 text-left transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-slate-900 ${
+                selected ? "border-slate-900 bg-cyan-50 shadow-sm ring-1" : "border-slate-200 bg-white hover:border-slate-400 hover:bg-slate-50"
               }`}
             >
-              <span className={`flex w-full min-w-0 items-center gap-1.5 text-sm font-semibold ${selected ? "text-cyan-950" : "text-slate-900"}`}>
+              <span className={`flex w-full min-w-0 items-center gap-1.5 text-sm font-semibold ${selected ? "text-cyan-900" : "text-slate-900"}`}>
                 <SectionIcon section={section} />
                 <span className="truncate">{SECTION_COPY[section].label}</span>
               </span>

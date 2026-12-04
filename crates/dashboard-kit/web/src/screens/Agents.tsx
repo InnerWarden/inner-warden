@@ -1,7 +1,7 @@
 import { useState } from "react";
 import type { AgentHold, AgentInventory, AgentSubject, IdentityConfidence } from "../api/v1";
 import { AskAgent, CommandCopy, SkillLine, type AgentAsk } from "../components/AskAgent";
-import { joinClasses } from "../components/cardGrid";
+import { joinClasses, rowLine } from "../components/cardGrid";
 import { StatusBadge } from "../components/StatusBadge";
 import { TruncatedId } from "../components/TruncatedId";
 import { EYEBROW_CYAN_WIDE, LEAD, NOTE } from "../components/classes";
@@ -283,9 +283,9 @@ export function Agents({ inventory, stale = false, nowMs }: { inventory: AgentIn
       {inventory.subjects.length > 0 ? (
         <section aria-labelledby="agents-list-title" className="space-y-2">
           <h2 id="agents-list-title" data-agents-summary="" className="text-sm font-medium text-slate-700">{agentsSummary(inventory.subjects, now)}</h2>
-          <div data-agents-list="" className="divide-y divide-slate-200 overflow-hidden rounded-2xl border border-slate-200 bg-white shadow-sm">
-            {ordered.map((agent) => (
-              <AgentCard key={agent.agent_id} agent={agent} stale={stale} nowMs={now} open={open === agent.agent_id} onToggle={() => toggle(agent.agent_id)} single={inventory.subjects.length === 1} />
+          <div data-agents-list="" className="overflow-hidden rounded-2xl border border-slate-200 bg-white shadow-sm">
+            {ordered.map((agent, index) => (
+              <AgentCard key={agent.agent_id} index={index} agent={agent} stale={stale} nowMs={now} open={open === agent.agent_id} onToggle={() => toggle(agent.agent_id)} single={inventory.subjects.length === 1} />
             ))}
           </div>
         </section>
@@ -311,7 +311,7 @@ export function agentAsk(agent: AgentSubject, nowMs: number): AgentAsk {
   };
 }
 
-function AgentCard({ agent, stale, nowMs, open, onToggle, single }: { agent: AgentSubject; stale: boolean; nowMs: number; open: boolean; onToggle: () => void; single: boolean }) {
+function AgentCard({ index, agent, stale, nowMs, open, onToggle, single }: { index: number; agent: AgentSubject; stale: boolean; nowMs: number; open: boolean; onToggle: () => void; single: boolean }) {
   const display = agentDisplay(agent);
   const status = agentStatusLine(agent, nowMs);
   const tooltip = identityTooltip(agent.identity_confidence);
@@ -326,15 +326,15 @@ function AgentCard({ agent, stale, nowMs, open, onToggle, single }: { agent: Age
   return (
     // Every child but the head is the agent's detail, the host's layers'
     // slots included, so a closed row hides all of it with one rule.
-    <article data-agent-row={agent.agent_id} data-open={open ? "true" : "false"} className={joinClasses("min-w-0 px-4 sm:px-5", open ? "pb-5" : "[&>:not([data-agent-head])]:hidden")}>
+    <article data-agent-row={agent.agent_id} data-open={open ? "true" : "false"} className={joinClasses("min-w-0 px-4 sm:px-5", rowLine(index, "border-slate-200"), open ? "pb-5" : "[&>:not([data-agent-head])]:hidden")}>
       {/* Columns line up from lg: name, status, the host's chip, identity, the arrow. */}
-      <div data-agent-head="" className="relative grid min-w-0 grid-cols-[minmax(0,1fr)_auto] items-center gap-x-4 gap-y-1 py-3.5 lg:grid-cols-[minmax(0,13rem)_minmax(0,1fr)_auto_auto_1rem]">
+      <div data-agent-head="" className="relative grid min-w-0 grid-cols-[minmax(0,1fr)_auto] items-center gap-x-4 gap-y-1 py-3 lg:grid-cols-[minmax(0,13rem)_minmax(0,1fr)_auto_auto_1rem]">
         <div className="min-w-0">
           <h2 className="[overflow-wrap:anywhere] text-base font-semibold text-slate-950">
             {single ? (
               name
             ) : (
-              <button type="button" aria-expanded={open} aria-controls={bodyId} onClick={onToggle} className="text-left after:absolute after:inset-0 after:content-[''] focus:outline-none focus-visible:underline">
+              <button type="button" aria-expanded={open} aria-controls={bodyId} onClick={onToggle} className="text-left after:absolute after:inset-0 after:content-[''] focus:outline-none focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-cyan-600">
                 {name}
               </button>
             )}
@@ -354,11 +354,11 @@ function AgentCard({ agent, stale, nowMs, open, onToggle, single }: { agent: Age
             </span>
           </span>
         </div>
-        {single ? (
-          <span className="hidden lg:block" />
-        ) : (
-          <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth={1.8} strokeLinecap="round" strokeLinejoin="round" aria-hidden="true" className={`col-start-2 row-start-1 h-4 w-4 shrink-0 justify-self-end text-slate-500 transition-transform lg:col-start-auto lg:row-start-auto ${open ? "rotate-180" : ""}`}>
-            <path d="M4 6l4 4 4-4" />
+        {/* The arrow's column stays empty for a lone agent: nothing to open. */}
+        {single ? null : (
+          <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth={1.8} strokeLinecap="round" strokeLinejoin="round" aria-hidden="true" className="col-start-2 row-start-1 h-4 w-4 shrink-0 justify-self-end text-slate-500 lg:col-start-auto lg:row-start-auto">
+            {/* Down to open, up to close. */}
+            <path d={open ? "M4 10l4-4 4 4" : "M4 6l4 4 4-4"} />
           </svg>
         )}
       </div>

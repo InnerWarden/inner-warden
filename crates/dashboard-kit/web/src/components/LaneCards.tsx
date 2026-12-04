@@ -263,33 +263,32 @@ function ProLaneCard({ spanClass }: { spanClass: string }) {
       data-pro-card=""
       data-pro-line="server"
       className={joinClasses(
-        "relative flex min-w-0 flex-col overflow-hidden rounded-2xl border border-violet-900/40 bg-gradient-to-br from-slate-950 via-slate-900 to-violet-950 p-5 text-white shadow-sm",
+        "flex min-w-0 flex-col rounded-2xl border border-slate-800 bg-slate-950 p-5 text-white shadow-sm",
         spanClass,
       )}
     >
-      <div className="pointer-events-none absolute -right-10 -top-12 h-40 w-40 rounded-full bg-violet-500/25 blur-3xl" aria-hidden="true" />
-      <div className="relative flex items-start justify-between gap-3">
+      <div className="flex items-start justify-between gap-3">
         <div className="min-w-0">
-          <p className="text-[11px] font-semibold uppercase tracking-[0.16em] text-violet-300">InnerWarden Pro</p>
+          <p className="text-[11px] font-semibold uppercase tracking-[0.16em] text-slate-400">InnerWarden Pro</p>
           <h2 className="mt-1 text-base font-semibold text-white">{copy.name}</h2>
         </div>
-        <WardenMark className="h-11 w-11 shrink-0 drop-shadow-[0_0_18px_rgba(167,139,250,0.45)]" />
+        <WardenMark className="h-11 w-11 shrink-0" />
       </div>
-      <p className="relative mt-2 text-sm leading-6 text-slate-300">Your agents are screened. Pro also watches the server they run on.</p>
-      <ul className="relative mt-4 space-y-2 text-sm leading-5 text-slate-100">
+      <p className="mt-2 text-sm leading-6 text-slate-300">Your agents are screened. Pro also watches the server they run on.</p>
+      <ul className="mt-4 space-y-2 text-sm leading-5 text-slate-100">
         {PRO_LANE_POINTS.map((point) => (
           <li key={point} className="flex gap-2">
-            <span className="mt-0.5 flex h-4 w-4 shrink-0 items-center justify-center rounded-full bg-violet-500/30 text-[10px] font-bold text-violet-200" aria-hidden="true">✓</span>
+            <span className="mt-0.5 flex h-4 w-4 shrink-0 items-center justify-center rounded-full bg-white/20 text-[10px] font-bold text-white" aria-hidden="true">✓</span>
             <span className="min-w-0">{point}</span>
           </li>
         ))}
       </ul>
-      <div className="relative mt-auto flex flex-wrap items-center gap-x-3 gap-y-2 pt-5">
+      <div className="mt-auto flex flex-wrap items-center gap-x-3 gap-y-2 pt-5">
         <a
           href={proHref("server")}
           onClick={openInDashboard}
           data-pro-link=""
-          className="inline-flex min-h-9 items-center rounded-lg bg-white px-3.5 text-sm font-semibold text-slate-950 shadow-sm hover:bg-violet-50"
+          className="inline-flex items-center rounded-lg bg-white px-3.5 py-2 text-sm font-semibold text-slate-950 shadow-sm hover:bg-slate-100"
         >
           What Pro adds<span className="ml-1" aria-hidden="true">→</span>
         </a>
