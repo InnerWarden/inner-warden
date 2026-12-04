@@ -11,6 +11,16 @@
  * quietly inflates it. */
 @source not "../dist";
 
+/* Never emit a rule for an English word these sources use as prose or as a
+ * name. Tailwind takes a candidate from every token of a scanned file,
+ * comments and identifiers included, so an array's `.filter(`, a `transform`
+ * style key, the posture ring in a comment or the tour's step `table` each put
+ * a rule in the stylesheet that no element carries: about 1.5 KB, measured on
+ * 2026-12-04. None of these words is a class here or in the bundle that
+ * composes this kit, and `src/stylesheetDeadWords.test.ts` refuses a class
+ * list that names one, because an excluded class would quietly draw nothing. */
+@source not inline("transition transform blur filter outline lowercase collapse invisible table ring");
+
 :root {
   color-scheme: light;
   font-synthesis: none;

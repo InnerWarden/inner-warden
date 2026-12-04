@@ -1,46 +1,46 @@
 {
   "schema": "innerwarden.dashboard.bundle.v1",
-  "source_digest": "sha256:1aa180488481899cc82943a52032a6ae3decf1fc6655fd964ae9259be93fb0c1",
+  "source_digest": "sha256:092e63591c3d39e4c87adb0dc0218084a373f99e458d1afd5110abfd818eee1c",
   "entrypoint": "index.html",
   "assets": [
     {
-      "path": "assets/Agents-CQC8R6er.js",
-      "sha256": "sha256:4416b0d01328c4b05ea922942476f8c30a548545fbba8594b618dadbcf045fe2",
-      "size": 16208
-    },
-    {
-      "path": "assets/Agents-DrFTotr0.js",
-      "sha256": "sha256:3a5d4332121c6e7190753afb70e6580a580cebff56de1896f7c1ec7efd85d7ca",
+      "path": "assets/Agents-Dy6icR2N.js",
+      "sha256": "sha256:50087f2a2ee2a228438e1c8cb877c13984ed4f29aeb0911967687965d12223ea",
       "size": 9622
     },
     {
-      "path": "assets/Decisions-DIMoX74k.js",
-      "sha256": "sha256:30ac6f5392d5b8d3df0353532b46c21f041557ae274ae86193abbea2558f35bc",
+      "path": "assets/Agents-nf5uMlBa.js",
+      "sha256": "sha256:ced8dc21bcc0b7e06b7116761f43aa3a38152e642f9cb28411b30702776ae841",
+      "size": 16208
+    },
+    {
+      "path": "assets/Decisions-DVIWUknK.js",
+      "sha256": "sha256:7f529fcfa713de16238336f255da9f700e9050cf5e0f134dd71d611e2621a5d0",
       "size": 47523
     },
     {
-      "path": "assets/Posture-rW6KOfb2.js",
-      "sha256": "sha256:aea041e1be5c0643431c0e617bbf43127c0720a590a3975eeae8730e229e073d",
+      "path": "assets/Posture-BHRdjB-L.js",
+      "sha256": "sha256:dc93ee71bbd511ebb39d9425df979d3124f0d9fbb63f984b5951109c799115f0",
       "size": 63991
     },
     {
-      "path": "assets/Protection-Dt8B34hH.js",
-      "sha256": "sha256:d8641682df47867310afa146c623f97723f4a4cd489106f99e9be7b76e419e32",
+      "path": "assets/Protection-CjYnlsW2.js",
+      "sha256": "sha256:788e921012171a2cde75acd767bc93613f72b0205da8f3eb8f3ee8951f8362a8",
       "size": 17442
     },
     {
-      "path": "assets/TokenIntelligence-BN57ZJx-.js",
-      "sha256": "sha256:317874c89032653fc2e0ca51633cc3ec52835377cd617319ea3669c1f6613652",
+      "path": "assets/TokenIntelligence-DCZXlilL.js",
+      "sha256": "sha256:97eb20d5e853c4b8567e53ff6b8ab27e7ef9bc87018dfd55b9571177741d6c14",
       "size": 4914
     },
     {
-      "path": "assets/Tokens-CmNyHybT.js",
-      "sha256": "sha256:767518f51a0508f7792819507da33868c878d0fabe8645af7ccb333333b6ccad",
+      "path": "assets/Tokens-BLr5emSG.js",
+      "sha256": "sha256:9c3f92edfe62b7f2cec4f9fe6b001995ea17c2ddfd091af4a5a4328b31dc2423",
       "size": 8265
     },
     {
-      "path": "assets/TourOverlay-DK8CFYwt.js",
-      "sha256": "sha256:cca367fd3a3eecabd652ccdf50c8abb2bd1fcce7e686a576d1113a5ea80d7f75",
+      "path": "assets/TourOverlay-WPBlZI-C.js",
+      "sha256": "sha256:4ee7d65434cb3207ab0213167b1b30853513305637f2f8649de34a7e450d223f",
       "size": 6043
     },
     {
@@ -49,23 +49,23 @@
       "size": 448
     },
     {
-      "path": "assets/icons-AXq3_gQi.js",
-      "sha256": "sha256:e8b6c9b522056a5444f79632d88d45e840de1e1b0c1fc7c753a518eea7821831",
+      "path": "assets/icons-CVzwTu0w.js",
+      "sha256": "sha256:d26a25604190a948c584ec81db4bcf0f5fcdfb0d70bcf26e85789874e8a466fd",
       "size": 2323
     },
     {
-      "path": "assets/index-B9NAAPtr.js",
-      "sha256": "sha256:abf585eeb22a8f5d38cb04ff8c184bbf0b9b7362e76733ba1b9b11a68f79e275",
+      "path": "assets/index-B9HSQCLD.css",
+      "sha256": "sha256:393e8535cbd40cded5fb2523b6b6f7d86994349c29c8d13af71135217c134c37",
+      "size": 53428
+    },
+    {
+      "path": "assets/index-COMzm_ks.js",
+      "sha256": "sha256:3301c1ac7f969b9420e654df0944a8e7e69de7608d66137167303acf7197a7ef",
       "size": 494976
     },
     {
-      "path": "assets/index-DtPchQKI.css",
-      "sha256": "sha256:a0cf734a15e550888555d43a1bd13ab90da97b83a76b087d878abd979ae9574c",
-      "size": 55978
-    },
-    {
       "path": "index.html",
-      "sha256": "sha256:fc454c7e935f792938bad09650597e4735dc3f614d561b65c535201dc9169904",
+      "sha256": "sha256:da9b8b6d6e6dfcd0666aacd944b7bf13b79eaba1c42b04684dbddfe7b883baa3",
       "size": 543
     }
   ]
