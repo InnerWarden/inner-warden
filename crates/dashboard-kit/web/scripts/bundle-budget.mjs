@@ -16,11 +16,18 @@ import { fileURLToPath } from "node:url";
  * difference is listed for a later trim. Raised from 610,000 to the next
  * hundred above 610,394, the bundle that names the host install by its
  * licence (the line at the foot of Protection and the words on a decision
- * the host made).
- * CSS: 56,000 bytes.
+ * the host made). Raised from 610,400 to the next hundred above 660,397,
+ * the bundle where both plans draw one layout: Protection in parts with
+ * rules and settings, the last-step panel, the ask-your-agent control and
+ * one agents list. No new dependency came with it; the growth is copy and
+ * markup.
+ * CSS: 60,800 bytes. Raised from 56,000 to the next hundred above 60,796,
+ * the same bundle. The gradient on the plan card (about 1.5 KB of the
+ * shared stylesheet) and `divide-y` (about 0.5 KB) are listed for a later
+ * trim.
  */
-export const MAX_JS_BYTES = 610_400;
-export const MAX_CSS_BYTES = 56_000;
+export const MAX_JS_BYTES = 660_400;
+export const MAX_CSS_BYTES = 60_800;
 
 const webRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 
