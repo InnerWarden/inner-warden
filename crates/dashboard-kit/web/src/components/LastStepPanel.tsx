@@ -10,6 +10,9 @@ const OWNER_CHIP: Record<Exclude<LastStepOwner, "done">, { label: string; classN
   // Neutral, like the "Not turned on" chip on the guard's own card: a guard
   // that is off asks for nothing, so it never wears amber here.
   optional: { label: "Optional", className: "border-slate-200 bg-slate-50 text-slate-700" },
+  // Neutral too: a step the reader may take when ready, that the host does
+  // not wait on. Only a step the host waits on is amber.
+  offer: { label: "When ready", className: "border-slate-200 bg-slate-50 text-slate-700" },
   unknown: { label: "Not explained", className: "border-dashed border-slate-300 bg-white text-slate-600" },
 };
 
@@ -30,7 +33,9 @@ export function yoursLine(yours: number, verdict?: PostureVerdict): string | und
 }
 
 export function LastStepPanel({ layers, labelOf, verdict }: { layers: readonly ProtectionLayer[]; labelOf: (layer: ProtectionLayer) => string; verdict?: PostureVerdict }) {
-  const rows = layers.map((layer) => ({ layer, step: lastStep(layer) }));
+  // With a verdict the host says which steps wait on the reader, so the
+  // badges are the ones it counted in `waiting`, on the controls it named.
+  const rows = layers.map((layer) => ({ layer, step: lastStep(layer, verdict !== undefined) }));
   const done = rows.filter((row) => row.step.owner === "done" || row.step.owner === "watch_only").length;
   const open = rows.filter((row) => row.step.owner !== "done");
   const yours = yoursLine(open.filter((row) => row.step.owner === "you").length, verdict);

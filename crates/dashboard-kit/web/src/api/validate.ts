@@ -273,6 +273,11 @@ function layer(value: unknown, path: string): ProtectionLayer {
     ...(item.disposition_reason === undefined
       ? {}
       : { disposition_reason: text(item.disposition_reason, `${path}.disposition_reason`) }),
+    // Kept for the same reason: rebuilt field by field, a required command the
+    // host sent would die here and the badge would go back to a guess.
+    ...(item.required_next_step === undefined
+      ? {}
+      : { required_next_step: nullableText(item.required_next_step, `${path}.required_next_step`) }),
     effective_scope: array(item.effective_scope, `${path}.effective_scope`, scope), covered_action_classes: stringArray(item.covered_action_classes, `${path}.covered_action_classes`),
     known_gaps: array(item.known_gaps, `${path}.known_gaps`, gap),
     freshness: freshness(item.freshness, `${path}.freshness`),

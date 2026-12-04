@@ -1,10 +1,10 @@
 import { describe, expect, it } from "vitest";
 import type { ProtectionLayer } from "../api/v1";
-import { commandIn, lastStep } from "./lastStep";
+import { commandIn, lastStep, requiredStep } from "./lastStep";
 
 type Stage = ProtectionLayer["convergence"]["configured"];
 const stage = (state: Stage["state"], reason_code: string | null = null): Stage => ({ state, evidence: [], reason_code }) as Stage;
-function layer(stages: [Stage["state"], Stage["state"], Stage["state"], Stage["state"], Stage["state"]], reasons: Partial<Record<"enforcing" | "verified_effective", string>> = {}, disposition_reason?: string): Pick<ProtectionLayer, "convergence" | "disposition_reason" | "known_gaps"> {
+function layer(stages: [Stage["state"], Stage["state"], Stage["state"], Stage["state"], Stage["state"]], reasons: Partial<Record<"enforcing" | "verified_effective", string>> = {}, disposition_reason?: string): Pick<ProtectionLayer, "convergence" | "disposition_reason" | "known_gaps" | "disposition"> {
   return {
     convergence: {
       configured: stage(stages[0]),
@@ -50,6 +50,51 @@ describe("what stands between a guard and its last step", () => {
       expect(step.missing).toBe("Verified");
       expect(step.why).toContain("Nothing for you to change");
     }
+  });
+
+  describe("with the host's verdict, the host says who it waits on", () => {
+    const watching = (required: string | null) => ({
+      ...layer(["yes", "yes", "yes", "not_applicable", "not_applicable"], { enforcing: "control_not_in_enforce" }, "Execution Gate is watching. When you are ready for it to block, run `innerwarden-config-sign exec-gate arm`."),
+      disposition: "working_as_configured" as const,
+      required_next_step: required,
+    });
+
+    /** FAILS ON REVERT: the offer wore "Your step" though the host counted nothing for it. */
+    it("offers a watching guard's next step without making it the reader's", () => {
+      const step = lastStep(watching(null), true);
+      expect(step.owner).toBe("offer");
+      expect(step.missing).toBe("Enforcing");
+      expect(step.command).toBe("innerwarden-config-sign exec-gate arm");
+      expect(step.why).toContain("When you are ready for it to block");
+    });
+
+    it("is the reader's step when the host requires it, with the host's command", () => {
+      const step = lastStep(watching("innerwarden-config-sign exec-gate arm --apply"), true);
+      expect(step.owner).toBe("you");
+      expect(step.command).toBe("innerwarden-config-sign exec-gate arm --apply");
+    });
+
+    it("is the reader's step when the host says the control needs them, command or not", () => {
+      const step = lastStep({ ...layer(["yes", "yes", "unknown", "unknown", "unknown"]), disposition: "needs_operator", disposition_reason: "Its sensor stopped reporting.", required_next_step: null }, true);
+      expect(step.owner).toBe("you");
+      expect(step.why).toBe("Its sensor stopped reporting.");
+    });
+
+    it("is ours, in the host's words, for a control nobody could read", () => {
+      const step = lastStep({ ...layer(["yes", "no", "no", "no", "no"]), disposition: "cannot_verify", disposition_reason: "It could not be read on this host.", required_next_step: null }, true);
+      expect(step.owner).toBe("innerwarden");
+      expect(step.why).toBe("It could not be read on this host.");
+    });
+
+    it("keeps an older host's reading when no verdict came", () => {
+      expect(lastStep(watching(null)).owner).toBe("you");
+    });
+
+    it("reads a blank required step as none", () => {
+      expect(requiredStep({ required_next_step: "  " })).toBeUndefined();
+      expect(requiredStep({})).toBeUndefined();
+      expect(requiredStep({ required_next_step: " a b " })).toBe("a b");
+    });
   });
 
   it("never guesses a stage the host did not explain", () => {

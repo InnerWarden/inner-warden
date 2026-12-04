@@ -1336,7 +1336,7 @@ export function Posture({
           {posture.layers.map((layer, index) => (
             <ControlRow
               key={layer.id}
-              shownAbove={current ? lastStep(layer).command : undefined}
+              shownAbove={current ? lastStep(layer, posture.verdict !== undefined).command : undefined}
               layer={layer}
               bootstrap={bootstrap}
               current={current}

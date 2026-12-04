@@ -31,11 +31,13 @@ async function chip(page: Page, state: string): Promise<number> {
 /**
  * The Protection screen counts what the host counted, from the same answer
  * the Overview reads: what waits on a person is the host's `waiting`, a guard
- * the host calls protecting is not "Containing, not proven", the "Your step"
- * badges are as many as the steps the header says are yours, and a guard
- * that is only not turned on asks for nothing.
+ * the host calls protecting is not "Containing, not proven", and the "Your
+ * step" badges are the controls the host waits on (`required_next_step`):
+ * the Secret Read Guard, off until its command runs, and not the Execution
+ * Gate, which watches on purpose and only offers to block.
  * FAILS ON REVERT: it read 0 Need you, 1 Containing not proven, 0 Protecting
- * and two "Your step" badges, one of them "Missing: Configured".
+ * and two "Your step" badges, one of them "Missing: Configured"; then one
+ * badge, on the Execution Gate's offer.
  */
 test("the Protection screen gives the host's numbers", async ({ page }) => {
   await host(page, posture);
@@ -53,7 +55,14 @@ test("the Protection screen gives the host's numbers", async ({ page }) => {
     yourStep: verdict.waiting,
   });
   await expect(page.locator("[data-last-step]")).toContainText("1 step is yours.");
-  await expect(page.locator('[data-last-step-owner="optional"]')).toHaveCount(1);
+  const yours = page.locator('[data-last-step-owner="you"]');
+  await expect(yours).toHaveCount(1);
+  await expect(yours).toContainText("Secret Read Guard");
+  await expect(yours).toContainText("innerwarden-config-sign secret-guard arm --apply");
+  const offer = page.locator('[data-last-step-owner="offer"]');
+  await expect(offer).toContainText("Execution Gate");
+  await expect(offer).toContainText("When you are ready for it to block");
+  await expect(offer).not.toContainText("Your step");
   await expect(page.getByText("Missing: Configured", { exact: false })).toHaveCount(0);
   await expect(page.getByText("Containing, not proven", { exact: false })).toHaveCount(0);
 });

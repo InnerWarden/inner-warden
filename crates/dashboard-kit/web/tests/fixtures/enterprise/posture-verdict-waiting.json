@@ -709,7 +709,7 @@
       "covered_action_classes": [],
       "desired_mode": "disabled",
       "disposition": "not_enabled",
-      "disposition_reason": "Secret access control has not been turned on on this host.",
+      "disposition_reason": "Secret access control has not been turned on yet. Nothing is wrong. Turn it on with `innerwarden-config-sign secret-guard arm --apply`.",
       "effective_mode": "disabled",
       "effective_scope": [
         {
@@ -848,7 +848,7 @@
         }
       ],
       "label": "Secret access control",
-      "required_next_step": null
+      "required_next_step": "innerwarden-config-sign secret-guard arm --apply"
     },
     {
       "capability_ids": [

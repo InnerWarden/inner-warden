@@ -74,18 +74,68 @@ describe("the Protection screen says the host's verdict when it sends one", () =
   });
 
   /**
-   * FAILS ON REVERT: a guard that is only not turned on wore "Your step" and
-   * "Missing: Configured" beside its card's "Nothing is wrong", so the panel
-   * said "1 step is yours" over two badges.
+   * FAILS ON REVERT: the page chose its own badges and put "Your step" on the
+   * Execution Gate, which watches on purpose and only offers to block, while
+   * the host waited on the Secret Read Guard's command, and the guard the host
+   * waited on read "Optional".
    */
-  it("badges as many steps as the header says are yours, and a guard not turned on asks for nothing", () => {
+  it("badges the control the host waits on, with its command, and only that one", () => {
     const html = render();
     expect(html).toContain("1 step is yours.");
-    expect(count(html, 'data-last-step-owner="you"')).toBe(verdict?.waiting);
-    expect(count(html, 'data-last-step-owner="optional"')).toBe(1);
+    const badged = rows(html, "you");
+    expect(badged).toHaveLength(verdict?.waiting ?? -1);
+    expect(badged[0]).toContain("Secret Read Guard");
+    expect(badged[0]).toContain("Turn it on");
+    expect(badged[0]).toContain("innerwarden-config-sign secret-guard arm --apply");
     expect(html).not.toContain("Missing: Configured");
   });
+
+  /** FAILS ON REVERT: the Execution Gate's offer wore "Your step" and counted as the reader's. */
+  it("leaves a guard that watches on purpose as an offer, with no badge", () => {
+    const offered = rows(render(), "offer");
+    expect(offered).toHaveLength(1);
+    expect(offered[0]).toContain("Execution Gate");
+    expect(offered[0]).toContain("When you are ready for it to block");
+    expect(offered[0]).not.toContain("Your step");
+    expect(offered[0]).toContain("innerwarden-config-sign exec-gate arm");
+  });
+
+  /**
+   * The case the two readings could not both survive: the Execution Gate
+   * blocking and proven, the Secret Read Guard off with its command. The
+   * host waits on one control; the page must badge one.
+   * FAILS ON REVERT: "1 step is yours." over no badge at all.
+   */
+  it("badges as many steps as the host's waiting when the gate blocks and a guard is off", () => {
+    const layers = withVerdict.layers.map((layer) => (layer.id === "independent_host_execution" ? enforced(layer) : layer));
+    if (verdict === undefined) throw new Error("fixture has no verdict");
+    const html = render({ ...withVerdict, layers, verdict: { ...verdict, protecting: 2, working: 1, waiting: 1 } });
+    expect(html).toContain("1 step is yours.");
+    const badged = rows(html, "you");
+    expect(badged).toHaveLength(1);
+    expect(badged[0]).toContain("Secret Read Guard");
+  });
 });
+
+/** The panel rows wearing `owner`, each as its own markup. */
+function rows(html: string, owner: string): string[] {
+  return html.split(`data-last-step-owner="${owner}"`).slice(1).map((part) => part.split("</li>")[0]);
+}
+
+/** The same control, set to block and proven on this host. */
+function enforced(layer: ProtectionLayer): ProtectionLayer {
+  const yes = { state: "yes", evidence: [], reason_code: null } as unknown as ProtectionLayer["convergence"]["configured"];
+  return {
+    ...layer,
+    disposition: "proven",
+    disposition_reason: "Independent host execution is blocking, and that was verified on this host.",
+    required_next_step: null,
+    desired_mode: "enforce",
+    effective_mode: "enforce",
+    claim_state: "active",
+    convergence: { configured: yes, loaded: yes, running: yes, enforcing: yes, verified_effective: yes },
+  };
+}
 
 describe("a host with no verdict is read as before", () => {
   const older = { ...withVerdict, verdict: undefined };
@@ -99,6 +149,9 @@ describe("a host with no verdict is read as before", () => {
   it("still never asks the reader to turn a guard on as a step that is theirs", () => {
     const html = render(older);
     expect(count(html, 'data-last-step-owner="you"')).toBe(1);
+    expect(rows(html, "you")[0]).toContain("Execution Gate");
+    expect(count(html, 'data-last-step-owner="optional"')).toBe(1);
+    expect(count(html, 'data-last-step-owner="offer"')).toBe(0);
     expect(html).toContain("1 step is yours.");
     expect(html).not.toContain("Missing: Configured");
   });
@@ -141,5 +194,15 @@ describe("the last step of a guard not turned on", () => {
     expect(step.command).toBeUndefined();
     expect(step.why).toContain("Its card below has the command that turns it on.");
     expect(lastStep(off("Secret Read Guard has not been turned on on this host.")).why).not.toContain("command");
+  });
+
+  /** FAILS ON REVERT: with the host waiting on its command it read "Optional", and the header counted a step nobody wore. */
+  it("is the reader's step, with the host's command, when the host waits on it", () => {
+    const step = lastStep({ ...off("Secret Read Guard has not been turned on yet. Nothing is wrong. Turn it on with `innerwarden-config-sign secret-guard arm --apply`."), required_next_step: "innerwarden-config-sign secret-guard arm --apply" }, true);
+    expect(step).toEqual({ owner: "you", why: "Turn it on: it does nothing until this command runs.", command: "innerwarden-config-sign secret-guard arm --apply" });
+  });
+
+  it("stays optional when the host sent a verdict and waits on nothing", () => {
+    expect(lastStep({ ...off("Secret Read Guard has not been turned on on this host."), required_next_step: null }, true).owner).toBe("optional");
   });
 });

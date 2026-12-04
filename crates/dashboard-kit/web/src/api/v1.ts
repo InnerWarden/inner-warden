@@ -259,6 +259,14 @@ export type ProtectionLayer = {
   // fall back to the claim_state reading. See dispositionOf in Posture.
   disposition?: LayerDisposition;
   disposition_reason?: string;
+  // The command this control waits on: set only when it does nothing at all
+  // until the reader runs it (a guard not turned on). The onward offer a
+  // control that watches on purpose makes ("when you are ready for it to
+  // block") is null: it is doing what it was told, so it waits on nobody.
+  // The host counts its verdict's `waiting` off this field, so the screen
+  // puts its "Your step" badge where this is set, never where it guesses.
+  // Absent from an older agent; null when the host requires nothing.
+  required_next_step?: string | null;
   effective_mode: EffectiveMode;
   // The configured/armed intent, independent of runtime verification. When
   // effective_mode is "unknown" because active containment is not fully

@@ -22,11 +22,22 @@ import type { ProtectionLayer } from "../api/v1";
  *    missing stage: every stage of a guard that is off is "no", and printing
  *    "Missing: Configured" beside its card's "Nothing is wrong" gave the one
  *    guard two readings. It is not counted among the steps that are yours.
+ *  - `offer`: a step the reader may take when ready, that the host does not
+ *    wait on (a guard that watches on purpose and only offers to block). It
+ *    wears no "Your step": the host counted nothing for it.
  *
  * Read only from what the host sent (`convergence`, its reason codes and its
  * own sentences); a stage it did not explain reads `unknown`, never a guess.
+ *
+ * Who the step waits on is the host's to say when it sent a verdict: the
+ * verdict's `waiting` counts each control whose `required_next_step` is set,
+ * or that it calls `needs_operator`, so those, and only those, are `you`. A
+ * page that chose its own badges put "Your step" on the Execution Gate's offer
+ * while the host waited on the Secret Read Guard's command, and the header's
+ * "1 step is yours" sat over the wrong guard. Without a verdict (an older
+ * host) the page reads the stages as it always did.
  */
-export type LastStepOwner = "done" | "watch_only" | "you" | "innerwarden" | "optional" | "unknown";
+export type LastStepOwner = "done" | "watch_only" | "you" | "offer" | "innerwarden" | "optional" | "unknown";
 
 export type LastStep = {
   owner: LastStepOwner;
@@ -55,8 +66,60 @@ export function commandIn(sentence: string | null | undefined): string | undefin
   return match?.[1];
 }
 
-/** PURE. See `LastStepOwner`. */
-export function lastStep(layer: Pick<ProtectionLayer, "convergence" | "disposition_reason" | "known_gaps" | "disposition">): LastStep {
+type StepLayer = Pick<ProtectionLayer, "convergence" | "disposition_reason" | "known_gaps" | "disposition" | "required_next_step">;
+
+/** PURE. The command the host says this control waits on, when it says one. */
+export function requiredStep(layer: Pick<ProtectionLayer, "required_next_step">): string | undefined {
+  const step = layer.required_next_step?.trim();
+  return step === undefined || step === "" ? undefined : step;
+}
+
+/**
+ * PURE. See `LastStepOwner`. `hostDecides`: the host sent a verdict on this
+ * read, so who the step waits on is its `required_next_step` and its
+ * `needs_operator`, never this page's reading of the stages.
+ */
+export function lastStep(layer: StepLayer, hostDecides = false): LastStep {
+  const step = fromStages(layer);
+  if (!hostDecides || step.owner === "done") return step;
+  const required = requiredStep(layer);
+  if (required !== undefined || layer.disposition === "needs_operator") {
+    // The host waits on the reader here. A guard that is off and does nothing
+    // until its command runs names no missing stage: every stage is "no", and
+    // "Missing: Configured" read as a fault where nothing is wrong.
+    if (layer.disposition === "not_enabled") return { owner: "you", why: "Turn it on: it does nothing until this command runs.", command: required };
+    return {
+      owner: "you",
+      missing: step.missing,
+      why: step.owner === "you" ? step.why : layer.disposition_reason ?? step.why,
+      command: required ?? step.command,
+    };
+  }
+  if (step.owner !== "you") return step;
+  // The stages read as the reader's step, and the host does not wait on it.
+  if (layer.disposition === "cannot_verify") {
+    // The host's own rule: a control nobody could read is ours to fix, so it
+    // never carries a required step.
+    return { owner: "innerwarden", missing: step.missing, why: layer.disposition_reason ?? step.why };
+  }
+  return {
+    ...step,
+    owner: "offer",
+    why: watchingFirst(layer)
+      ? "It is set to watch and record, the first step on purpose, so nothing waits on you. When you are ready for it to block, this switches it:"
+      : step.why,
+  };
+}
+
+/** A control that runs, set to watch first on purpose: enforcing is its next stage. */
+function watchingFirst(layer: Pick<ProtectionLayer, "convergence">): boolean {
+  const c = layer.convergence;
+  return c.enforcing.state === "not_applicable" && c.verified_effective.state === "not_applicable" && c.running.state === "yes"
+    && c.enforcing.reason_code === "control_not_in_enforce";
+}
+
+/** PURE. The step read from the stages alone: an older host's whole answer. */
+function fromStages(layer: StepLayer): LastStep {
   const c = layer.convergence;
   const gapStep = layer.known_gaps.find((gap) => gap.next_step.trim() !== "")?.next_step;
   if (c.verified_effective.state === "yes") return { owner: "done", why: "Verified on this host." };
@@ -72,7 +135,7 @@ export function lastStep(layer: Pick<ProtectionLayer, "convergence" | "dispositi
     };
   }
   if (c.enforcing.state === "not_applicable" && c.verified_effective.state === "not_applicable" && c.running.state === "yes") {
-    if (c.enforcing.reason_code === "control_not_in_enforce") {
+    if (watchingFirst(layer)) {
       return {
         owner: "you",
         missing: "Enforcing",
