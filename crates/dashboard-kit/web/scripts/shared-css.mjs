@@ -15,6 +15,11 @@
 // `npm run css:shared -- write` passes "write" after "check"; the last mode
 // named wins, so that spelling writes.
 //
+// One measure, not a first-screen one and a total: Tailwind writes a single
+// stylesheet from every source file and the first screen links all of it, so
+// a screen that loads later moves its JS (`scripts/bundle-budget.mjs`), never
+// its classes.
+//
 // The numbers are this script's, not the composing build's: Vite minifies
 // again after Tailwind, and the composed tree adds files of its own. Growth is
 // caught in relative terms all the same, because the baseline comes from the

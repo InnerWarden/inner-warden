@@ -1,12 +1,62 @@
 {
   "schema": "innerwarden.dashboard.bundle.v1",
-  "source_digest": "sha256:1c4482efc383781e128ba3af070719233d36a592fb938861f9794d76b0410491",
+  "source_digest": "sha256:1aa180488481899cc82943a52032a6ae3decf1fc6655fd964ae9259be93fb0c1",
   "entrypoint": "index.html",
   "assets": [
     {
-      "path": "assets/index-DrTa76yi.js",
-      "sha256": "sha256:263303a28af2e34caf5896215147c65f5ea26b9cee217eba63a245b183b91ef3",
-      "size": 663574
+      "path": "assets/Agents-CQC8R6er.js",
+      "sha256": "sha256:4416b0d01328c4b05ea922942476f8c30a548545fbba8594b618dadbcf045fe2",
+      "size": 16208
+    },
+    {
+      "path": "assets/Agents-DrFTotr0.js",
+      "sha256": "sha256:3a5d4332121c6e7190753afb70e6580a580cebff56de1896f7c1ec7efd85d7ca",
+      "size": 9622
+    },
+    {
+      "path": "assets/Decisions-DIMoX74k.js",
+      "sha256": "sha256:30ac6f5392d5b8d3df0353532b46c21f041557ae274ae86193abbea2558f35bc",
+      "size": 47523
+    },
+    {
+      "path": "assets/Posture-rW6KOfb2.js",
+      "sha256": "sha256:aea041e1be5c0643431c0e617bbf43127c0720a590a3975eeae8730e229e073d",
+      "size": 63991
+    },
+    {
+      "path": "assets/Protection-Dt8B34hH.js",
+      "sha256": "sha256:d8641682df47867310afa146c623f97723f4a4cd489106f99e9be7b76e419e32",
+      "size": 17442
+    },
+    {
+      "path": "assets/TokenIntelligence-BN57ZJx-.js",
+      "sha256": "sha256:317874c89032653fc2e0ca51633cc3ec52835377cd617319ea3669c1f6613652",
+      "size": 4914
+    },
+    {
+      "path": "assets/Tokens-CmNyHybT.js",
+      "sha256": "sha256:767518f51a0508f7792819507da33868c878d0fabe8645af7ccb333333b6ccad",
+      "size": 8265
+    },
+    {
+      "path": "assets/TourOverlay-DK8CFYwt.js",
+      "sha256": "sha256:cca367fd3a3eecabd652ccdf50c8abb2bd1fcce7e686a576d1113a5ea80d7f75",
+      "size": 6043
+    },
+    {
+      "path": "assets/dismiss-LLHsnuYN.js",
+      "sha256": "sha256:512382b30100f1b9a8e5119f18037e9413e09734e780fb7c921e0ab77a1c1c0f",
+      "size": 448
+    },
+    {
+      "path": "assets/icons-AXq3_gQi.js",
+      "sha256": "sha256:e8b6c9b522056a5444f79632d88d45e840de1e1b0c1fc7c753a518eea7821831",
+      "size": 2323
+    },
+    {
+      "path": "assets/index-B9NAAPtr.js",
+      "sha256": "sha256:abf585eeb22a8f5d38cb04ff8c184bbf0b9b7362e76733ba1b9b11a68f79e275",
+      "size": 494976
     },
     {
       "path": "assets/index-DtPchQKI.css",
@@ -15,7 +65,7 @@
     },
     {
       "path": "index.html",
-      "sha256": "sha256:6f5dbfad96b6ad1bb87a42bd8bd966f11b3519d57620a65a2b69eab42d15cde1",
+      "sha256": "sha256:fc454c7e935f792938bad09650597e4735dc3f614d561b65c535201dc9169904",
       "size": 543
     }
   ]
