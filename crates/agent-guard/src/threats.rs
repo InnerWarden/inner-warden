@@ -20,6 +20,7 @@ use program_places::WordPlace;
 mod secret_globs;
 pub(crate) use secret_globs::unwritten_reads;
 pub(crate) mod resource_limits;
+mod secret_handed;
 mod words_after;
 pub(crate) use credential_removal_by_code::interpreter_code_removes_credentials;
 
@@ -19560,9 +19561,19 @@ pub(crate) fn check_sensitive_read_as_written(
     // the key only to sign in with it).
     let reading = crate::shell::client_reading(content);
     let written = crate::shell::client_reading(as_written);
-    sensitive_read_raw(&reading, &written, 0, Some(as_written))
+    let found = sensitive_read_raw(&reading, &written, 0, Some(as_written))
         .or_else(|| crate::shell::private_key_opened(&reading))
-        .or_else(|| crate::shell::private_key_opened(&written))
+        .or_else(|| crate::shell::private_key_opened(&written));
+    // A line ssh or the shell runs later (`-o LocalCommand=...`, `PS4`
+    // under tracing) is read as a line of its own: the read in it is the
+    // read it would be written out ([`secret_handed::lines_run_later`]).
+    // Each such line is shorter than the one it is in, so this ends.
+    secret_handed::lines_run_later(as_written)
+        .iter()
+        .filter(|line| line.len() < as_written.len())
+        .filter_map(|line| check_sensitive_read_as_written(line, line))
+        .chain(found)
+        .max_by_key(|&(_, score)| score)
 }
 
 /// How deep [`sensitive_read_in`] follows a line handed to a shell inside a
@@ -21366,10 +21377,18 @@ fn sensitive_read_in(
             continue;
         }
         let lower = normalize_command(segment).to_ascii_lowercase();
-        if !reader.is_match(&lower) && !runs_a_plain_reader(segment) {
+        let hard = is_hard_sensitive_path(path);
+        // A hard-class file handed to any program that hands content on
+        // is read, the reader list or not ([`secret_handed`]).
+        let handed = || {
+            hard && secret_handed::hands_a_hard_file_to_its_program(
+                segment,
+                &ssh_identity_places_in(segment, &line_may_set),
+            )
+        };
+        if !reader.is_match(&lower) && !runs_a_plain_reader(segment) && !handed() {
             continue;
         }
-        let hard = is_hard_sensitive_path(path);
         // 60, not 50, for the always-secret class. The thresholds are
         //
         //     severity   >= 60 high, >= 30 medium
