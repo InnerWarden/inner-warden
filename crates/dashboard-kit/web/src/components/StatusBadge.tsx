@@ -31,10 +31,6 @@ const PRESENTATIONS: Record<string, Omit<StatusPresentation, "label"> & { label?
   // a refusal before it ran red, one click from a lane bar drawing the same
   // outcomes cyan.
   contained: { tone: "stopped", symbol: "■" },
-  // An agent a person's stop holds: InnerWarden holding it, the stop accent.
-  // One whose unit simply does not run is neither good nor bad news.
-  held: { tone: "stopped", symbol: "■", label: "Held by a person" },
-  stopped: { tone: "neutral", symbol: "–", label: "Not running" },
   blocked_before_execution: { tone: "stopped", symbol: "■", label: "Blocked before execution" },
   failed: { tone: "critical", symbol: "×" },
   contradicted: { tone: "critical", symbol: "×" },

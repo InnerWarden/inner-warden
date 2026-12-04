@@ -5,6 +5,9 @@ import { DASHBOARD_SCHEMA_VERSION, type AgentInventory } from "../api/v1";
 import { parseAgentInventory } from "../api/validate";
 import { agentAsk, agentStatusLine, Agents } from "./Agents";
 
+const HELD_LINE = "Not running: held by a person's stop";
+const STOPPED_LINE = "Not running: its service is stopped";
+
 const NOW = Date.UTC(2026, 11, 4, 15, 0, 0);
 // The host's own step (agent `dashboard/agent_hold.rs`), word for word.
 const RESUME = { label: "Resume this agent", command: "sudo innerwarden-ctl agent resume openclaw-gateway.service", line: "Lets it start and run again, as it was before the stop. Only a person can do this; an agent asking is refused." };
@@ -77,45 +80,50 @@ describe("the kit reads the host's hold", () => {
   });
 });
 
+/** The text of the row's status line, and its classes. */
+function statusOf(html: string): { text: string; classes: string } {
+  const match = html.match(/<p data-agent-status="" class="([^"]*)">([^<]*)<\/p>/);
+  if (!match) throw new Error("no status line");
+  return { classes: match[1], text: match[2].replace(/&#x27;/g, "'") };
+}
+
 describe("a held or stopped agent says so on its row", () => {
-  it("reads the host's sentence, never the green guardrail line", () => {
+  it("says not running, never the green guardrail line", () => {
     const [plain] = inventory().subjects;
     expect(agentStatusLine(plain, NOW).observed).toBe(true);
     const [subject] = inventory(held).subjects;
-    expect(agentStatusLine(subject, NOW)).toEqual({ text: HELD_WORDS, observed: false });
+    expect(agentStatusLine(subject, NOW)).toEqual({ text: HELD_LINE, observed: false });
   });
 
-  it("draws the held chip outside the identity that a host layer may hide, and the person's way back", () => {
+  it("draws the held line in the row head in slate", () => {
     const html = renderToStaticMarkup(<Agents inventory={inventory(held)} nowMs={NOW} />);
-    expect(html).toContain('data-agent-hold="held"');
-    expect(html).toContain("Held by a person");
-    expect(html).toContain(HELD_WORDS);
-    expect(html).not.toContain("text-emerald-800");
+    const status = statusOf(html);
+    expect(status.text).toBe(HELD_LINE);
+    expect(status.classes).toContain("text-slate-700");
+    expect(status.classes).not.toContain("emerald");
     // The row read "Blocking risky actions, last seen 2m ago" in green under the stop.
     expect(html).not.toContain("Blocking risky actions");
     expect(html).not.toContain("last seen");
-    const chip = html.indexOf('data-agent-hold="held"');
-    const identity = html.indexOf('data-kit-identity=""');
-    expect(chip).toBeGreaterThan(-1);
-    expect(chip).toBeLessThan(identity);
-    expect(html.slice(chip, identity)).not.toContain('data-kit-identity=""');
-    expect(html).toContain("data-agent-resume");
-    expect(html).toContain(RESUME.command);
-    expect(html).toContain(RESUME.line);
   });
 
-  it("names a stopped agent without a way back InnerWarden does not own", () => {
+  it("names a stopped agent as not running too", () => {
     const html = renderToStaticMarkup(<Agents inventory={inventory(stopped)} nowMs={NOW} />);
-    expect(html).toContain('data-agent-hold="stopped"');
-    expect(html).toContain("Not running");
-    expect(html).toContain(STOPPED_WORDS);
+    expect(statusOf(html).text).toBe(STOPPED_LINE);
+  });
+
+  it("leaves the host's sentence and the resume to the host layer's hold block, so neither shows twice", () => {
+    const html = renderToStaticMarkup(<Agents inventory={inventory(held)} nowMs={NOW} />);
+    expect(html).not.toContain(RESUME.command);
     expect(html).not.toContain("data-agent-resume");
+    expect(html).not.toContain("data-agent-hold");
   });
 
   it("tells the agent the host's sentence and never hands it the resume command", () => {
     const [subject] = inventory(held).subjects;
     const ask = agentAsk(subject, NOW);
-    expect((ask.context ?? []).join("\n")).toContain(HELD_WORDS);
-    expect(JSON.stringify(ask)).not.toContain("resume openclaw");
+    const context = (ask.context ?? []).join("\n");
+    expect(context).toContain(HELD_LINE);
+    expect(context).toContain(HELD_WORDS);
+    expect(JSON.stringify(ask)).not.toContain("agent resume");
   });
 });
