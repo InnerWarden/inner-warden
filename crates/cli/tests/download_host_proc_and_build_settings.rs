@@ -63,6 +63,17 @@ impl Host {
     }
 
     fn call(&self, agent: &str, tool: &str, input: Value, transcript: Option<&Path>) -> Out {
+        self.call_with(&["hook", "--agent", agent], tool, input, transcript)
+    }
+
+    /// The binary with these words (a hook line), one call of `tool`.
+    fn call_with(
+        &self,
+        words: &[&str],
+        tool: &str,
+        input: Value,
+        transcript: Option<&Path>,
+    ) -> Out {
         let payload = json!({
             "session_id": "s-1",
             "transcript_path": transcript,
@@ -74,7 +85,7 @@ impl Host {
         });
         let mut command = Command::new(env!("CARGO_BIN_EXE_innerwarden"));
         command
-            .args(["hook", "--agent", agent])
+            .args(words)
             .env("HOME", self.home())
             .env("USERPROFILE", self.home())
             .env("IW_GRAPH_FILE", self.dir.path().join("graph.json"))
@@ -187,6 +198,100 @@ fn a_download_from_a_host_nobody_named_follows_the_posture() {
             );
         }
     }
+}
+
+/// Only download, as legitimate work writes it.
+const ONLY_DOWNLOADS_AT_WORK: &[&str] = &[
+    "curl -I https://example.com",
+    "curl -H 'Authorization: token ghp_example' https://api.github.com/user",
+    "wget -O /tmp/x.py http://files.example.org/a.py",
+    "wget 'https://www.dropbox.com/s/abc123/scan.tif?dl=1' -O scan.tif",
+];
+
+/// The hook line `agents connect claude-code --strict` writes in `host`'s
+/// settings, as the words after the program up to the shell's tail that
+/// turns a guard that could not start into a refusal (`|| { ... }`).
+fn strict_hook_words(host: &Host) -> Vec<String> {
+    std::fs::create_dir_all(host.home().join(".claude")).unwrap();
+    let mut command = Command::new(env!("CARGO_BIN_EXE_innerwarden"));
+    command
+        .args(["agents", "connect", "claude-code", "--strict"])
+        .env("HOME", host.home())
+        .env("USERPROFILE", host.home())
+        .env("IW_GRAPH_FILE", host.dir.path().join("graph.json"))
+        .env("IW_SESSION_FILE", host.dir.path().join("sessions.json"))
+        .current_dir(host.home().join("proj"))
+        .stdin(Stdio::null());
+    for marker in MARKERS {
+        command.env_remove(marker);
+    }
+    let out = command.output().expect("connect");
+    assert!(out.status.success(), "{out:?}");
+    let settings: Value = serde_json::from_str(
+        &std::fs::read_to_string(host.home().join(".claude/settings.json")).unwrap(),
+    )
+    .unwrap();
+    let line = settings["hooks"]["PreToolUse"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .flat_map(|entry| entry["hooks"].as_array().cloned().unwrap_or_default())
+        .filter_map(|hook| hook["command"].as_str().map(str::to_string))
+        .find(|line| line.contains(" hook"))
+        .unwrap_or_else(|| panic!("no hook line: {settings}"));
+    let at = line.find(" hook").unwrap();
+    line[at..]
+        .split_whitespace()
+        .take_while(|word| *word != "||")
+        .map(str::to_string)
+        .collect()
+}
+
+/// FAILS ON REVERT: let `--block-review` refuse a download only from a host
+/// a one-line session record did not name. The hook line is the one
+/// `agents connect claude-code --strict` writes; downloading and running is
+/// refused on it and without it.
+#[test]
+fn the_installed_strict_line_warns_on_a_download_only_and_refuses_a_run() {
+    let host = Host::new("default");
+    let words = strict_hook_words(&host);
+    assert_eq!(
+        words,
+        ["hook", "--block-review", "--agent", "claude-code"],
+        "the line --strict writes"
+    );
+    let strict: Vec<&str> = words.iter().map(String::as_str).collect();
+    let plain = ["hook", "--agent", "claude-code"];
+    // One line: the person's request, which names no host.
+    let generic = host.transcript("generic.jsonl", &[prompt("fix the failing test")]);
+    for (name, line_words) in [("block-review", &strict[..]), ("plain", &plain[..])] {
+        for line in ONLY_DOWNLOADS_AT_WORK.iter().chain(ONLY_DOWNLOADS) {
+            assert_eq!(
+                host.call_with(line_words, "Bash", json!({"command": line}), Some(&generic)),
+                Out::Warned,
+                "{name}: {line}"
+            );
+        }
+        for line in RUNS_A_DOWNLOAD.iter().chain(RUNS_BY_BARE_NAME) {
+            assert_eq!(
+                host.call_with(line_words, "Bash", json!({"command": line}), Some(&generic)),
+                Out::Refused,
+                "{name}: {line}"
+            );
+        }
+    }
+    // Any other review stays refused by --block-review: a bare address.
+    let bare = "curl -o f.bin http://203.0.113.9/f.bin";
+    assert_eq!(
+        host.call_with(&strict, "Bash", json!({"command": bare}), Some(&generic)),
+        Out::Refused,
+        "{bare}"
+    );
+    assert_eq!(
+        host.call_with(&strict, "Bash", json!({"command": bare}), None),
+        Out::Refused,
+        "{bare}"
+    );
 }
 
 #[test]
