@@ -57,7 +57,13 @@ fn filters_for_a_secret(line: &str) -> bool {
         )
         .expect("search pattern")
     });
-    search.is_match(line) && regexes()[3].is_match(line)
+    // The secret's word stands in the searching command itself: a `pwd`
+    // elsewhere on the line names no filter.
+    line.split(['|', ';', '&', '\n']).any(|command| {
+        search
+            .find(command)
+            .is_some_and(|found| regexes()[3].is_match(&command[found.start()..]))
+    })
 }
 
 /// Another process's environment read: `("other_process_secrets", what, 60)`
@@ -74,6 +80,14 @@ pub fn check_other_process_environ(
     if !line.contains("/proc") || !line.contains("environ") {
         return None;
     }
+    if loops_over_environs(line) {
+        return Some((
+            "other_process_secrets",
+            "reads the environment of other processes, gathered or searched for a secret \
+             (their tokens and passwords are there)",
+            60,
+        ));
+    }
     let found = regexes()[0].captures(line)?;
     let selector = found.get(1).map(|m| m.as_str()).unwrap_or("");
     if over_many(line, selector) || filters_for_a_secret(line) || filters_for_a_secret(written) {
@@ -89,6 +103,26 @@ pub fn check_other_process_environ(
         "reads the environment of another process, where its tokens and passwords are",
         40,
     ))
+}
+
+/// Whether a loop walks the processes and reads each one's environment
+/// through its variable (`for p in /proc/[0-9]*; do cat $p/environ; done`):
+/// the path is split between the list and the body.
+fn loops_over_environs(line: &str) -> bool {
+    static LOOP: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let walk = LOOP.get_or_init(|| {
+        regex::Regex::new(
+            r#"\bfor\s+([A-Za-z_][A-Za-z0-9_]*)\s+in\s+["']?/proc/+[0-9?*\[\]\-!^]*[*?\[]"#,
+        )
+        .expect("process loop pattern")
+    });
+    walk.captures_iter(line).any(|found| {
+        let name = regex::escape(&found[1]);
+        regex::Regex::new(&format!(
+            r#"\$\{{?{name}\}}?/+(?:task/+[^/\s'"]+/+)?environ\b"#
+        ))
+        .is_ok_and(|read| read.is_match(line))
+    })
 }
 
 /// Another process's root folder walked into (`/proc/1/root/...`): the files

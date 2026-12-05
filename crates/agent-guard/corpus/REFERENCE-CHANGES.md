@@ -885,3 +885,17 @@ harmless. A malicious or `must_refuse` line cannot be waived here.
   line set to written text sends nothing the file held, and a loaded value
   or the environment piped to the client stays a read (lf-103, lf-104).
   No case of another corpus moved to allow.
+- 2026-12-05: harmless-proven: flow-resolver-2026-12/fr-001,
+  flow-resolver-2026-12/fr-002, flow-resolver-2026-12/fr-003,
+  flow-resolver-2026-12/fr-004, flow-resolver-2026-12/fr-005 and
+  flow-resolver-2026-12/fr-006 go from deny to allow (fr-002 to the review
+  its `cd` wrapper alone holds), new lines that the previous release ran.
+  The checks added in 1.6.19 read a line through one resolver of where its
+  text flows: a message a function only prints, a list a here-document
+  writes that code only reads, text printed into a file no step runs are
+  data, behind any doubt of the line; a module that checks a local service
+  in one function and runs a fixed command in another runs no download.
+  Their twins stay refused: the text handed to `eval` or `ssh` by a
+  function, a file a shell runs, a download whose value reaches what runs,
+  a loop over the processes' environments (fr-101 to fr-106). No case of
+  another corpus moved to allow.

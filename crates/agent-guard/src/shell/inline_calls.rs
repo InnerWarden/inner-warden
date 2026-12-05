@@ -29,7 +29,7 @@ use super::{js_option, node_called_sinks, shell_quoted, NodeCall};
 mod literals;
 mod write_places;
 
-pub(crate) use write_places::write_places_of;
+pub(crate) use write_places::{a_place_that_runs_on_its_own, write_places_of};
 
 /// Where a piece of a string is not read.
 const UNREAD: char = '\u{1}';
@@ -829,6 +829,105 @@ fn is_name_byte(byte: u8) -> bool {
     byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'$')
 }
 
+/// Whether `text` names `name` as a whole name (`r` in `r.read()`, not in
+/// `run`).
+fn mentions_name(text: &str, name: &str) -> bool {
+    if name.is_empty() {
+        return false;
+    }
+    let bytes = text.as_bytes();
+    text.match_indices(name).any(|(at, _)| {
+        let before = at.checked_sub(1).map(|i| bytes[i]);
+        let after = bytes.get(at + name.len()).copied();
+        !before.is_some_and(is_name_byte) && !after.is_some_and(is_name_byte)
+    })
+}
+
+/// The names a statement sets and the text of the value it sets them to:
+/// `a, b = v`, `const {a} = v`, `my $a = v`, `a += v`, `with v as a:`,
+/// `for a in v:`. `None` for a statement that sets no name.
+fn assigned_from(lang: Lang, statement: &str) -> Option<(Vec<String>, &str)> {
+    let text = statement.trim();
+    let names_of = |targets: &str| -> Vec<String> {
+        targets
+            .split([',', '{', '}', '[', ']', '(', ')', ' '])
+            .map(|part| part.trim().trim_start_matches(['*', '&', '@', '%']))
+            .map(|part| part.split(['.', ':']).next().unwrap_or(""))
+            .filter(|part| !part.is_empty() && part.bytes().all(is_name_byte))
+            .filter(|part| {
+                !matches!(
+                    *part,
+                    "const" | "let" | "var" | "my" | "our" | "local" | "await" | "as"
+                )
+            })
+            .map(str::to_owned)
+            .collect()
+    };
+    if lang == Lang::Python {
+        if let Some(rest) = text.strip_prefix("with ") {
+            let (value, target) = rest.rsplit_once(" as ")?;
+            let target = target.trim_end_matches(':');
+            return Some((names_of(target), value));
+        }
+        if let Some(rest) = text.strip_prefix("for ") {
+            let (target, value) = rest.split_once(" in ")?;
+            return Some((names_of(target), value.trim_end_matches(':')));
+        }
+    }
+    if matches!(lang, Lang::Js | Lang::Ruby) {
+        if let Some(rest) = text.strip_prefix("for ") {
+            let rest = rest.trim_start_matches('(');
+            let (target, value) = rest
+                .split_once(" of ")
+                .or_else(|| rest.split_once(" in "))?;
+            return Some((names_of(target), value));
+        }
+    }
+    let bytes = text.as_bytes();
+    let mut depth = 0i32;
+    for (at, byte) in bytes.iter().enumerate() {
+        match byte {
+            b'(' | b'[' | b'{' => depth += 1,
+            b')' | b']' | b'}' => depth -= 1,
+            b'\'' | b'"' | b'`' => return None,
+            b'=' if depth == 0 => {
+                let next = bytes.get(at + 1).copied();
+                let previous = at.checked_sub(1).map(|i| bytes[i]);
+                if next == Some(b'=') || next == Some(b'>') || next == Some(b'~') {
+                    return None;
+                }
+                if previous.is_some_and(|p| matches!(p, b'=' | b'!' | b'<' | b'>')) {
+                    return None;
+                }
+                let target =
+                    text[..at].trim_end_matches(['+', '-', '*', '/', '.', '|', '&', ':', '?']);
+                let names = names_of(target);
+                return (!names.is_empty()).then(|| (names, &text[at + 1..]));
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// The name of the function whose body holds byte `at` of `code`: the
+/// nearest definition before it (`def name(`, `function name(`).
+fn enclosing_function(lang: Lang, code: &str, at: usize) -> Option<String> {
+    let keyword = match lang {
+        Lang::Python | Lang::Ruby => "def ",
+        Lang::Js | Lang::Php | Lang::Lua => "function ",
+        Lang::Perl => "sub ",
+    };
+    let before = &code[..at];
+    let found = before.rfind(keyword)?;
+    let rest = &before[found + keyword.len()..];
+    let name: String = rest
+        .chars()
+        .take_while(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '.')
+        .collect();
+    (!name.is_empty()).then(|| name.rsplit('.').next().unwrap_or(&name).to_owned())
+}
+
 /// A reader of one piece of code in one language.
 struct Reader<'a> {
     lang: Lang,
@@ -839,6 +938,12 @@ struct Reader<'a> {
     aliases: HashMap<String, String>,
     /// Where the code downloads, in byte order.
     fetches: Vec<usize>,
+    /// The names that hold what the code downloads, or a value built from
+    /// it, and the functions that hand one back ([`Self::download_names`]).
+    downloaded_names: HashSet<String>,
+    /// The arguments of the call being read, where a value it is handed
+    /// comes from ([`Self::download_reaches`]).
+    sink_arguments: Option<String>,
     /// The files the code downloads to.
     downloaded: Vec<String>,
     /// Where the Node reader found a call of `child_process`.
@@ -904,6 +1009,8 @@ pub(crate) fn read_code_with_files(
         vars: HashMap::new(),
         aliases: HashMap::new(),
         fetches: Vec::new(),
+        downloaded_names: HashSet::new(),
+        sink_arguments: None,
         downloaded: Vec::new(),
         node_calls: Vec::new(),
         functions: Vec::new(),
@@ -2428,6 +2535,9 @@ impl Reader<'_> {
         }
         self.fetches = self.fetch_positions();
         self.functions = defined_functions(self.lang, code);
+        if !self.fetches.is_empty() {
+            self.downloaded_names = self.download_names();
+        }
         if self.lang == Lang::Php {
             (self.php_any_name_set, self.php_unreadable) = php_unreadable_names(code);
         }
@@ -2690,6 +2800,125 @@ impl Reader<'_> {
 
     fn fetch_before(&self, at: usize) -> bool {
         self.fetches.iter().any(|&fetch| fetch < at)
+    }
+
+    /// Whether what a sink is handed at `at` (where the call's arguments
+    /// end) may be what the code downloaded: a download before it whose
+    /// value flows there. The statement of the call downloads itself (a
+    /// chain, a callback: `exec(urlopen(u).read())`,
+    /// `fetch(u).then(r => r.text()).then(eval)`), or the call is handed a
+    /// name set from a download, or from such a name, or a function that
+    /// hands one back ([`Self::download_names`]). A download in one function
+    /// and a run of a fixed list in another is no download run: the flow
+    /// decides, never the two words on one line, whatever the host.
+    fn download_reaches(&self, at: usize) -> bool {
+        if !self.fetch_before(at) {
+            return false;
+        }
+        let (start, end) = self.statement_group_around(at);
+        if self
+            .fetches
+            .iter()
+            .any(|&fetch| fetch >= start && fetch < end.max(at))
+        {
+            return true;
+        }
+        let code = self.code;
+        let handed = self
+            .sink_arguments
+            .as_deref()
+            .unwrap_or_else(|| code.get(start..end).unwrap_or(""));
+        self.downloaded_names
+            .iter()
+            .any(|name| mentions_name(handed, name))
+    }
+
+    /// The statement that holds byte `at`, with the statements before it
+    /// that a chain continues (`fetch(u)` on one line, `.then(eval)` on
+    /// the next).
+    fn statement_group_around(&self, at: usize) -> (usize, usize) {
+        let code = self.code;
+        let all = statements(code);
+        let probe = at.saturating_sub(1);
+        let Some(index) = all
+            .iter()
+            .position(|&(start, end)| start <= probe && probe < end)
+        else {
+            return (at, at);
+        };
+        let (mut start, end) = all[index];
+        let mut before = index;
+        while before > 0 {
+            let text = code[all[before].0..all[before].1].trim_start();
+            let previous = code[all[before - 1].0..all[before - 1].1].trim_end();
+            let continues = text.starts_with(['.', ')', ']', '}'])
+                || previous.ends_with(['(', ',', '.', '[', '{', '\\'])
+                || previous.ends_with("=>");
+            if !continues {
+                break;
+            }
+            before -= 1;
+            start = all[before].0;
+        }
+        (start, end)
+    }
+
+    /// The names that hold a download: set by a statement that downloads
+    /// (`r = urlopen(u)`, `with urlopen(u) as r:`, `for l in urlopen(u):`,
+    /// `const t = await (await fetch(u)).text()`), or from a name that holds
+    /// one (`data = r.read()`); a parameter of a function called with one;
+    /// and a function whose `return` hands one back.
+    fn download_names(&self) -> HashSet<String> {
+        let code = self.code;
+        let all = statements(code);
+        let mut names: HashSet<String> = HashSet::new();
+        let fetches_in = |start: usize, end: usize| {
+            self.fetches
+                .iter()
+                .any(|&fetch| fetch >= start && fetch < end)
+        };
+        for _ in 0..8 {
+            let before = names.len();
+            for &(start, end) in &all {
+                let statement = &code[start..end];
+                let Some((targets, value)) = assigned_from(self.lang, statement) else {
+                    if statement.trim_start().starts_with("return")
+                        && (fetches_in(start, end)
+                            || names.iter().any(|name| mentions_name(statement, name)))
+                    {
+                        if let Some(function) = enclosing_function(self.lang, code, start) {
+                            names.insert(function);
+                        }
+                    }
+                    continue;
+                };
+                let value_at = start + (value.as_ptr() as usize - statement.as_ptr() as usize);
+                let flows = fetches_in(value_at, value_at + value.len())
+                    || names.iter().any(|name| mentions_name(value, name));
+                if flows {
+                    names.extend(targets);
+                }
+            }
+            for (function, parameters) in &self.functions {
+                let short = function.rsplit('.').next().unwrap_or(function);
+                for (offset, _) in code.match_indices(&format!("{short}(")) {
+                    if code[..offset].bytes().next_back().is_some_and(is_name_byte) {
+                        continue;
+                    }
+                    let arguments = call_arguments(&code[offset + short.len() + 1..]);
+                    let at = offset + short.len() + 1;
+                    if fetches_in(at, at + arguments.len())
+                        || names.iter().any(|name| mentions_name(arguments, name))
+                    {
+                        names.extend(parameters.iter().cloned());
+                    }
+                }
+            }
+            if names.len() == before {
+                break;
+            }
+        }
+        names
     }
 
     /// Python's imports: `import a as b`, `from a import b as c`, `from a
@@ -3210,7 +3439,7 @@ impl Reader<'_> {
                     self.read_line(done, Value::Str(text));
                 }
                 value => {
-                    if value.has_unread() && self.fetch_before(done) {
+                    if value.has_unread() && self.download_reaches(done) {
                         self.out.runs_download = true;
                     }
                 }
@@ -3866,7 +4095,7 @@ impl Reader<'_> {
                 && !bytes.get(at + 4).is_some_and(|b| is_name_byte(*b));
             let handed_on = code[..at].trim_end().ends_with(['(', ','])
                 && code[at + 4..end].trim_start().starts_with([')', ',']);
-            if whole && handed_on && self.fetch_before(at) {
+            if whole && handed_on && self.download_reaches(at) {
                 self.out.runs_download = true;
             }
         }
@@ -3974,6 +4203,13 @@ impl Reader<'_> {
     }
 
     fn read_sink(&mut self, sink: Sink, done: usize, arguments: &str) {
+        let before = self.sink_arguments.replace(arguments.to_owned());
+        self.read_sink_handed(sink, done, arguments);
+        self.sink_arguments = before;
+    }
+
+    /// [`Self::read_sink`], with the arguments held.
+    fn read_sink_handed(&mut self, sink: Sink, done: usize, arguments: &str) {
         let (positional, keywords) = split_arguments(self.lang, arguments);
         match sink {
             Sink::Line => match self.positional_value(&positional, 0) {
@@ -4096,7 +4332,7 @@ impl Reader<'_> {
                         // Code built from what it does not write out is not
                         // read, and keeps the finding for its name
                         // ([`Self::name_lifted`]).
-                        if self.fetch_before(done) {
+                        if self.download_reaches(done) {
                             self.out.runs_download = true;
                         } else {
                             self.out.code_unread = true;
@@ -4566,7 +4802,7 @@ impl Reader<'_> {
         if text.trim_start().starts_with(UNREAD) || text.trim().is_empty() {
             self.out.unread = true;
         }
-        if text.contains(UNREAD) && self.fetch_before(done) {
+        if text.contains(UNREAD) && self.download_reaches(done) {
             self.out.runs_download = true;
         }
         let line = text.replace(UNREAD, UNREAD_WORD);
@@ -4627,7 +4863,7 @@ impl Reader<'_> {
         if !readable {
             self.out.unread = true;
         }
-        if flat.iter().any(Value::has_unread) && self.fetch_before(done) {
+        if flat.iter().any(Value::has_unread) && self.download_reaches(done) {
             self.out.runs_download = true;
         }
         if !readable {
@@ -4715,6 +4951,18 @@ impl Reader<'_> {
                         if let Some(path) = self.fold(part, 4).literal() {
                             if looks_like_path(path) {
                                 self.downloaded.push(path.to_owned());
+                            }
+                        }
+                    }
+                    // `open(PATH, 'w').write(download)`: the file opened.
+                    let statement = &code[start..end];
+                    if let Some(at) = statement.find("open(") {
+                        let opened = call_arguments(&statement[at + 5..]);
+                        if let Some(first) = split_top(opened, ",").first() {
+                            if let Some(path) = self.fold(first, 4).literal() {
+                                if looks_like_path(path) {
+                                    self.downloaded.push(path.to_owned());
+                                }
                             }
                         }
                     }
@@ -6824,21 +7072,6 @@ pub(crate) fn line_or_its_code_may_run_a_written_file(line: &str, reading: &Inli
         .chain(reading.places_written.iter().cloned())
         .collect();
     line_or_code_may_run_what_it_wrote(line, &written, !reading.code.is_empty(), &reading.lines)
-}
-
-/// Whether a file the shell line `line` writes by a redirection, `tee` or a
-/// copy may run: a later step runs it ([`line_or_code_may_run_what_it_wrote`]),
-/// or it is a place that runs on its own (`>> ~/.bashrc`, a cron file), or
-/// a place whose name the shell builds (`> "$F"`), even on a line of one
-/// command.
-pub(crate) fn line_may_run_what_it_writes(line: &str) -> bool {
-    use crate::shell_words::Mark;
-    let read = crate::shell_words::read_line(line);
-    read.commands.iter().any(|command| {
-        command.writes.iter().any(|word| {
-            word.has(Mark::Expansion) || write_places::a_place_that_runs_on_its_own(&word.text)
-        })
-    }) || line_or_code_may_run_what_it_wrote(line, &[], false, &[])
 }
 
 /// Whether a written file may run: a command of `line`, or a line the

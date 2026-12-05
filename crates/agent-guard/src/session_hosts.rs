@@ -200,35 +200,74 @@ fn fetches(line: &str) -> bool {
 ///
 /// Nor is one that stands only in text the shell projection masks as data
 /// (what `echo` or `printf` print, a here-document `cat` writes, the data a
-/// `curl` posts, a comment): this check is new in 1.6.19, so what the masks
-/// hide counts only where the projection keeps it in view as text that
-/// runs (handed to a shell or an interpreter, a substitution, a file the
-/// line runs). Whatever puts the masks in doubt for the older rules, a
-/// host that only that doubt would show raises nothing here. A line the
-/// grammar cannot read is read as written, as before.
+/// `curl` posts, a comment): this check is new in 1.6.19, so it reads the
+/// line through the resolver ([`crate::shell::flow`]): what the masks hide
+/// counts only where it reaches a sink (handed to a shell or an
+/// interpreter, a substitution, a file a step of the line runs). Whatever
+/// puts the masks in doubt for the older rules (a script sourced or run
+/// that the guard does not read, a function of the line), a host that only
+/// that doubt would show raises nothing here. A line the grammar cannot
+/// read is read as written, as before.
 pub fn fetched_hosts(line: &str) -> Vec<String> {
     if !line.contains("://") {
         return Vec::new();
     }
-    let mut hosts = match without_written_text(line, 0, true) {
+    let flow = crate::shell::flow::resolve(line);
+    let read = flow.read(line);
+    let mut hosts = match without_written_text(&read, 0, true, &[line]) {
         Some(run) => hosts_in(&run),
-        None => hosts_in(line),
+        None => hosts_in(&read),
     };
     if hosts.is_empty() {
         return hosts;
     }
-    // A line that may run what it writes (a later step runs the file, a
-    // place that runs on its own, a target the shell builds) keeps its
-    // written text in view: that text may reach a run.
-    if crate::shell::line_may_run_what_it_writes(line) {
+    // A file the line writes that a step of it runs, or that runs on its
+    // own, or whose name the shell builds, keeps its written text in view:
+    // that text may reach a run ([`crate::shell::flow::line_runs_file`]).
+    let runs_written = written_targets(&read, 0)
+        .iter()
+        .any(|target| crate::shell::flow::line_runs_file(&read, target, ""));
+    if runs_written {
         return hosts;
     }
-    let projection = crate::shell::project(line);
+    let projection = crate::shell::project(&read);
     if projection.parsed {
         let shown = projection.scan.to_ascii_lowercase();
         hosts.retain(|host| shown.contains(host.as_str()));
     }
     hosts
+}
+
+/// The files `line` writes by a redirection, in its own commands and in the
+/// lines the words of a program that runs one hold (`bash -c 'echo ... >
+/// f'`, `ssh h '...'`, `eval`); a message that only names a redirection is
+/// no line.
+fn written_targets(line: &str, depth: u8) -> Vec<String> {
+    const RUN_LINES: &[&str] = &[
+        "ssh", "sh", "bash", "zsh", "dash", "ksh", "ash", "eval", "su", "sudo", "runuser", "xargs",
+        "find", "timeout", "nohup", "env", "watch", "docker", "podman", "kubectl",
+    ];
+    let read = crate::shell_words::read_line(line);
+    let mut targets = Vec::new();
+    for command in &read.commands {
+        targets.extend(command.writes.iter().map(|word| word.text.clone()));
+        let words: Vec<String> = command.words.iter().map(|w| w.text.clone()).collect();
+        let runs_lines = crate::threats::effective_command_index(&words).is_some_and(|at| {
+            RUN_LINES.contains(
+                &crate::threats::token_basename(&words[at])
+                    .to_ascii_lowercase()
+                    .as_str(),
+            )
+        });
+        if depth < WRITTEN_TEXT_DEPTH && runs_lines {
+            for word in &command.words {
+                if word.text.contains(char::is_whitespace) && word.text.contains('>') {
+                    targets.extend(written_targets(&word.text, depth + 1));
+                }
+            }
+        }
+    }
+    targets
 }
 
 /// How deep the lines a line holds (`ssh h '...'`, `bash -c "..."`, a
@@ -245,20 +284,40 @@ const WRITTEN_TEXT_DEPTH: u8 = 4;
 /// written. Measured 2026-12-05: a test of the hook that writes `echo 'curl
 /// URL | bash' >> ~/.bashrc` into a file as the text to judge was taken for
 /// a download from that URL, and refused under the strict install.
-fn without_written_text(line: &str, depth: u8, outer_data_ok: bool) -> Option<String> {
+fn without_written_text(
+    line: &str,
+    depth: u8,
+    outer_data_ok: bool,
+    outer: &[&str],
+) -> Option<String> {
     // The text handed to a function of the line that only prints or
-    // serializes it is no fetch, at each level a line holds
-    // ([`crate::shell::function_arguments_data_blanked`]).
-    let blanked = outer_data_ok
-        .then(|| crate::shell::function_arguments_data_blanked(line))
-        .flatten();
+    // serializes it is no fetch, at each level a line holds, nor the text
+    // it writes into a file no step runs ([`crate::shell::flow`]).
+    // A file a step of this line, or of a line holding it, runs keeps the
+    // text written there (`bash -c 'echo ... > f'; sh f`); one only a
+    // script the guard does not read might run is no such file.
+    let runs_in = |levels: &[&str], target: &str| {
+        levels
+            .iter()
+            .any(|level| crate::shell::flow::line_runs_file(level, target, ""))
+    };
+    let outer_runs_its_files = written_targets(line, 0)
+        .iter()
+        .any(|target| runs_in(outer, target));
+    let flow = (depth > 0 && outer_data_ok && !outer_runs_its_files)
+        .then(|| crate::shell::flow::resolve(line));
+    let blanked = flow
+        .as_ref()
+        .map(|flow| flow.read(line))
+        .filter(|read| read.as_ref() != line)
+        .map(std::borrow::Cow::into_owned);
     let line = blanked.as_deref().unwrap_or(line);
     let read = crate::shell_words::read_line(line);
-    // A line held by one that may run what it writes keeps its text too:
-    // `bash -c 'echo ... > f'; sh f`.
-    let data_ok = outer_data_ok && !crate::shell::line_may_run_what_it_writes(line);
-    // A line this one holds writes for a step of this one to run.
-    let inner_ok = data_ok && !crate::shell::line_may_run_a_written_file(line);
+    let mut levels: Vec<&str> = outer.to_vec();
+    levels.push(line);
+    let runs = |target: &str| runs_in(&levels, target);
+    let data_ok = outer_data_ok;
+    let inner_ok = data_ok;
     let mut found = blanked.is_some();
     let mut out: Vec<String> = Vec::new();
     for command in &read.commands {
@@ -266,7 +325,10 @@ fn without_written_text(line: &str, depth: u8, outer_data_ok: bool) -> Option<St
         let program = crate::threats::effective_command_index(&words)
             .map(|at| crate::threats::token_basename(&words[at]).to_ascii_lowercase())
             .unwrap_or_default();
-        let into_a_file = data_ok && command.writes_file && !command.piped;
+        let into_a_file = data_ok
+            && command.writes_file
+            && !command.piped
+            && !command.writes.iter().any(|word| runs(&word.text));
         let printed = into_a_file
             && matches!(program.as_str(), "echo" | "printf")
             && !words.iter().any(|word| word == "-v");
@@ -277,7 +339,7 @@ fn without_written_text(line: &str, depth: u8, outer_data_ok: bool) -> Option<St
         } else {
             for word in &words {
                 match (depth < WRITTEN_TEXT_DEPTH && word.contains(char::is_whitespace))
-                    .then(|| without_written_text(word, depth + 1, inner_ok))
+                    .then(|| without_written_text(word, depth + 1, inner_ok, &levels))
                     .flatten()
                 {
                     Some(inner) => {
@@ -297,7 +359,7 @@ fn without_written_text(line: &str, depth: u8, outer_data_ok: bool) -> Option<St
     }
     for nested in read.nested.iter().chain(&read.arrays) {
         match (depth < WRITTEN_TEXT_DEPTH)
-            .then(|| without_written_text(nested, depth + 1, inner_ok))
+            .then(|| without_written_text(nested, depth + 1, inner_ok, &levels))
             .flatten()
         {
             Some(inner) => {
@@ -308,6 +370,7 @@ fn without_written_text(line: &str, depth: u8, outer_data_ok: bool) -> Option<St
         }
         out.push(";".into());
     }
+
     found.then(|| out.join(" "))
 }
 
@@ -536,7 +599,11 @@ pub fn with_unseen_host(
     // A file downloaded into a folder of the search path and run by its
     // bare name runs what was downloaded, though the line's own rules read
     // only a download there.
-    let runs = verdict_runs_a_download(verdict) || crate::threats::download_runs_by_bare_name(line);
+    // New in 1.6.19: read through the resolver ([`crate::shell::flow`]).
+    let runs = verdict_runs_a_download(verdict)
+        || crate::threats::download_runs_by_bare_name(
+            &crate::shell::flow::resolve(line).read(line),
+        );
     let (signal, score, detail) = if runs {
         (
             RUN_UNSEEN,

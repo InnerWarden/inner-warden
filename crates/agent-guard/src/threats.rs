@@ -2814,6 +2814,11 @@ fn settings_value_effect(value: &str, expansions: &[String], set: &SetBefore) ->
     if value.starts_with('{') && value.ends_with('}') {
         return 0;
     }
+    // New in 1.6.19: the settings file handed is read only where the
+    // resolver shows it outside the line's data ([`crate::shell::flow`]).
+    if !crate::shell::flow::held_shows(value) {
+        return 0;
+    }
     match hook_config_writes::settings_file(
         value,
         set.cd_folder.as_deref(),
@@ -10116,9 +10121,12 @@ fn writes_place(content: &str, depth: u8, names: fn(&str, bool) -> bool, code: b
                 // What it runs is a command of the line, with each path it
                 // may match in place of `{}`: `find /tmp/s.json -exec cp {}
                 // ~/.claude/settings.json \;` is that `cp`.
-                if hook_config_writes::find_run_lines(&reading.runs, &reading.matches)
-                    .iter()
-                    .any(|line| writes_place(line, depth + 1, names, code))
+                // New in 1.6.19: only a segment the resolver shows outside
+                // the line's data ([`crate::shell::flow`]).
+                if crate::shell::flow::held_shows(segment)
+                    && hook_config_writes::find_run_lines(&reading.runs, &reading.matches)
+                        .iter()
+                        .any(|line| writes_place(line, depth + 1, names, code))
                 {
                     return true;
                 }
@@ -10196,16 +10204,27 @@ fn writes_place(content: &str, depth: u8, names: fn(&str, bool) -> bool, code: b
                 return true;
             }
             // An edit in place by a program other than `sed` and `perl`:
-            // each operand is written.
-            "yq" if hook_config_writes::yq_edits_in_place(arguments) => {
+            // each operand is written. New in 1.6.19: only a segment the
+            // resolver shows outside the line's data ([`crate::shell::flow`]).
+            "yq" if crate::shell::flow::held_shows(segment)
+                && hook_config_writes::yq_edits_in_place(arguments) =>
+            {
                 targets.extend(positional.iter().map(|path| path.to_string()));
             }
-            "awk" | "gawk" if hook_config_writes::awk_edits_in_place(arguments) => {
+            "awk" | "gawk"
+                if crate::shell::flow::held_shows(segment)
+                    && hook_config_writes::awk_edits_in_place(arguments) =>
+            {
                 targets.extend(positional.iter().map(|path| path.to_string()));
             }
             // `uniq IN OUT` writes OUT.
-            "uniq" => targets.extend(hook_config_writes::uniq_output(arguments)),
-            editor if hook_config_writes::SCRIPTED_EDITORS.contains(&editor) => {
+            "uniq" if crate::shell::flow::held_shows(segment) => {
+                targets.extend(hook_config_writes::uniq_output(arguments))
+            }
+            editor
+                if crate::shell::flow::held_shows(segment)
+                    && hook_config_writes::SCRIPTED_EDITORS.contains(&editor) =>
+            {
                 targets.extend(hook_config_writes::editor_writes(editor, arguments));
             }
             _ => {}
@@ -15249,8 +15268,14 @@ fn dangerous_command_kept(
     description: &'static str,
     block: bool,
 ) -> Option<(&'static str, bool)> {
+    // The other spellings of the address are new in 1.6.19: read through
+    // the resolver ([`crate::shell::flow`]); the address as written is
+    // matched as before.
     let matched = if description == METADATA_CREDENTIAL_CLASS {
-        re.is_match(&metadata_hosts::canonical(content))
+        re.is_match(content)
+            || re.is_match(&metadata_hosts::canonical(&crate::shell::flow::held_read(
+                content,
+            )))
     } else {
         re.is_match(content)
     };
@@ -19728,7 +19753,9 @@ pub(crate) fn check_sensitive_read_as_written(
     // ([`secret_handed::with_arrays_expanded`]): `K=(-i KEY); ssh
     // "${K[@]}" h` signs in with the key, `K=(-T KEY); curl "${K[@]}" URL`
     // uploads it. Read once: the expanded line is not expanded again.
-    let expanded = secret_handed::with_arrays_expanded(as_written).map(|written| {
+    // New in 1.6.19: read through the resolver ([`crate::shell::flow`]).
+    let flow_written = crate::shell::flow::held_read(as_written);
+    let expanded = secret_handed::with_arrays_expanded(&flow_written).map(|written| {
         let reading =
             secret_handed::with_arrays_expanded(content).unwrap_or_else(|| content.to_string());
         (reading, written)
@@ -19771,7 +19798,9 @@ fn sensitive_read_one_reading(
     // Each such line is shorter than the one it is in, so this ends; in a
     // reading with its arrays expanded, which may be longer than the line,
     // such a line is not expanded again.
-    secret_handed::lines_run_later(as_written)
+    // New in 1.6.19: read through the resolver ([`crate::shell::flow`]).
+    let flow_written = crate::shell::flow::held_read(as_written);
+    secret_handed::lines_run_later(&flow_written)
         .iter()
         .filter(|line| line.len() < as_written.len())
         .filter_map(|line| {
@@ -21610,8 +21639,10 @@ fn sensitive_read_in(
         // Python's code, a script `cat` writes to a file) runs no program:
         // what code does is read as the shell commands that do the same,
         // apart from this rule.
+        // New in 1.6.19: only a segment the resolver shows outside the
+        // line's data ([`crate::shell::flow`]).
         let handed = || {
-            if !hard || in_code_body(segment) {
+            if !hard || in_code_body(segment) || !crate::shell::flow::held_shows(segment) {
                 return false;
             }
             let segment = secret_handed::array_members_blanked(segment);

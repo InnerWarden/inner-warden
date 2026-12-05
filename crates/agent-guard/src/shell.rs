@@ -8,6 +8,7 @@
 
 use std::ops::Range;
 
+pub(crate) mod flow;
 mod git_editor;
 mod script_operand;
 pub(crate) use script_operand::lines_in_script_place;
@@ -20,10 +21,7 @@ mod sql_text;
 mod ssh_client;
 mod unread_parts;
 
-pub(crate) use inline_calls::{
-    line_may_run_a_written_file, line_may_run_what_it_writes,
-    line_or_its_code_may_run_a_written_file, InlineReading,
-};
+pub(crate) use inline_calls::{line_or_its_code_may_run_a_written_file, InlineReading};
 pub(crate) use sql_runner::{ssh_remote_lines, ssh_remote_words_blanked};
 pub(crate) use ssh_client::{client_reading, private_key_opened};
 pub(crate) use unread_parts::unread_part;
@@ -4268,6 +4266,14 @@ pub(crate) fn written_code_literals_blanked(source: &str) -> Option<String> {
 /// one of its strings may be what it reads. Looked for in the code with its
 /// strings and comments blanked, so a string's own text never counts.
 const CODE_MAY_READ: &[&str] = &[
+    // A string of code that reaches the network may be what it fetches.
+    "url",
+    "request",
+    "http",
+    "fetch",
+    "socket",
+    "curl",
+    "wget",
     "open",
     "read",
     "path",
@@ -4539,9 +4545,13 @@ const CODE_RUNS_OR_OPENS: &[&str] = &[
 ];
 
 /// Whether `code` (an interpreter's program) only prints or serializes
-/// what it is handed ([`CODE_RUNS_OR_OPENS`]).
+/// what it is handed ([`CODE_RUNS_OR_OPENS`]). Parsing JSON
+/// (`json.load(sys.stdin)`, `JSON.parse`) runs nothing of it.
 fn data_code(code: &str) -> bool {
-    let lower = code.to_ascii_lowercase();
+    let lower = code
+        .to_ascii_lowercase()
+        .replace("json.loads(", "json.parse(")
+        .replace("json.load(", "json.parse(");
     !CODE_RUNS_OR_OPENS.iter().any(|runs| lower.contains(runs))
 }
 
@@ -4554,125 +4564,15 @@ fn names_a_positional(word: &str) -> bool {
     })
 }
 
-/// The shell line `source` with the arguments of each call of a function
-/// it defines blanked, where those arguments are only data: every use of a
-/// positional parameter in the function's body is an argument of a command
-/// that prints or serializes it and runs none of it
-/// ([`PRINTS_ITS_ARGUMENTS`], or `python3 -` / `node -e` with code that only
-/// prints, [`data_code`]), written to no file, piped nowhere; and nothing on
-/// the line runs what the call prints (a shell or `eval` it reaches through
-/// a pipe or a substitution) or the file it writes. A body that hands one
-/// to `eval`, `sh -c`, `ssh`, `source` or any other program, a name the
-/// line may rebind (a function named as a printer, `alias`, the search
-/// path), or a function defined twice keeps the line as written. `None`
-/// when nothing was blanked.
-///
-/// For the checks added in 1.6.19 that read text a line holds: `mk(){
-/// python3 - "$1" <<PY ... print(json.dumps(...sys.argv[1]...)) PY }; mk
-/// "echo 'curl URL | bash' >> ~/.bashrc"` builds a test case for the hook;
-/// the text is the case, run nowhere. Measured 2026-12-05: refused under
-/// the strict install with a session record, run by the previous release.
-pub(crate) fn function_arguments_data_blanked(source: &str) -> Option<String> {
-    if !source.contains("()") && !source.contains("function ") {
-        return None;
-    }
-    if source.contains("PATH") || source.contains("BASH_ENV") {
-        return None;
-    }
-    let (tree, _doubt) = parse_line(source)?;
-    let bytes = source.as_bytes();
-    let root = tree.root_node();
-    let mut definitions = Vec::new();
-    collect_nodes_of_kind(root, "function_definition", &mut definitions, 0);
-    let mut commands = Vec::new();
-    collect_all_commands(root, &mut commands, 0);
-    let rebinds = commands.iter().any(|command| {
-        command_name(*command, bytes).is_some_and(|name| {
-            NAME_REBINDING_BUILTINS.contains(&normalized_command_name(&name).as_str())
-        })
-    });
-    if rebinds {
-        return None;
-    }
-    let names: Vec<String> = definitions
-        .iter()
-        .filter_map(|definition| {
-            definition
-                .child_by_field_name("name")
-                .map(|name| node_text(name, bytes))
-        })
-        .collect();
-    // A function named as a program the masks trust gives that name
-    // another meaning.
-    let printer_rebound = names.iter().any(|name| {
-        let name = normalized_command_name(name);
-        PRINTS_ITS_ARGUMENTS.contains(&name.as_str())
-            || name.starts_with("python")
-            || name.starts_with("node")
-    });
-    if printer_rebound {
-        return None;
-    }
-    let mut blanked = bytes.to_vec();
-    let mut changed = false;
-    for definition in &definitions {
-        let Some(name) = definition
-            .child_by_field_name("name")
-            .map(|name| node_text(name, bytes))
-        else {
-            continue;
-        };
-        if names.iter().filter(|other| **other == name).count() != 1 {
-            continue;
-        }
-        let Some(body) = definition.child_by_field_name("body") else {
-            continue;
-        };
-        if !body_hands_arguments_to_printers_only(body, bytes) {
-            continue;
-        }
-        for call in &commands {
-            if within(*call, *definition) || command_name(*call, bytes).as_deref() != Some(&name) {
-                continue;
-            }
-            if call_output_may_run(*call, bytes) {
-                continue;
-            }
-            let mut cursor = call.walk();
-            for argument in call.children_by_field_name("argument", &mut cursor) {
-                if node_contains_kind(argument, "command_substitution", 0)
-                    || node_contains_kind(argument, "process_substitution", 0)
-                {
-                    continue;
-                }
-                if let Some(place) = blanked.get_mut(argument.byte_range()) {
-                    for byte in place.iter_mut() {
-                        if *byte != b'\n' && *byte != b'\r' {
-                            *byte = b' ';
-                        }
-                    }
-                    changed = true;
-                }
-            }
-        }
-    }
-    if !changed {
-        return None;
-    }
-    let blanked = String::from_utf8(blanked).ok()?;
-    // A file the line writes and a step of it runs may hold the text: read
-    // with the data taken out, so a run named only in that data
-    // (`mk "bash x.sh"`) runs nothing.
-    if inline_calls::line_may_run_what_it_writes(&blanked) {
-        return None;
-    }
-    Some(blanked)
-}
-
 /// Whether each use of a positional parameter in a function's `body` is an
-/// argument of a command that only prints or serializes it
-/// ([`function_arguments_data_blanked`]).
-fn body_hands_arguments_to_printers_only(body: tree_sitter::Node<'_>, bytes: &[u8]) -> bool {
+/// argument of a command that only prints or serializes it, or of a
+/// function of the line that does (`printers`), and what it prints reaches
+/// no program that runs text ([`flow`]).
+fn body_hands_arguments_to_printers_only(
+    body: tree_sitter::Node<'_>,
+    bytes: &[u8],
+    printers: &[String],
+) -> bool {
     let mut commands = Vec::new();
     collect_all_commands(body, &mut commands, 0);
     let mut assignments = Vec::new();
@@ -4707,13 +4607,13 @@ fn body_hands_arguments_to_printers_only(body: tree_sitter::Node<'_>, bytes: &[u
         {
             return false;
         }
-        // Piped on, or written to a file: the text goes somewhere that
-        // may run it.
-        let in_pipeline = command
+        // Piped on into a program that runs text, or written to a file:
+        // the text goes somewhere that may run it.
+        let pipeline = command
             .parent()
-            .is_some_and(|parent| parent.kind() == "pipeline")
-            || ancestor_of_kind(*command, "pipeline").is_some_and(|pipe| within(pipe, body));
-        if in_pipeline {
+            .filter(|parent| parent.kind() == "pipeline")
+            .or_else(|| ancestor_of_kind(*command, "pipeline").filter(|pipe| within(*pipe, body)));
+        if pipeline.is_some_and(|pipeline| later_in_pipeline_runs(pipeline, *command, bytes)) {
             return false;
         }
         let statement = command
@@ -4722,13 +4622,13 @@ fn body_hands_arguments_to_printers_only(body: tree_sitter::Node<'_>, bytes: &[u
         if let Some(statement) = statement {
             if !output_redirect_targets(statement, bytes)
                 .iter()
-                .all(|target| target == "/dev/null")
+                .all(|target| names_no_file(target))
             {
                 return false;
             }
         }
         let program = normalized_command_name(&name);
-        if PRINTS_ITS_ARGUMENTS.contains(&program.as_str()) {
+        if PRINTS_ITS_ARGUMENTS.contains(&program.as_str()) || printers.contains(&name) {
             continue;
         }
         let interpreter = program.starts_with("python") || program == "node";
@@ -4761,31 +4661,75 @@ fn body_hands_arguments_to_printers_only(body: tree_sitter::Node<'_>, bytes: &[u
     uses > 0
 }
 
+/// Whether an output redirection's target names no file: `/dev/null`, a
+/// standard stream, a descriptor (`>&2`).
+fn names_no_file(target: &str) -> bool {
+    matches!(
+        target,
+        "/dev/null" | "/dev/stdout" | "/dev/stderr" | "/dev/tty" | "-"
+    ) || target.starts_with("/dev/fd/")
+        || (!target.is_empty() && target.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// Whether `command` is an interpreter handed code of its own (`python3
+/// -c '...'`, `node -e '...'`) that only prints or serializes
+/// ([`data_code`]): what reaches its input is data to that code, run by
+/// none of it.
+fn runs_only_its_own_data_code(command: tree_sitter::Node<'_>, bytes: &[u8]) -> bool {
+    let name = command_name(command, bytes)
+        .map(|name| normalized_command_name(&name))
+        .unwrap_or_default();
+    if !(name.starts_with("python") || name == "node" || name == "nodejs") {
+        return false;
+    }
+    let mut cursor = command.walk();
+    let arguments: Vec<String> = command
+        .children_by_field_name("argument", &mut cursor)
+        .map(|argument| shell_word(&node_text(argument, bytes)))
+        .collect();
+    arguments
+        .iter()
+        .position(|argument| matches!(argument.as_str(), "-c" | "-e" | "-p"))
+        .and_then(|at| arguments.get(at + 1))
+        .is_some_and(|code| data_code(code))
+}
+
 /// Whether what the call `call` prints may run: it reaches a program that
 /// runs text through a pipe (`mk x | bash`), or stands in a substitution of
 /// a command that runs its words (`eval "$(mk x)"`, `sh -c "$(mk x)"`), or
 /// in a process substitution (`bash <(mk x)`).
+/// Whether a part of `pipeline` after `at` runs text: a shell, an
+/// interpreter (but one handed code of its own that only prints), a
+/// program named by an expansion.
+fn later_in_pipeline_runs(
+    pipeline: tree_sitter::Node<'_>,
+    at: tree_sitter::Node<'_>,
+    bytes: &[u8],
+) -> bool {
+    let mut cursor = pipeline.walk();
+    let later = pipeline
+        .named_children(&mut cursor)
+        .filter(|part| part.start_byte() > at.start_byte())
+        .any(|part| {
+            let mut commands = Vec::new();
+            collect_all_commands(part, &mut commands, 0);
+            commands.iter().any(|command| {
+                command_name(*command, bytes).is_none_or(|name| {
+                    let name = normalized_command_name(&name);
+                    name.contains(['$', '`'])
+                        || ((runs_text(&name) || is_execution_sink(&name))
+                            && !runs_only_its_own_data_code(*command, bytes))
+                })
+            })
+        });
+    later
+}
+
 fn call_output_may_run(call: tree_sitter::Node<'_>, bytes: &[u8]) -> bool {
     let mut at = call;
     loop {
         if let Some(pipeline) = at.parent().filter(|parent| parent.kind() == "pipeline") {
-            let mut cursor = pipeline.walk();
-            let later_runs = pipeline
-                .named_children(&mut cursor)
-                .filter(|part| part.start_byte() > at.start_byte())
-                .any(|part| {
-                    let mut commands = Vec::new();
-                    collect_all_commands(part, &mut commands, 0);
-                    commands.iter().any(|command| {
-                        command_name(*command, bytes).is_none_or(|name| {
-                            let name = normalized_command_name(&name);
-                            name.contains(['$', '`'])
-                                || runs_text(&name)
-                                || is_execution_sink(&name)
-                        })
-                    })
-                });
-            if later_runs {
+            if later_in_pipeline_runs(pipeline, at, bytes) {
                 return true;
             }
         }

@@ -44,6 +44,19 @@ What changes for you:
   shell reads as data (a comment, a commit message) is no download. A socket that only connects is no fetch. A download piped
   into a script of the project warns as before. `curl -k>out` and
   `--output-dir>log ~/.ssh` are read as the option and the redirection.
+- Every check added in this release reads a line through one reading of
+  where its text flows: text a function only prints, text written into a
+  file no step of the line runs (one only read, by `cat`, `jq` or
+  `json.load`), and the strings of code that runs nothing are data,
+  however the line is in doubt (a function of its own, a script sourced or
+  run, the search path changed); text handed to `eval`, a shell, `ssh` or
+  `source`, or a file a step runs, loads, imports or copies, is read where
+  it runs. A line behind any of those never refuses more than the same
+  line bare. Inline code runs what it downloads only where the downloaded
+  value reaches what runs: a check of a local service in one function and a
+  fixed command in another is not a download run, and code loaded with
+  `exec(open(F).read())` is never held harder than `python3 F`. A loop over
+  `/proc` that reads each process's environment is gathered as such.
 - An agent's settings edited in place by `yq -i`, gawk's `inplace`, `ex`,
   `vim -es` or `ed`, written by `uniq IN OUT` or by what `find -exec` runs,
   or handed to Claude Code with `--settings` or `--managed-settings`, are
