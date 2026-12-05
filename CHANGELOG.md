@@ -3,7 +3,64 @@
 All notable changes to InnerWarden are documented here. This project
 follows semantic versioning.
 
-## Unreleased
+## 1.6.19 - 2026-12-05
+
+The guard reads what a line does with a secret, with an agent's settings
+and with what it downloads, before it runs. A private key or cloud
+credentials handed to any program, or read in a line that runs later, are a
+secret read. An agent's settings rewritten by any writer, or handed to
+Claude Code as a file, are refused when they take the guard's hook away. A
+git alias is read where it runs, the cloud metadata service under any
+spelling of its address, and what `eval` runs as a line. A download from a
+host the session did not name runs with a warning; downloading and running
+it is refused.
+
+What changes for you:
+
+- A private key or the account's cloud credentials handed as an operand to
+  any program, put on its standard input, named by a `file://` address, or
+  read in a line ssh runs from its settings, rsync's remote shell or PS4
+  under tracing, are a read of the file, decided as the read written out.
+  A program that only looks at the name or attributes (listing,
+  permissions, digests, moves, ssh's own key use) reads nothing.
+- A key used through an array of ssh options (`ssh "${K[@]}" host`), `cmp`
+  without `-l` or `-b`, and a `.env` loaded with `set -a` for the commands
+  after it to use are not reads of the file. A value printed after the
+  load, `env`, `printenv`, a network client or code on the line still is.
+  One read of a secret is charged once.
+- An agent's settings edited in place by `yq -i`, gawk's `inplace`, `ex`,
+  `vim -es` or `ed`, written by `uniq IN OUT` or by what `find -exec` runs,
+  or handed to Claude Code with `--settings` or `--managed-settings`, are
+  refused in both postures when they switch the hooks off or empty them, as
+  `sed -i` on the same file is.
+- A `!` git alias's line is read where it runs, however the line gives git
+  the setting (`-c`, `git config`, the `GIT_CONFIG_*` variables,
+  `--config-env`), and is decided as the line typed out.
+- The cloud metadata service is matched under every spelling of its address
+  (decimal, hex, octal, mixed parts, IPv6-mapped, GCP's short name, a
+  trailing dot). The credentials of EC2, GCP, ECS, EKS Pod Identity and
+  Alibaba's RAM role are in the high-certainty class, refused in both
+  postures.
+- Another process's environment read through `/proc` over many processes,
+  or searched for a secret, is refused in both postures. One process's
+  environment read whole, or a walk into `/proc/<pid>/root`, is a deny the
+  default posture runs with a warning.
+- With Claude Code, the hook reads the session record it is handed: the
+  person's prompts and the tool results. A download from a host neither of
+  them named runs with a warning in both postures; downloading and running
+  it is refused in both. A host the session named, a local or private host,
+  and other agents keep their verdicts.
+- What `eval` runs is read as a line, as `sh -c` is. A line handed through
+  more levels of shells than the guard reads, that fetches and runs code,
+  is refused in both postures.
+- Build tools' settings in the root's home (`gradle.properties`, an init
+  script) written by a file tool run with a warning in the default posture
+  and stay refused in strict. Settings that download and run code are
+  refused in both.
+- A line connected with `--strict` (it carries `--block-review`) refuses
+  every review but one: a review raised only because a download comes from
+  a host the session did not name runs with a warning, as in the default
+  posture. Downloading and running stays refused everywhere.
 
 The MCP proxy no longer refuses or breaks the ordinary work with a
 read-only catalogue server: list what it holds, ask by what it listed, read
@@ -52,15 +109,14 @@ before.
 MITRE ATLAS and ATT&CK are trademarks of The MITRE Corporation; InnerWarden
 is not affiliated with MITRE, NIST, OWASP or CoSAI.
 
-A secret the agent read from `.env` (or another secret file) no longer
-leaves through an MCP tool call in another spelling.
+A secret the agent read from `.env` (or another secret file) does not
+leave through an MCP tool call in another spelling.
 
 - Once the agent read a secret file, through its shell or through a tool
   the proxy relays, a later MCP call that carries one of the file's values
   is refused under `AG-SECRET-OUT`, in every mode that blocks: as written,
-  URL-encoded, in base64 (standard or url-safe, padded or not) or in hex.
-  Before, the connection string URL-encoded, the file in base64 and the
-  bare token passed `fetch_url`, `send_email` and `http_post`.
+  URL-encoded, in base64 (standard or url-safe, padded or not) or in hex,
+  through `fetch_url`, `send_email`, `http_post` or any other tool.
 - Only values that can be told from ordinary text are kept: under a name
   that says it is a secret (`TOKEN`, `PASSWORD`, `KEY`, `DSN`...), 8 bytes
   or more; under any other name, 16 bytes or more of mixed characters. A
@@ -74,16 +130,16 @@ leaves through an MCP tool call in another spelling.
 - `cat .e*` (a pattern the project folder matches to `.env`) and `source
   .env` or `. ./.env` are decided as `cat .env` is, in each posture.
 
-An agent's settings rewritten by a writer the guard did not count, or a
-settings file handed to Claude Code, no longer takes the guard's hook away.
-Each is refused in both postures, as `sed -i` on the same file already was.
+An agent's settings rewritten by any writer, or a settings file handed to
+Claude Code, cannot take the guard's hook away. Each is refused in both
+postures, as `sed -i` on the same file is.
 
 - An edit in place by `yq -i` (and `--inplace`, `--in-place`), by gawk's
   `inplace` library (`-i inplace`, `--include=inplace`, `@include
   "inplace"` in the program) and by a scripted editor (`ex`, `vi`, `vim`,
   `nvim`, `view`, `ed`) writes each file it names, its script's included.
-- `uniq IN OUT` writes `OUT`, and a `uniq` with an output operand is no
-  longer read as only showing text.
+- `uniq IN OUT` writes `OUT`; a `uniq` with an output operand is read as a
+  writer, not as only showing text.
 - What `find -exec` (and `-execdir`, `-ok`, `-okdir`) runs is read as a
   command, with each path the search may match in place of `{}`: `find
   /tmp/s.json -exec cp {} ~/.claude/settings.json \;` is that `cp`. Any
@@ -98,7 +154,7 @@ Each is refused in both postures, as `sed -i` on the same file already was.
   regular file, larger than 1 MiB, a path the shell builds, or a file the
   same line names again and may write first) is refused, with a message
   that says to write the file in a call of its own and hand its path as
-  written. Before, only the file's name was read.
+  written.
 
 ## 1.6.18 - 2026-12-02
 
