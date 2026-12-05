@@ -20,7 +20,10 @@ mod sql_text;
 mod ssh_client;
 mod unread_parts;
 
-pub(crate) use inline_calls::{line_or_its_code_may_run_a_written_file, InlineReading};
+pub(crate) use inline_calls::{
+    line_may_run_a_written_file, line_may_run_what_it_writes,
+    line_or_its_code_may_run_a_written_file, InlineReading,
+};
 pub(crate) use sql_runner::{ssh_remote_lines, ssh_remote_words_blanked};
 pub(crate) use ssh_client::{client_reading, private_key_opened};
 pub(crate) use unread_parts::unread_part;
@@ -4231,6 +4234,157 @@ pub(crate) fn heredoc_code_literals_blanked(source: &str) -> Option<String> {
 /// function blanks no body of the line itself.
 pub(crate) fn heredoc_code_emptied(source: &str) -> Option<String> {
     heredoc_bodies_replaced(source, true)
+}
+
+/// The line `source` with the text of the strings blanked in the code it
+/// hands an interpreter (`python3 -c '...'`), and in the body of each
+/// here-document that `cat` or `tee` writes into a file an interpreter of
+/// the same line then runs (`cat > items.py <<'EOF' ... EOF; python3
+/// items.py`), as [`heredoc_code_literals_blanked`] reads `python3 -
+/// <<'EOF'`: each byte a space and each line kept. Only code that calls
+/// nothing that may open, read, load or run ([`data_only_code`]), and only a
+/// body the shell hands over as written. `None` when nothing was blanked.
+///
+/// For the checks that ask what a line reads: a path in a string of a list
+/// the program only counts is no read. Code that opens a path keeps its
+/// strings, and what it does is read from the code itself as well.
+pub(crate) fn written_code_literals_blanked(source: &str) -> Option<String> {
+    let inline = inline_code_literals_blanked(source);
+    let line = inline.as_deref().unwrap_or(source);
+    written_heredoc_literals_blanked(line).or(inline)
+}
+
+/// What code calls when it may open, read, load or run anything: a path in
+/// one of its strings may be what it reads. Looked for in the code with its
+/// strings and comments blanked, so a string's own text never counts.
+const CODE_MAY_READ: &[&str] = &[
+    "open",
+    "read",
+    "path",
+    "file",
+    "load",
+    "fs.",
+    "io.",
+    "cat",
+    "subprocess",
+    "system",
+    "popen",
+    "exec",
+    "eval",
+    "spawn",
+    "import(",
+    "__import__",
+    "importlib",
+    "getattr",
+    "require",
+    "slurp",
+    "glob",
+    "environ",
+    "listdir",
+    "scandir",
+    "walk",
+    "shutil",
+    "mmap",
+    "os.",
+    "sys.",
+    "compile",
+    "ctypes",
+    "`",
+    "qx",
+    "<",
+    "-e",
+];
+
+/// Code whose strings are blanked by [`written_code_literals_blanked`]: the
+/// code with its strings blanked, when it calls nothing that may read a
+/// path one of them names ([`CODE_MAY_READ`]).
+fn data_only_code(lang: inline_calls::Lang, code: &str) -> Option<String> {
+    let blanked = inline_calls::literals_blanked(lang, code)?;
+    let lower = blanked.to_ascii_lowercase();
+    (!CODE_MAY_READ.iter().any(|reads| lower.contains(reads))).then_some(blanked)
+}
+
+/// The line `source` with the text of the strings of the code it hands an
+/// interpreter in an argument (`python3 -c '...'`) blanked, where the code
+/// reads nothing ([`data_only_code`]). `None` when nothing was blanked.
+fn inline_code_literals_blanked(source: &str) -> Option<String> {
+    let mut out = source.to_owned();
+    let mut changed = false;
+    for (language, code, _) in inline_code_pieces(source) {
+        let Some(lang) = inline_calls::Lang::of(&language) else {
+            continue;
+        };
+        let Some(blanked) = data_only_code(lang, &code) else {
+            continue;
+        };
+        if blanked != code && out.matches(code.as_str()).count() == 1 {
+            out = out.replacen(code.as_str(), &blanked, 1);
+            changed = true;
+        }
+    }
+    changed.then_some(out)
+}
+
+/// The here-document half of [`written_code_literals_blanked`].
+fn written_heredoc_literals_blanked(source: &str) -> Option<String> {
+    if !source.contains("<<") {
+        return None;
+    }
+    let (tree, _doubt) = parse_line(source)?;
+    let bytes = source.as_bytes();
+    let mut bodies = Vec::new();
+    collect_nodes_of_kind(tree.root_node(), "heredoc_body", &mut bodies, 0);
+    let mut blanked = bytes.to_vec();
+    let mut changed = false;
+    for body in bodies {
+        let Some(owner) = heredoc_owner(body) else {
+            continue;
+        };
+        let Some(name) = command_name(owner, bytes) else {
+            continue;
+        };
+        let name = basename(&name).to_ascii_lowercase();
+        if name != "cat" && name != "tee" {
+            continue;
+        }
+        let mut targets = tee_output_targets(owner, bytes);
+        if let Some(redirected) = ancestor_of_kind(owner, "redirected_statement") {
+            targets.extend(output_redirect_targets(redirected, bytes));
+        }
+        let Some(lang) =
+            targets.iter().find_map(
+                |target| match inline_calls::runner_of_file(source, target) {
+                    Some(inline_calls::Runner::Code(lang)) => Some(lang),
+                    _ => None,
+                },
+            )
+        else {
+            continue;
+        };
+        let written = node_text(body, bytes);
+        let quoted = body
+            .parent()
+            .and_then(|redirect| first_descendant_of_kind(redirect, "heredoc_start", 0))
+            .is_some_and(|start| node_text(start, bytes).contains(['\'', '"', '\\']));
+        if !quoted && written.contains(['$', '`', '\\']) {
+            continue;
+        }
+        let Some(code) = data_only_code(lang, &written) else {
+            continue;
+        };
+        let Some(place) = blanked.get_mut(body.byte_range()) else {
+            continue;
+        };
+        if code == written || place.len() != code.len() {
+            continue;
+        }
+        place.copy_from_slice(code.as_bytes());
+        changed = true;
+    }
+    if !changed {
+        return None;
+    }
+    String::from_utf8(blanked).ok()
 }
 
 /// [`heredoc_code_literals_blanked`] of the line's own here-documents, or

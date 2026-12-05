@@ -24,10 +24,18 @@ What changes for you:
   A program that only looks at the name or attributes (listing,
   permissions, digests, moves, ssh's own key use) reads nothing.
 - A key used through an array of ssh options (`ssh "${K[@]}" host`), `cmp`
-  without `-l` or `-b`, and a `.env` loaded with `set -a` for the commands
-  after it to use are not reads of the file. A value printed after the
-  load, `env`, `printenv`, a network client or code on the line still is.
-  One read of a secret is charged once.
+  without `-l` or `-b`, and a `.env` loaded for the commands after it to
+  use (with every variable exported, or named by the command that uses it,
+  a here-document's code handed the value included) are not reads of the
+  file. A value printed after the load, `env`, `printenv`, a network
+  client, or code that reads the environment, runs a program or prints
+  what it was handed still is. One read of a secret is charged once.
+- The strings of code that opens and runs nothing, and text a line only
+  writes to a file, are data: a list of example paths a script only
+  counts reads no other process's environment, and a URL in such text is
+  no download. A socket that only connects is no fetch. A download piped
+  into a script of the project warns as before. `curl -k>out` and
+  `--output-dir>log ~/.ssh` are read as the option and the redirection.
 - An agent's settings edited in place by `yq -i`, gawk's `inplace`, `ex`,
   `vim -es` or `ed`, written by `uniq IN OUT` or by what `find -exec` runs,
   or handed to Claude Code with `--settings` or `--managed-settings`, are

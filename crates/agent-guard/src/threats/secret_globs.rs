@@ -54,15 +54,20 @@ fn collect(line: &str, cwd: Option<&str>, home: Option<&str>, depth: u8, out: &m
     }
 }
 
-/// Whether command `at` of `read` loads a file with every variable it sets
-/// exported (`set -a` before it on the line) only for the commands after it
-/// to use: `set -a && . ./.env && set +a && docker compose exec db psql -U
-/// "$POSTGRES_USER"` hands the values to the programs that need them, as a
-/// service's own start does, and shows them to nobody. The previous release
-/// ran it in both postures; reading it as `cat ./.env` refused it in the
-/// strict posture inside ssh (measured 2026-12-04). A later command that
-/// shows or sends the values ([`shows_values`]) keeps the load a read, as
-/// does a load with no `set -a` before it.
+/// Whether command `at` of `read` loads a file only for the commands after
+/// it to use: `set -a && . ./.env && set +a && docker compose exec db psql
+/// -U "$POSTGRES_USER"` hands the values to the programs that need them, as
+/// a service's own start does, and shows them to nobody. The previous
+/// release ran it in both postures; reading it as `cat ./.env` refused it in
+/// the strict posture inside ssh (measured 2026-12-04). With every variable
+/// exported (`set -a` before it) any command after it may use them; without,
+/// a command after it uses one by naming it (`. ./.env; psql "$DB_URL"`).
+/// A here-document handed a value (`python3 - "$TOKEN" <<'EOF'`) uses it too,
+/// unless its code shows it ([`code_shows_values`]). Measured 2026-12-05:
+/// such a line over ssh, the value sent as an API's header, was refused
+/// under the strict install. A later command that shows or sends the values
+/// ([`shows_values`]), or writes a file, keeps the load a read, as does a
+/// load nothing after it uses.
 fn loaded_for_use(read: &crate::shell_words::Line, at: usize) -> bool {
     let commands = &read.commands;
     let Some(program) = commands[at]
@@ -87,6 +92,13 @@ fn loaded_for_use(read: &crate::shell_words::Line, at: usize) -> bool {
             ["set", "-a", ..] | ["set", "-o", "allexport", ..]
         )
     });
+    // The names the line sets itself (`PW="$(openssl rand ...)"`): printing
+    // one of them shows nothing the file held.
+    let set_here: Vec<&str> = commands
+        .iter()
+        .flat_map(|command| command.words.iter().take_while(|word| is_assignment(word)))
+        .filter_map(|word| word.text.split_once('=').map(|(name, _)| name))
+        .collect();
     // A load no command after it uses (only `set +a` follows) hands the
     // values to nothing: it stays what it was read as.
     let used = commands[at + 1..].iter().any(|command| {
@@ -95,30 +107,29 @@ fn loaded_for_use(read: &crate::shell_words::Line, at: usize) -> bool {
             .iter()
             .map(|word| word.text.as_str())
             .collect();
-        !matches!(
+        if matches!(
             texts.as_slice(),
             ["set", "+a"] | ["set", "+o", "allexport"] | []
-        )
+        ) {
+            return false;
+        }
+        exports_all
+            || command
+                .words
+                .iter()
+                .any(|word| names_a_variable(&word.text, &set_here))
     });
-    if !exports_all || !used {
+    if !used {
         return false;
     }
-    // The names the line sets itself (`PW="$(openssl rand ...)"`): printing
-    // one of them shows nothing the file held.
-    let set_here: Vec<&str> = commands
-        .iter()
-        .flat_map(|command| command.words.iter().take_while(|word| is_assignment(word)))
-        .filter_map(|word| word.text.split_once('=').map(|(name, _)| name))
-        .collect();
-    !commands[at + 1..]
-        .iter()
-        .any(|command| command.writes_file || shows_values(&command.words, &set_here, 0))
-        && !read.nested.iter().any(|nested| {
-            read_line(nested)
-                .commands
-                .iter()
-                .any(|command| shows_values(&command.words, &set_here, 1))
-        })
+    !commands[at + 1..].iter().any(|command| {
+        command.writes_file || shows_values(&command.words, &command.inputs, &set_here, 0)
+    }) && !read.nested.iter().any(|nested| {
+        read_line(nested)
+            .commands
+            .iter()
+            .any(|command| shows_values(&command.words, &command.inputs, &set_here, 1))
+    })
 }
 
 /// Programs that print or send what they are handed, or every variable.
@@ -153,8 +164,9 @@ const INLINE_CODE: &[&str] = &[
 /// "..."` behind `docker compose exec`), show or send the values a load
 /// exported: a printer or a network client anywhere in its words, `set`
 /// alone, `export`, `declare` or `typeset` with nothing or `-p`, an
-/// interpreter handed code on the line.
-fn shows_values(words: &[Word], set_here: &[&str], depth: u8) -> bool {
+/// interpreter handed code that shows them ([`code_shows_values`]), or code
+/// the line does not show (a file on its input, a word it expands).
+fn shows_values(words: &[Word], inputs: &[String], set_here: &[&str], depth: u8) -> bool {
     for (at, word) in words.iter().enumerate() {
         let name = word.text.rsplit('/').next().unwrap_or("");
         let next = words.get(at + 1).map(|word| word.text.as_str());
@@ -184,26 +196,86 @@ fn shows_values(words: &[Word], set_here: &[&str], depth: u8) -> bool {
             if matches!(name, "awk" | "gawk" | "jq") {
                 return true;
             }
-            if words[at + 1..].iter().any(|word| {
-                matches!(
-                    word.text.as_str(),
-                    "-c" | "-e" | "-r" | "-E" | "--eval" | "-p" | "-"
-                )
-            }) || words.len() == at + 1
-            {
+            let rest = &words[at + 1..];
+            if rest.iter().any(|word| word.text == "-p") {
                 return true;
+            }
+            let flag = rest.iter().position(|word| {
+                matches!(word.text.as_str(), "-c" | "-e" | "-r" | "-E" | "--eval")
+            });
+            if let Some(flag) = flag {
+                // The code is the word after the flag, as the line shows it.
+                match rest.get(flag + 1) {
+                    Some(code) if !code.has(Mark::Expansion) && !code_shows_values(&code.text) => {}
+                    _ => return true,
+                }
+            } else if rest.iter().any(|word| word.text == "-") || rest.is_empty() {
+                // The code on its input: a here-document the line shows.
+                if inputs.is_empty() || inputs.iter().any(|code| code_shows_values(code)) {
+                    return true;
+                }
             }
         }
         if depth < MAX_DEPTH && word.text.contains(char::is_whitespace) {
             let inner = read_line(&word.text);
             if inner.commands.iter().any(|command| {
-                command.writes_file || shows_values(&command.words, set_here, depth + 1)
+                command.writes_file
+                    || shows_values(&command.words, &command.inputs, set_here, depth + 1)
             }) {
                 return true;
             }
         }
     }
     false
+}
+
+/// What code does that may show the values a load exported: read the
+/// environment whole or by name, run another program (which may print it),
+/// or print, write or log what it was handed (`print(sys.argv[1])`).
+const CODE_SHOWS: &[&str] = &[
+    "environ",
+    "getenv",
+    "process.env",
+    "env[",
+    "%env",
+    "$env",
+    "env.fetch",
+    "env.to_h",
+    "printenv",
+    "os.system",
+    "subprocess",
+    "popen",
+    "spawn",
+    "child_process",
+    "exec",
+    "system(",
+    "`",
+    "qx",
+    "eval",
+    "pty",
+    "pprint",
+    "var_dump",
+    "dumper",
+    "print_r",
+];
+
+/// Whether code handed on the line may show the values a load exported
+/// ([`CODE_SHOWS`]), or prints, writes or logs the arguments it was handed
+/// in the same statement.
+fn code_shows_values(code: &str) -> bool {
+    let lower = code.to_ascii_lowercase();
+    if CODE_SHOWS.iter().any(|shows| lower.contains(shows)) {
+        return true;
+    }
+    static PRINTS_ARGV: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    PRINTS_ARGV
+        .get_or_init(|| {
+            regex::Regex::new(
+                r"\b(?:print|printf|puts|say|echo|write|writelines|log|warn|error|info|debug)\b[^\n;]*argv",
+            )
+            .expect("prints argv pattern")
+        })
+        .is_match(&lower)
 }
 
 /// Whether a word is an assignment before the program (`A=1 cmd`).
@@ -368,11 +440,28 @@ mod tests {
             "set -a && . ./.env && set +a && docker compose exec db psql -U \"$U\"",
             "set -o allexport; source .env; set +o allexport; make deploy",
             "set -a; . .env; set +a; P=\"$(openssl rand -hex 8)\"; app --pw \"$P\"; echo \"$P\"",
+            // No `set -a`: a command after the load that names a value uses
+            // it (decided 2026-12-05: with or without `set -a`).
+            ". ./.env && docker compose exec db psql -U \"$U\"",
+            "source /srv/app/.env && python3 scripts/check.py --token \"$T\"",
+            // A here-document handed the value, whose code shows nothing.
+            "set -a; . /opt/s/.env; set +a; python3 - \"$T\" <<'EOF'\nimport sys, urllib.request\nr = urllib.request.Request('https://api.example.net/v1', headers={'Authorization': 'Bearer ' + sys.argv[1]})\nprint(urllib.request.urlopen(r).status)\nEOF",
+            ". /opt/s/.env; python3 - \"$T\" <<'EOF'\nimport sys, json, urllib.request\nbody = json.dumps({'key': sys.argv[1]}).encode()\nprint(urllib.request.urlopen('https://api.example.net/v1', body).status)\nEOF",
+            "set -a; . ./.env; set +a; python3 -c 'import sys, hmac; h = hmac.new(sys.argv[1].encode()); print(h.hexdigest())' \"$T\"",
         ] {
             assert_eq!(unwritten_reads(line, None, None), None, "{line}");
         }
         for line in [
-            ". ./.env && docker compose exec db psql -U \"$U\"",
+            // Loaded and nothing after it names a value: no use seen.
+            ". ./.env && ./deploy.sh",
+            // Code that shows the values, or that the line does not show.
+            "set -a; . ./.env; set +a; python3 - \"$T\" <<'EOF'\nimport sys\nprint(sys.argv[1])\nEOF",
+            "set -a; . ./.env; set +a; python3 - \"$T\" <<'EOF'\nimport sys\nopen('o', 'w').write(sys.argv[1])\nEOF",
+            "set -a; . ./.env; set +a; python3 - <<'EOF'\nimport subprocess\nsubprocess.run(['env'])\nEOF",
+            "set -a; . ./.env; set +a; python3 -c \"import os; print(os.getenv('T'))\"",
+            ". ./.env; python3 - \"$T\" < /tmp/s.py",
+            "set -a; . ./.env; set +a; python3 -c \"$CODE\" \"$T\"",
+            "set -a; . ./.env; set +a; node -p 'process.argv[1]' \"$T\"",
             "set -a && . ./.env && set +a && echo \"$U\"",
             "set -a && . ./.env && set +a && env",
             "set -a && . ./.env && set +a && export -p",

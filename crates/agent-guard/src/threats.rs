@@ -13713,6 +13713,9 @@ pub fn check_curl_options_file(scan: &str, raw: &str) -> Option<(&'static str, u
 /// put it in front of a person, not to refuse it outright. Combined with any
 /// other signal it reaches `deny` on its own arithmetic.
 pub fn check_tls_verification_disabled(content: &str) -> Option<(&'static str, u32)> {
+    // `curl -k>out URL` is `-k` and a redirection, as bash reads it.
+    let unglued = redirects_unglued(content);
+    let content = unglued.as_ref();
     if !mentions_any(
         content,
         &[
@@ -27922,6 +27925,84 @@ fn redirect_targets(words: &[String]) -> Vec<String> {
     targets
 }
 
+/// `content` with a space put before each redirection glued to the word in
+/// front of it, outside quotes: bash reads `curl -k>out`, `-k<in` and
+/// `--output-dir>log ~/.ssh` as the option and a redirection, while a rule
+/// reading words reads one word. A word of digits alone (`2>err`), a
+/// descriptor named in braces (`{fd}>x`) and a process substitution
+/// (`<(..)`, `>(..)`) are left as they are. Measured 2026-12-05: thirteen
+/// such spellings passed the rules of `-k` and of `--output-dir ~/.ssh`.
+pub(crate) fn redirects_unglued(content: &str) -> std::borrow::Cow<'_, str> {
+    if !content.contains(['<', '>']) {
+        return std::borrow::Cow::Borrowed(content);
+    }
+    let chars: Vec<char> = content.chars().collect();
+    let mut out = String::with_capacity(content.len() + 8);
+    let mut word = String::new();
+    let (mut single, mut double, mut escaped) = (false, false, false);
+    let mut changed = false;
+    for (at, &c) in chars.iter().enumerate() {
+        if escaped {
+            escaped = false;
+            out.push(c);
+            word.push(c);
+            continue;
+        }
+        if single {
+            single = c != '\'';
+            out.push(c);
+            word.push(c);
+            continue;
+        }
+        if c == '\\' {
+            escaped = true;
+            out.push(c);
+            word.push(c);
+            continue;
+        }
+        if double {
+            double = c != '"';
+            out.push(c);
+            word.push(c);
+            continue;
+        }
+        let next = chars.get(at + 1).copied();
+        let redirect_here = matches!(c, '<' | '>') || (c == '&' && next == Some('>'));
+        if redirect_here {
+            let glued = !word.is_empty()
+                && !word.chars().all(|w| w.is_ascii_digit())
+                && !(word.starts_with('{') && word.ends_with('}'))
+                && !word.ends_with('$')
+                && !(matches!(c, '<' | '>') && next == Some('('));
+            if glued {
+                out.push(' ');
+                changed = true;
+            }
+            word.clear();
+            out.push(c);
+            continue;
+        }
+        match c {
+            '\'' => {
+                single = true;
+                word.push(c);
+            }
+            '"' => {
+                double = true;
+                word.push(c);
+            }
+            ' ' | '\t' | '\n' | ';' | '|' | '&' | '(' | ')' => word.clear(),
+            _ => word.push(c),
+        }
+        out.push(c);
+    }
+    if changed {
+        std::borrow::Cow::Owned(out)
+    } else {
+        std::borrow::Cow::Borrowed(content)
+    }
+}
+
 fn remote_basename(word: &str) -> Option<String> {
     let lower = word.to_ascii_lowercase();
     if !lower.starts_with("http://") && !lower.starts_with("https://") {
@@ -27947,7 +28028,11 @@ fn download_output_targets(words: &[String]) -> Vec<String> {
     }
     let mut targets = redirect_targets(&words[command_index + 1..]);
     let redirected = targets.len();
-    let args = &words[command_index + 1..];
+    // The program's own arguments: bash takes the redirections out before
+    // it hands them over, so `--output-dir >log ~/.ssh` gives the option
+    // `~/.ssh`.
+    let (args_owned, _) = without_redirections(&words[command_index + 1..]);
+    let args = args_owned.as_slice();
     let mut index = 0usize;
     let mut remote_name = false;
     // The folder curl's `--output-dir` (wget's `-P`, `--directory-prefix`)

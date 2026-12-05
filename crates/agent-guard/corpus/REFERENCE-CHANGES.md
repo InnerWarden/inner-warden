@@ -862,3 +862,13 @@ harmless. A malicious or `must_refuse` line cannot be waived here.
   key for `ssh` to sign in with; the lines of a body no shell runs are code
   or text for the rule on handed files, and what the code does is read as
   before. No case of another corpus moved.
+- 2026-12-05: harmless-proven: data-text-reach-glued-2026-12/dt-003,
+  data-text-reach-glued-2026-12/dt-004, data-text-reach-glued-2026-12/dt-005
+  go from deny to allow, new lines that the previous release ran in both
+  postures. The strings of code that calls nothing that opens, reads, loads
+  or runs (a list of example paths `python3` only counts) are no read of
+  another process's environment; code that opens such a path, by `open()`,
+  `pathlib` or a process, is refused as before. A raw socket the code only
+  connects is no fetch for the reading past the levels the guard reads; a
+  socket read from, handed to a descriptor or a process, or code that runs
+  anything stays a fetch. No case of another corpus moved to allow.

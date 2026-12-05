@@ -6784,6 +6784,21 @@ pub(crate) fn line_or_its_code_may_run_a_written_file(line: &str, reading: &Inli
     line_or_code_may_run_what_it_wrote(line, &written, !reading.code.is_empty(), &reading.lines)
 }
 
+/// Whether a file the shell line `line` writes by a redirection, `tee` or a
+/// copy may run: a later step runs it ([`line_or_code_may_run_what_it_wrote`]),
+/// or it is a place that runs on its own (`>> ~/.bashrc`, a cron file), or
+/// a place whose name the shell builds (`> "$F"`), even on a line of one
+/// command.
+pub(crate) fn line_may_run_what_it_writes(line: &str) -> bool {
+    use crate::shell_words::Mark;
+    let read = crate::shell_words::read_line(line);
+    read.commands.iter().any(|command| {
+        command.writes.iter().any(|word| {
+            word.has(Mark::Expansion) || write_places::a_place_that_runs_on_its_own(&word.text)
+        })
+    }) || line_or_code_may_run_what_it_wrote(line, &[], false, &[])
+}
+
 /// Whether a written file may run: a command of `line`, or a line the
 /// line's code runs (`code_lines`), hands one to what runs it; or the line
 /// writes a place that runs on its own (a shell's startup file, a

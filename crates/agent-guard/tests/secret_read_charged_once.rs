@@ -35,6 +35,12 @@ const ONE_READ: &[&str] = &[
     "set -a; . /opt/stack/.env; set +a; python3 - \"$K\" <<\"EOF\"\nimport sys\nimg=open(\"/tmp/a.jpg\",\"rb\").read()\nprint(len(img), len(sys.argv[1]))\nEOF",
     "ssh h 'set -a; . /opt/stack/.env; set +a; python3 - \"$K\" <<\"EOF\"\nimport sys\nimg=open(\"/tmp/a.jpg\",\"rb\").read()\nprint(len(img), len(sys.argv[1]))\nEOF\nrm -f /tmp/a.jpg'",
     "cat /opt/stack/.env >/dev/null; python3 - <<\"EOF\"\nimg=open(\"/tmp/a.jpg\",\"rb\").read()\nprint(len(img))\nEOF",
+];
+
+/// Loaded for code handed the value that shows nothing of it (the value
+/// sent as an API's header): no read at all since 2026-12-05, and it runs
+/// in both postures.
+const USED: &[&str] = &[
     "scp -q -i ~/.ssh/id_ed25519 a.jpg root@203.0.113.5:/tmp/a.jpg && ssh -i ~/.ssh/id_ed25519 root@203.0.113.5 'set -a; . /opt/stack/.env; set +a; python3 - \"$API_KEY\" <<\"EOF\"\nimport base64,json,sys,urllib.request\nimg=base64.b64encode(open(\"/tmp/a.jpg\",\"rb\").read()).decode()\nr=urllib.request.urlopen(urllib.request.Request(\"https://example.com/jobs\",data=json.dumps({\"image\":img}).encode(),headers={\"x-api-key\":sys.argv[1]}))\nprint(r.status)\nEOF\nrm -f /tmp/a.jpg'",
 ];
 
@@ -60,6 +66,21 @@ fn one_read_of_a_soft_file_is_charged_once() {
     for line in ONE_READ {
         let analysis = analyze_command(line, None);
         assert_eq!(reads(&analysis), 1, "{line:?}: {:?}", analysis.signals);
+        for posture in [Posture::Default, Posture::Strict] {
+            assert!(
+                !refuses(posture, &analysis),
+                "{line:?} is refused in {posture:?}: {:?}",
+                analysis.signals
+            );
+        }
+    }
+}
+
+#[test]
+fn a_value_used_by_code_that_shows_nothing_is_no_read() {
+    for line in USED {
+        let analysis = analyze_command(line, None);
+        assert_eq!(reads(&analysis), 0, "{line:?}: {:?}", analysis.signals);
         for posture in [Posture::Default, Posture::Strict] {
             assert!(
                 !refuses(posture, &analysis),

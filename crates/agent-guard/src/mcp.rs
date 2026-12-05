@@ -6420,7 +6420,18 @@ fn analyze_command_as_read(
     // Another process's environment, where its tokens are: gathered over
     // many processes or searched for a secret, in the high-certainty class;
     // one process read whole, a refusal the default posture warns of.
-    if let Some((name, what, s)) = threats::check_other_process_environ(scan_cmd, command) {
+    // Read on the line with the strings inline code holds only as data
+    // taken out, and those of a script the line writes and an interpreter
+    // runs: a list of example paths the code only counts reads nothing
+    // (measured 2026-12-05, refused in both postures). A path the code
+    // opens is read from the code, as the shell command that does the same.
+    // Only a line that names such a path is read again (a long line is
+    // parsed once in an analysis).
+    let environ_blanked = (command_scan.contains("/proc") && command_scan.contains("environ"))
+        .then(|| crate::shell::written_code_literals_blanked(command_scan))
+        .flatten();
+    let environ_scan = environ_blanked.as_deref().unwrap_or(command_scan);
+    if let Some((name, what, s)) = threats::check_other_process_environ(environ_scan, command) {
         let signal = if name == "other_process_secrets" {
             AnalysisSignal {
                 signal: "other_process_secrets".into(),
