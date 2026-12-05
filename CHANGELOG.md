@@ -162,6 +162,21 @@ postures, as `sed -i` on the same file is.
   that says to write the file in a call of its own and hand its path as
   written.
 
+The dashboard is one for Community and Pro: the kit carries the screens
+both share, and Pro composes its screens on top.
+
+- Protection follows the host's verdict when the host sends one, so
+  Overview and Protection give the same counts, the same "need you" and the
+  same "Your step". A control that is not on reads "Turn it on" with its
+  command. A control that watches by choice offers the block step. A step
+  names only stages that apply to its control. Hosts that send no verdict
+  keep the reading they had.
+- An exception's undo is a sentence, and an exception list the host did not
+  send is not shown as empty.
+- Screens past the first view load when they open, and the bundle has two
+  size ceilings held by a test: what loads before the first screen, and the
+  whole bundle.
+
 ## 1.6.18 - 2026-12-02
 
 No answer of the hook leaves an agent waiting for a person. A review outside
