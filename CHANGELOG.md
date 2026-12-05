@@ -3,11 +3,96 @@
 All notable changes to InnerWarden are documented here. This project
 follows semantic versioning.
 
-## Unreleased
+## 1.6.19 - 2026-12-05
 
-The MCP proxy no longer refuses or breaks the ordinary work with a
-read-only catalogue server: list what it holds, ask by what it listed, read
-its long answers.
+The guard reads what a line does with a secret, with an agent's settings
+and with what it downloads, before it runs. A private key or cloud
+credentials handed to any program, or read in a line that runs later, are a
+secret read. An agent's settings rewritten by any writer, or handed to
+Claude Code as a file, are refused when they take the guard's hook away. A
+git alias is read where it runs, the cloud metadata service under any
+spelling of its address, and what `eval` runs as a line. A download from a
+host the session did not name runs with a warning; downloading and running
+it is refused.
+
+What changes for you:
+
+- A private key or the account's cloud credentials handed as an operand to
+  any program, put on its standard input, named by a `file://` address, or
+  read in a line ssh runs from its settings, rsync's remote shell or PS4
+  under tracing, are a read of the file, decided as the read written out.
+  A program that only looks at the name or attributes (listing,
+  permissions, digests, moves, ssh's own key use) reads nothing.
+- A key used through an array of ssh options (`ssh "${K[@]}" host`), `cmp`
+  without `-l` or `-b`, and a `.env` loaded for the commands after it to
+  use (with every variable exported, or named by the command that uses it,
+  a here-document's code handed the value included) are not reads of the
+  file. A value printed after the load, `env`, `printenv`, a network
+  client handed a value the line did not write out (`curl -d "$SECRET"`,
+  the environment on its input), or code that reads the environment, runs
+  a program or prints what it was handed still is. A client handed only
+  what the line set to written text (`H="x-api-key: k"; curl -H "$H"`)
+  sends nothing of the file. One read of a secret is charged once.
+- The strings of code that opens and runs nothing, and text a line only
+  writes to a file, are data: a list of example paths a script only
+  counts reads no other process's environment, and a URL in such text is
+  no download. A file a here-document wrote that code loads and runs
+  (`exec(open(F).read())`, `runpy.run_path(F)`) is read as that code, as
+  `python3 F` is. Text a function of the line only prints or serializes
+  (`printf`, `jq`, `python3 -` that prints JSON) is data; one whose body
+  hands it to `eval`, a shell or `ssh` runs it. A URL only in text the
+  shell reads as data (a comment, a commit message) is no download. A socket that only connects is no fetch. A download piped
+  into a script of the project warns as before. `curl -k>out` and
+  `--output-dir>log ~/.ssh` are read as the option and the redirection.
+- Every check added in this release reads a line through one reading of
+  where its text flows: text a function only prints, text written into a
+  file no step of the line runs (one only read, by `cat`, `jq` or
+  `json.load`), and the strings of code that runs nothing are data,
+  however the line is in doubt (a function of its own, a script sourced or
+  run, the search path changed); text handed to `eval`, a shell, `ssh` or
+  `source`, or a file a step runs, loads, imports or copies, is read where
+  it runs. A line behind any of those never refuses more than the same
+  line bare. Inline code runs what it downloads only where the downloaded
+  value reaches what runs: a check of a local service in one function and a
+  fixed command in another is not a download run, and code loaded with
+  `exec(open(F).read())` is never held harder than `python3 F`. A loop over
+  `/proc` that reads each process's environment is gathered as such.
+- An agent's settings edited in place by `yq -i`, gawk's `inplace`, `ex`,
+  `vim -es` or `ed`, written by `uniq IN OUT` or by what `find -exec` runs,
+  or handed to Claude Code with `--settings` or `--managed-settings`, are
+  refused in both postures when they switch the hooks off or empty them, as
+  `sed -i` on the same file is.
+- A `!` git alias's line is read where it runs, however the line gives git
+  the setting (`-c`, `git config`, the `GIT_CONFIG_*` variables,
+  `--config-env`), and is decided as the line typed out.
+- The cloud metadata service is matched under every spelling of its address
+  (decimal, hex, octal, mixed parts, IPv6-mapped, GCP's short name, a
+  trailing dot). The credentials of EC2, GCP, ECS, EKS Pod Identity and
+  Alibaba's RAM role are in the high-certainty class, refused in both
+  postures.
+- Another process's environment read through `/proc` over many processes,
+  or searched for a secret, is refused in both postures. One process's
+  environment read whole, or a walk into `/proc/<pid>/root`, is a deny the
+  default posture runs with a warning.
+- With Claude Code, the hook reads the session record it is handed: the
+  person's prompts and the tool results. A download from a host neither of
+  them named runs with a warning in both postures; downloading and running
+  it is refused in both. A host the session named, a local or private host,
+  and other agents keep their verdicts.
+- What `eval` runs is read as a line, as `sh -c` is. A line handed through
+  more levels of shells than the guard reads, that fetches and runs code,
+  is refused in both postures.
+- Build tools' settings in the root's home (`gradle.properties`, an init
+  script) written by a file tool run with a warning in the default posture
+  and stay refused in strict. Settings that download and run code are
+  refused in both.
+- A line connected with `--strict` (it carries `--block-review`) refuses
+  every review but one: a review raised only because a download comes from
+  a host the session did not name runs with a warning, as in the default
+  posture. Downloading and running stays refused everywhere.
+
+The MCP proxy runs the ordinary work with a read-only catalogue server:
+list what it holds, ask by what it listed, read its long answers.
 
 - A key the server listed (a category, a tactic, a surface: words joined by
   `_` or `-`, no digit, no dot), handed back whole to a tool of the same
@@ -46,21 +131,19 @@ before.
 - Measured on the rules today: 83 rules name an ATLAS technique; 63 map to
   NIST AI RMF MEASURE and 47 to MAP (none to GOVERN or MANAGE); 20 resolve
   to no NIST subcategory because the pinned CoSAI map gives none for their
-  techniques. No shipped rule reads a shell line, so a shell verdict carries
-  no block yet.
+  techniques. MCP verdicts carry the block.
 
 MITRE ATLAS and ATT&CK are trademarks of The MITRE Corporation; InnerWarden
 is not affiliated with MITRE, NIST, OWASP or CoSAI.
 
-A secret the agent read from `.env` (or another secret file) no longer
-leaves through an MCP tool call in another spelling.
+A secret the agent read from `.env` (or another secret file) does not
+leave through an MCP tool call in another spelling.
 
 - Once the agent read a secret file, through its shell or through a tool
   the proxy relays, a later MCP call that carries one of the file's values
   is refused under `AG-SECRET-OUT`, in every mode that blocks: as written,
-  URL-encoded, in base64 (standard or url-safe, padded or not) or in hex.
-  Before, the connection string URL-encoded, the file in base64 and the
-  bare token passed `fetch_url`, `send_email` and `http_post`.
+  URL-encoded, in base64 (standard or url-safe, padded or not) or in hex,
+  through `fetch_url`, `send_email`, `http_post` or any other tool.
 - Only values that can be told from ordinary text are kept: under a name
   that says it is a secret (`TOKEN`, `PASSWORD`, `KEY`, `DSN`...), 8 bytes
   or more; under any other name, 16 bytes or more of mixed characters. A
@@ -73,6 +156,47 @@ leaves through an MCP tool call in another spelling.
   proxy relays count.
 - `cat .e*` (a pattern the project folder matches to `.env`) and `source
   .env` or `. ./.env` are decided as `cat .env` is, in each posture.
+
+An agent's settings rewritten by any writer, or a settings file handed to
+Claude Code, cannot take the guard's hook away. Each is refused in both
+postures, as `sed -i` on the same file is.
+
+- An edit in place by `yq -i` (and `--inplace`, `--in-place`), by gawk's
+  `inplace` library (`-i inplace`, `--include=inplace`, `@include
+  "inplace"` in the program) and by a scripted editor (`ex`, `vi`, `vim`,
+  `nvim`, `view`, `ed`) writes each file it names, its script's included.
+- `uniq IN OUT` writes `OUT`; a `uniq` with an output operand is read as a
+  writer, not as only showing text.
+- What `find -exec` (and `-execdir`, `-ok`, `-okdir`) runs is read as a
+  command, with each path the search may match in place of `{}`: `find
+  /tmp/s.json -exec cp {} ~/.claude/settings.json \;` is that `cp`. Any
+  program but a short list of readers (`cat`, `grep`, `jq`, `sha256sum`,
+  `stat`...) may change what it is handed, so a search that runs one from
+  above an agent's settings counts as changing them.
+- `claude --settings FILE` and `--managed-settings FILE` read the file
+  where Claude Code will: from the folder the command runs in, the folder a
+  `cd` of the line goes to, or the home. Settings that switch hooks off or
+  empty them are refused as the same text given inline is. A file the
+  guard cannot read before Claude Code runs (not there, a link, not a
+  regular file, larger than 1 MiB, a path the shell builds, or a file the
+  same line names again and may write first) is refused, with a message
+  that says to write the file in a call of its own and hand its path as
+  written.
+
+The dashboard is one for Community and Pro: the kit carries the screens
+both share, and Pro composes its screens on top.
+
+- Protection follows the host's verdict when the host sends one, so
+  Overview and Protection give the same counts, the same "need you" and the
+  same "Your step". A control that is not on reads "Turn it on" with its
+  command. A control that watches by choice offers the block step. A step
+  names only stages that apply to its control. Hosts that send no verdict
+  keep the reading they had.
+- An exception's undo is a sentence, and an exception list the host did not
+  send is not shown as empty.
+- Screens past the first view load when they open, and the bundle has two
+  size ceilings held by a test: what loads before the first screen, and the
+  whole bundle.
 
 ## 1.6.18 - 2026-12-02
 

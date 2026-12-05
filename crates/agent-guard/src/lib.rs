@@ -92,6 +92,9 @@ pub mod seccomp;
 // the MCP proxy to refuse a call that sends one on.
 pub mod secret_record;
 pub mod session;
+// A download from a host neither the person nor a tool result named in the
+// session, read from the agent's own session record.
+pub mod session_hosts;
 // The files a patch names when it is handed to the patch program on a shell
 // line, so the hook judges them as it judges the patch tool's.
 pub mod shell_patch;

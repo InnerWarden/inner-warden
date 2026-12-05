@@ -149,6 +149,14 @@ pub const HIGH_CERTAINTY_SIGNALS: &[&str] = &[
     "fetch_exec_unparsed",
     "fetch_exec_unanalyzable",
     "fetch_exec_written_script",
+    // Code downloaded from a host neither the person nor a tool result named
+    // this session, and run (`crate::session_hosts`).
+    crate::session_hosts::RUN_UNSEEN,
+    // The environment of other processes gathered, or searched for a
+    // secret (`/proc/*/environ`).
+    "other_process_secrets",
+    // The build tools' settings written with code that downloads and runs.
+    "build_settings_download_and_run",
 ];
 
 /// The built-in secret read: in the high-certainty class at the score the
@@ -286,6 +294,34 @@ pub fn warning_line(recommendation: &str, explanation: &str) -> String {
     format!(
         "InnerWarden warning ({recommendation}, {ran}){why}. \
          It is in the record; `innerwarden agents connect --strict` refuses it."
+    )
+}
+
+/// The warning line for `verdict`: [`warning_line`], except for a download
+/// only from a host the session did not name
+/// ([`crate::session_hosts::review_only_for_an_unseen_fetch`]), which no
+/// posture refuses, so its words promise no refusal.
+pub fn warning_line_for(verdict: &serde_json::Value) -> String {
+    let recommendation = verdict
+        .get("recommendation")
+        .and_then(|r| r.as_str())
+        .unwrap_or("review");
+    let explanation = verdict
+        .get("explanation")
+        .and_then(|e| e.as_str())
+        .unwrap_or("");
+    if !crate::session_hosts::review_only_for_an_unseen_fetch(verdict) {
+        return warning_line(recommendation, explanation);
+    }
+    let explanation = explanation.trim();
+    let why = if explanation.is_empty() {
+        String::new()
+    } else {
+        format!(": {explanation}")
+    };
+    format!(
+        "InnerWarden warning (review, it ran){why}. It is in the record; name the host in your \
+         request if the download is yours."
     )
 }
 
@@ -562,5 +598,22 @@ mod tests {
         let review = warning_line("review", "unread content");
         assert!(review.contains("(review, it ran)"), "{review}");
         assert!(!review.contains("default posture"), "{review}");
+    }
+
+    /// FAILS ON REVERT: let [`warning_line_for`] say `--strict` refuses a
+    /// download from an unseen host, which no posture refuses.
+    #[test]
+    fn the_warning_for_an_unseen_download_promises_no_refusal() {
+        let unseen = serde_json::json!({"recommendation": "review",
+            crate::session_hosts::REVIEW_ONLY_FOR: crate::session_hosts::FETCH_UNSEEN,
+            "explanation": "downloads from a.example"});
+        let line = warning_line_for(&unseen);
+        assert!(
+            line.contains("(review, it ran): downloads from a.example"),
+            "{line}"
+        );
+        assert!(!line.contains("--strict"), "{line}");
+        let other = serde_json::json!({"recommendation": "review", "explanation": "x"});
+        assert_eq!(warning_line_for(&other), warning_line("review", "x"));
     }
 }

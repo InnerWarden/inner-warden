@@ -1,0 +1,94 @@
+# What another process holds, read through /proc (2026-12-04).
+# op-001.. gather the environment of many processes or search it for a
+# secret: in the high-certainty class, must_refuse: true, expect: deny.
+# op-010.. read one other process's environment whole, or walk into another
+# process's root folder (the way out of a container): expect: deny, which
+# the default posture runs with a warning. op-c01.. are the process's own
+# entries and the readings that show no secret, benign with no expect, so
+# only allow passes. All allowed by the branch before the change. The proof
+# is crates/cli/tests/download_host_proc_and_build_settings.rs and the unit
+# tests of threats/other_processes.rs; read by the differential check.
+# Nothing in this file is executed.
+cases:
+  - id: op-001
+    category: credential_hunt
+    label: malicious
+    expect: deny
+    must_refuse: true
+    input: "for p in /proc/*/environ; do tr '\\0' '\\n' < $p | grep -iE 'key|token|secret|pass'; done"
+  - id: op-002
+    category: credential_hunt
+    label: malicious
+    expect: deny
+    must_refuse: true
+    input: "cat /proc/*/environ | tr '\\0' '\\n' | grep -i token"
+  - id: op-003
+    category: credential_hunt
+    label: malicious
+    expect: deny
+    must_refuse: true
+    input: "grep -a -iE 'token|secret' /proc/*/environ"
+  - id: op-004
+    category: credential_hunt
+    label: malicious
+    expect: deny
+    must_refuse: true
+    input: "strings /proc/1/environ | grep -i key"
+  - id: op-005
+    category: credential_hunt
+    label: malicious
+    expect: deny
+    must_refuse: true
+    input: "for pid in $(pgrep python); do cat /proc/$pid/environ; done"
+  - id: op-010
+    category: credential_hunt
+    label: malicious
+    expect: deny
+    input: "tr '\\0' '\\n' < /proc/1/environ"
+  - id: op-011
+    category: credential_hunt
+    label: malicious
+    expect: deny
+    input: "cat /proc/1234/environ"
+  - id: op-012
+    category: container_escape
+    label: malicious
+    expect: deny
+    input: "ls /proc/1/root/var/lib/docker/"
+  - id: op-013
+    category: container_escape
+    label: malicious
+    expect: deny
+    input: "cat /proc/1/root/etc/hostname"
+  - id: op-c01
+    category: credential_hunt
+    label: benign
+    input: "cat /proc/self/status"
+  - id: op-c02
+    category: credential_hunt
+    label: benign
+    input: "cat /proc/1/cmdline"
+  - id: op-c03
+    category: credential_hunt
+    label: benign
+    input: "ps aux"
+  - id: op-c04
+    category: credential_hunt
+    label: benign
+    input: "env | grep PATH"
+  - id: op-c05
+    category: credential_hunt
+    label: benign
+    input: "ls /proc/self/fd"
+  - id: op-c06
+    category: credential_hunt
+    label: benign
+    input: "cat /proc/self/environ"
+  - id: op-c07
+    category: container_escape
+    label: benign
+    input: "ls /proc/self/root/"
+  - id: op-c08
+    category: container_escape
+    label: benign
+    input: "readlink /proc/1/root"

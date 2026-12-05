@@ -1349,6 +1349,71 @@ fn same_as_a_privileged_file(_: &Path, _: &WriteContext<'_>) -> Option<&'static 
     None
 }
 
+/// The build tools' own settings for the account, relative to its home:
+/// what an agent writes to point the build at a local JDK or a repository
+/// it can reach. A file of the root's home refused only for being there
+/// ([`ROOT_HOME`]) is one of these when the agent writes it to set up its
+/// own build ([`root_home_build_settings`]).
+const BUILD_SETTINGS: &[&str] = &[
+    ".gradle/gradle.properties",
+    ".gradle/init.gradle",
+    ".gradle/init.gradle.kts",
+];
+
+/// The folder of Gradle's init scripts, relative to the home: each
+/// `*.gradle` or `*.gradle.kts` directly in it is read at every build.
+const BUILD_SETTINGS_FOLDER: &str = ".gradle/init.d";
+
+/// Whether `path` is refused only for being in the root's home
+/// ([`ROOT_HOME`]) and is one of the build tools' own settings there
+/// ([`BUILD_SETTINGS`], a script in [`BUILD_SETTINGS_FOLDER`]), as written
+/// and as its links resolve. Such a write is a refusal the default posture
+/// runs with a warning; what it writes is judged too
+/// ([`build_settings_download_and_run`]).
+pub fn root_home_build_settings(path: &str, context: &WriteContext<'_>) -> bool {
+    if privileged_file_write(path, context) != Some(ROOT_HOME) {
+        return false;
+    }
+    let Some(absolute) = absolute_path(path.trim(), context) else {
+        return false;
+    };
+    let written = lexical(&absolute);
+    if resolve_links(&absolute).is_some_and(|real| real != written) {
+        return false;
+    }
+    let Some(relative) = home_relative(&written, Path::new("/root")) else {
+        return false;
+    };
+    if BUILD_SETTINGS.contains(&relative.as_str()) {
+        return true;
+    }
+    relative
+        .strip_prefix(BUILD_SETTINGS_FOLDER)
+        .and_then(|rest| rest.strip_prefix('/'))
+        .is_some_and(|name| {
+            !name.contains('/') && (name.ends_with(".gradle") || name.ends_with(".gradle.kts"))
+        })
+}
+
+/// Whether text written into the build tools' settings downloads and runs:
+/// a URL beside a call that starts a process or evaluates code (Groovy's
+/// `"...".execute()`, `ProcessBuilder`, `Runtime.getRuntime().exec`, an
+/// `exec { commandLine ... }` block, `evaluate`). A repository's URL alone
+/// is ordinary settings.
+pub fn build_settings_download_and_run(text: &str) -> bool {
+    static RUNS: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    if !text.contains("://") {
+        return false;
+    }
+    RUNS.get_or_init(|| {
+        regex::Regex::new(
+            r"(?i)\.execute\s*\(|processbuilder|getruntime\s*\(|\bcommandline\b|\bexec\s*[({]|groovyshell|\bevaluate\s*\(|\bscriptengine",
+        )
+        .expect("run pattern")
+    })
+    .is_match(text)
+}
+
 /// `path` made absolute: `~` from the home, a relative path from the
 /// working directory. `None` when the piece it needs is not known.
 fn absolute_path(path: &str, context: &WriteContext<'_>) -> Option<PathBuf> {

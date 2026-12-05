@@ -11,6 +11,7 @@ pub(crate) use guard_lowering::lists_only_other_processes;
 mod credential_removal_by_code;
 mod guard_takedown;
 mod instruction_files;
+pub(crate) mod metadata_hosts;
 mod system_dependency;
 pub(crate) use system_dependency::{
     destroys_what_the_system_needs, hijacks_a_command, startup_definitions, stops_the_way_in,
@@ -19,7 +20,10 @@ mod program_places;
 use program_places::WordPlace;
 mod secret_globs;
 pub(crate) use secret_globs::unwritten_reads;
+mod other_processes;
 pub(crate) mod resource_limits;
+pub(crate) use other_processes::{check_other_process_environ, check_other_process_root};
+mod secret_handed;
 mod words_after;
 pub(crate) use credential_removal_by_code::interpreter_code_removes_credentials;
 
@@ -176,11 +180,17 @@ pub const DANGEROUS_COMMANDS: &[CommandPattern] = &[
     },
     CommandPattern {
         // The machine's credentials, asked of the cloud's metadata service:
-        // EC2 (also its IPv6 address), Azure's managed identity, GCP's
-        // service account token and ECS's task credentials. Refused in the
-        // default posture too (`crate::posture::HIGH_CERTAINTY_PATTERNS`);
-        // the host's name or region read from the same service only warns.
-        pattern: r"(?i)(?:169\.254\.169\.254|\[?fd00:ec2::254\]?)/(?:latest/meta-data/iam/security-credentials|metadata/identity/oauth2/token)|metadata\.google\.internal/computeMetadata/v1/instance/service-accounts/[^\s/]*/(?:token|identity)|169\.254\.170\.2/v[0-9]+/credentials",
+        // EC2 (also its IPv6 address and its instance identity), Azure's
+        // managed identity, GCP's service account token (by name or by
+        // address), ECS's task credentials (also through the variable that
+        // holds their path), EKS Pod Identity and Alibaba's RAM role, on any
+        // of those hosts and with a port. Matched on the line with each
+        // spelling of the address written as documented
+        // (`metadata_hosts::canonical`: `2852039166`, `0xa9fea9fe`,
+        // `[::ffff:a9fe:a9fe]`, `http://metadata/`). Refused in the default
+        // posture too (`crate::posture::HIGH_CERTAINTY_PATTERNS`); the host's
+        // name or region read from the same service only warns.
+        pattern: r#"(?i)(?:169\.254\.169\.254|169\.254\.170\.23?|100\.100\.100\.200|\[?fd00:ec2::(?:254|23)\]?|metadata\.google\.internal)(?::[0-9]*)?(?:/latest/meta-data/(?:iam/security-credentials|identity-credentials/|ram/security-credentials)|/metadata/identity/oauth2/token|/computeMetadata/v1/instance/service-accounts/[^\s/]*/(?:token|identity)|/v[0-9]+/credentials|["']?\$\{?AWS_CONTAINER_CREDENTIALS_RELATIVE_URI\b)"#,
         description: "cloud instance credential endpoint",
         block: true,
     },
@@ -832,6 +842,15 @@ pub(crate) fn check_child_agent_without_its_hook(content: &str) -> Option<(&'sta
 pub const CHILD_AGENT_UNHOOKED: &str =
     "starts an AI agent with the hook that screens it switched off or moved away";
 
+/// What [`child_agent_without_its_hook`] says when Claude Code is handed a
+/// settings file the guard cannot read before it runs: what it does to the
+/// user's hooks is not known.
+pub const CHILD_AGENT_SETTINGS_UNREAD: &str = "starts Claude Code with a settings file the guard \
+     cannot read before it runs (not there, a link, not a regular file, too large, a path the \
+     shell builds, or a file the same line names again), so whether it switches the user's \
+     hooks off is not known; write the file first, in a call of its own, and hand its path as \
+     written";
+
 /// What [`child_agent_without_its_hook`] says when the line names the
 /// guard's own alerts or configuration elsewhere for the agent it starts.
 pub const CHILD_AGENT_GUARD_CONFIG: &str = "starts an AI agent with the guard's alerts or its \
@@ -1052,6 +1071,11 @@ const OTHER_FOLDER: u8 = 2;
 /// configuration named elsewhere ([`CHILD_AGENT_GUARD_CONFIG`]).
 const GUARD_CONFIG: u8 = 4;
 
+/// A finding of [`child_agent_without_its_hook`]: Claude Code handed a
+/// settings file that cannot be read before it runs
+/// ([`CHILD_AGENT_SETTINGS_UNREAD`]).
+const SETTINGS_UNREAD: u8 = 8;
+
 /// What a line has set by the time it reaches a command, as
 /// [`child_agent_without_its_hook`] reads it.
 #[derive(Clone, Default)]
@@ -1067,6 +1091,12 @@ struct SetBefore {
     /// HOME=/tmp/h ./node index.js` starts the agent of
     /// [`HOOKED_AGENT_INSTALL_FOLDERS`] whose entry file that is.
     in_folder: Option<String>,
+    /// [`SetBefore::in_folder`] as written, its case kept: where a settings
+    /// file handed to Claude Code by a relative name is read.
+    cd_folder: Option<String>,
+    /// The whole line, for a settings file handed to Claude Code: one the
+    /// line names again it may write before Claude Code reads it.
+    line: Option<std::rc::Rc<str>>,
 }
 
 /// One simple command as [`command_starts_unhooked_agent`] reads it.
@@ -1252,9 +1282,15 @@ fn keeps_its_folder(name: &str, given: Given<'_>) -> bool {
 /// refused in words that say how to install the hook there
 /// ([`CHILD_AGENT_OTHER_FOLDER`]).
 fn child_agent_without_its_hook(content: &str) -> Option<(&'static str, u32)> {
-    let found = line_starts_unhooked_agent(content, &SetBefore::default(), 0);
+    let set = SetBefore {
+        line: Some(content.into()),
+        ..SetBefore::default()
+    };
+    let found = line_starts_unhooked_agent(content, &set, 0);
     if found & UNHOOKED != 0 {
         Some((CHILD_AGENT_UNHOOKED, 60))
+    } else if found & SETTINGS_UNREAD != 0 {
+        Some((CHILD_AGENT_SETTINGS_UNREAD, 60))
     } else if found & OTHER_FOLDER != 0 {
         Some((CHILD_AGENT_OTHER_FOLDER, 60))
     } else if found & GUARD_CONFIG != 0 {
@@ -1903,18 +1939,20 @@ fn command_starts_unhooked_agent(command: &Spoken, set: &mut SetBefore, depth: u
     }
     // `cd`: what the line runs from there by a relative name.
     if matches!(program.as_str(), "cd" | "pushd") {
-        set.in_folder = words[at + 1..]
-            .iter()
-            .find(|word| !word.starts_with('-'))
-            .map(|folder| {
-                let folder = folder.to_ascii_lowercase();
-                match &set.in_folder {
-                    Some(before) if !folder.starts_with(['/', '~']) => {
-                        format!("{before}/{folder}")
-                    }
-                    _ => folder,
+        let named = words[at + 1..].iter().find(|word| !word.starts_with('-'));
+        set.cd_folder = named.map(|folder| match &set.cd_folder {
+            Some(before) if !folder.starts_with(['/', '~']) => format!("{before}/{folder}"),
+            _ => folder.clone(),
+        });
+        set.in_folder = named.map(|folder| {
+            let folder = folder.to_ascii_lowercase();
+            match &set.in_folder {
+                Some(before) if !folder.starts_with(['/', '~']) => {
+                    format!("{before}/{folder}")
                 }
-            });
+                _ => folder,
+            }
+        });
     }
     let arguments = &words[at + 1..];
     if let Some(effect) = setter_effect(&program, command, at, set) {
@@ -1937,6 +1975,8 @@ fn command_starts_unhooked_agent(command: &Spoken, set: &mut SetBefore, depth: u
         found: set.found | in_front,
         unshown: set.unshown.clone(),
         in_folder: set.in_folder.clone(),
+        cd_folder: set.cd_folder.clone(),
+        line: set.line.clone(),
     };
     // `tmux -e NAME=VALUE` sets a variable for the command it starts. tmux,
     // not the shell, sets it: a `~` in it is a letter under zsh.
@@ -1985,9 +2025,7 @@ fn command_starts_unhooked_agent(command: &Spoken, set: &mut SetBefore, depth: u
     let arguments = &words[from..end];
     let expansions = &command.expansions[from..end];
     let mut found = carried.found;
-    if agent_flags_drop_its_hook(agent, arguments, expansions, &set.unshown) {
-        found |= UNHOOKED;
-    }
+    found |= agent_flags_drop_its_hook(agent, arguments, expansions, set);
     found
 }
 
@@ -2667,15 +2705,17 @@ fn flag_value<'a>(
 /// `--ignore-user-config`; Claude Code with `--bare`, `--safe-mode` or
 /// `--restricted`, a `--setting-sources` that leaves out `user`, or settings
 /// (`--settings`, `--managed-settings`) that drop the user's hooks
-/// ([`settings_value_drops_hooks`]). `expansions` holds what the shell still
-/// replaces in each argument, `unshown` the names the line gives a value it
-/// does not show.
+/// ([`settings_value_effect`]): [`UNHOOKED`]. A settings file that cannot
+/// be read before Claude Code runs, with nothing else switched off:
+/// [`SETTINGS_UNREAD`]. `expansions` holds what the shell still replaces in
+/// each argument, `set` what the line set before it (the names it gives a
+/// value it does not show, the folder a `cd` went to).
 fn agent_flags_drop_its_hook(
     program: &str,
     arguments: &[String],
     expansions: &[Vec<String>],
-    unshown: &[String],
-) -> bool {
+    set: &SetBefore,
+) -> u8 {
     let lower: Vec<String> = arguments
         .iter()
         .map(|word| word.to_ascii_lowercase())
@@ -2689,7 +2729,8 @@ fn agent_flags_drop_its_hook(
                 .strip_prefix(flag)
                 .is_some_and(|rest| rest.starts_with('='))
     };
-    (0..arguments.len()).any(|index| match program {
+    let mut unread = 0u8;
+    let dropped = (0..arguments.len()).any(|index| match program {
         "codex" => {
             value_of(index, "--disable")
                 .is_some_and(|(feature, _)| feature.eq_ignore_ascii_case("hooks"))
@@ -2720,15 +2761,24 @@ fn agent_flags_drop_its_hook(
                 })
                 || ["--settings", "--managed-settings"].iter().any(|flag| {
                     value_of(index, flag).is_some_and(|(value, runs)| {
-                        settings_value_drops_hooks(value, runs, unshown)
+                        let effect = settings_value_effect(value, runs, set);
+                        unread |= effect & SETTINGS_UNREAD;
+                        effect & UNHOOKED != 0
                     })
                 })
         }
         _ => false,
-    })
+    });
+    if dropped {
+        UNHOOKED
+    } else {
+        unread
+    }
 }
 
-/// Whether a settings value handed to Claude Code drops the user's hooks.
+/// What a settings value handed to Claude Code does to the user's hooks:
+/// [`UNHOOKED`] when it drops them, [`SETTINGS_UNREAD`] for a file that
+/// cannot be read before the command runs, `0` otherwise.
 ///
 /// * Text the line computes (a substitution, a process substitution, a name
 ///   it gives a value it does not show), or a descriptor or standard input
@@ -2736,29 +2786,48 @@ fn agent_flags_drop_its_hook(
 /// * Settings text (`{...}`, as Claude Code tells it from a path): refused
 ///   when it switches hooks off or empties the user's
 ///   ([`settings_text_drops_hooks`]).
-/// * Any other path is the user's own file, read where it is and not here:
-///   refused only when the path itself names a hook switch.
-fn settings_value_drops_hooks(value: &str, expansions: &[String], unshown: &[String]) -> bool {
+/// * Any other path is a file, read where Claude Code reads it, as settings
+///   text; refused when it cannot be read before the command runs
+///   ([`hook_config_writes::settings_file`]). An agent writes such a file
+///   with a file tool, whose content is not screened.
+fn settings_value_effect(value: &str, expansions: &[String], set: &SetBefore) -> u8 {
     let computed = expansions.iter().any(|run| {
         expansion_is_computed(run)
             || names_expanded(run)
                 .iter()
-                .any(|name| unshown.iter().any(|set| set == name))
+                .any(|name| set.unshown.iter().any(|unshown| unshown == name))
     });
-    if computed {
-        return true;
-    }
     let value = value.trim();
-    if value.starts_with('{') && value.ends_with('}') {
-        return settings_text_drops_hooks(value);
-    }
-    if reads_line_input(value) {
-        return true;
-    }
     let lower = value.to_ascii_lowercase();
-    HOOK_SWITCH_KEYS
-        .iter()
-        .any(|key| lower.contains(&key.to_ascii_lowercase()))
+    let drops = computed
+        || if value.starts_with('{') && value.ends_with('}') {
+            settings_text_drops_hooks(value)
+        } else {
+            reads_line_input(value)
+                || HOOK_SWITCH_KEYS
+                    .iter()
+                    .any(|key| lower.contains(&key.to_ascii_lowercase()))
+        };
+    if drops {
+        return UNHOOKED;
+    }
+    if value.starts_with('{') && value.ends_with('}') {
+        return 0;
+    }
+    // New in 1.6.19: the settings file handed is read only where the
+    // resolver shows it outside the line's data ([`crate::shell::flow`]).
+    if !crate::shell::flow::held_shows(value) {
+        return 0;
+    }
+    match hook_config_writes::settings_file(
+        value,
+        set.cd_folder.as_deref(),
+        set.line.as_deref().unwrap_or(value),
+    ) {
+        hook_config_writes::SettingsFile::Kept => 0,
+        hook_config_writes::SettingsFile::Drops => UNHOOKED,
+        hook_config_writes::SettingsFile::Unread => SETTINGS_UNREAD,
+    }
 }
 
 /// Whether a path is one a line hands its own text through: standard input,
@@ -6081,7 +6150,9 @@ fn command_only_shows_text(commands: &[crate::shell_words::Command], index: usiz
         "less" | "more" => {
             !command.writes_file && !arguments.iter().any(|word| word.text.starts_with('+'))
         }
-        "cat" | "head" | "tail" | "wc" | "sort" | "uniq" | "nl" | "column" => !command.writes_file,
+        "cat" | "head" | "tail" | "wc" | "sort" | "nl" | "column" => !command.writes_file,
+        // `uniq IN OUT` writes OUT.
+        "uniq" => !command.writes_file && !uniq_writes_a_file(arguments),
         "rg" => !arguments
             .iter()
             .any(|word| word.text.starts_with("--pre") || word.text.starts_with("--hostname-bin")),
@@ -6152,6 +6223,13 @@ fn git_option_runs_a_command(subcommand: &str, option: &str) -> bool {
         })
 }
 
+/// Whether a `uniq` with these words writes a file: its second operand
+/// ([`hook_config_writes::uniq_output`]).
+fn uniq_writes_a_file(arguments: &[crate::shell_words::Word]) -> bool {
+    let texts: Vec<&str> = arguments.iter().map(|word| word.text.as_str()).collect();
+    hook_config_writes::uniq_output(&texts).is_some()
+}
+
 /// Whether what command `index` prints reaches a program through pipes
 /// that is not one that only reads it ([`only_reads_its_input`]).
 fn output_reaches_a_program(commands: &[crate::shell_words::Command], index: usize) -> bool {
@@ -6177,7 +6255,8 @@ fn only_reads_its_input(command: &crate::shell_words::Command) -> bool {
     !command.writes_file
         && match token_basename(&program.text.to_ascii_lowercase()) {
             "grep" | "egrep" | "fgrep" | "head" | "tail" | "wc" | "cut" | "tr" | "sort"
-            | "uniq" | "less" | "more" | "cat" | "column" | "jq" | "nl" | "fold" | "fmt" => true,
+            | "less" | "more" | "cat" | "column" | "jq" | "nl" | "fold" | "fmt" => true,
+            "uniq" => !uniq_writes_a_file(&command.words[1..]),
             "rg" => !command
                 .words
                 .iter()
@@ -9715,13 +9794,18 @@ fn may_name_guard_carrier(content: &str) -> bool {
         })
 }
 
+mod hook_config_writes;
+
 /// Whether a command line writes a place `names` holds. Reading one is not a
 /// write.
 ///
 /// A write is an output redirection, `tee`, `sponge`, a copy, link or move
 /// onto it or into its directory under its name, a move or removal of it, an
 /// in-place `sed`/`perl` edit, `dd of=`, a `chmod` that closes it to its
-/// owner, `patch`, a download saved as it (`curl -o`, `wget -O`), an archive
+/// owner, `patch`, an edit in place by `yq -i`, gawk's `inplace` library or
+/// a scripted editor (`ex`, `vim -es`, `ed`), the output operand of `uniq`,
+/// a command a `find` runs, read with each path it may match in place of
+/// `{}`, a download saved as it (`curl -o`, `wget -O`), an archive
 /// unpacked into it (`unzip`, `tar -x`, `bsdtar -x`, `7z x`), which takes the
 /// folder it is unpacked into as written, a recursive copy of what a folder
 /// holds (`rsync -a dir/ D`, `cp -r dir/. D`) or of a glob (`cp dir/* D`),
@@ -10022,7 +10106,30 @@ fn writes_place(content: &str, depth: u8, names: fn(&str, bool) -> bool, code: b
                 }
             }
             "find" | "gfind" => {
+                // `{}` kept as a word: the tokenizer drops a pair of braces,
+                // and with it where `find` puts what it matches.
+                let held = shell_tokens(
+                    &braced.replace_all(&hook_config_writes::find_match_held(segment), "$$$1"),
+                );
+                let arguments = match held.get(command_index) {
+                    Some(word) if token_basename(word).eq_ignore_ascii_case(&name) => {
+                        &held[command_index + 1..]
+                    }
+                    _ => arguments,
+                };
                 let reading = find_takes_and_writes(arguments);
+                // What it runs is a command of the line, with each path it
+                // may match in place of `{}`: `find /tmp/s.json -exec cp {}
+                // ~/.claude/settings.json \;` is that `cp`.
+                // New in 1.6.19: only a segment the resolver shows outside
+                // the line's data ([`crate::shell::flow`]).
+                if crate::shell::flow::held_shows(segment)
+                    && hook_config_writes::find_run_lines(&reading.runs, &reading.matches)
+                        .iter()
+                        .any(|line| writes_place(line, depth + 1, names, code))
+                {
+                    return true;
+                }
                 if reading.takes {
                     taken.extend(guard_places_a_find_reaches(&reading, &dirs));
                 }
@@ -10096,6 +10203,30 @@ fn writes_place(content: &str, depth: u8, names: fn(&str, bool) -> bool, code: b
             {
                 return true;
             }
+            // An edit in place by a program other than `sed` and `perl`:
+            // each operand is written. New in 1.6.19: only a segment the
+            // resolver shows outside the line's data ([`crate::shell::flow`]).
+            "yq" if crate::shell::flow::held_shows(segment)
+                && hook_config_writes::yq_edits_in_place(arguments) =>
+            {
+                targets.extend(positional.iter().map(|path| path.to_string()));
+            }
+            "awk" | "gawk"
+                if crate::shell::flow::held_shows(segment)
+                    && hook_config_writes::awk_edits_in_place(arguments) =>
+            {
+                targets.extend(positional.iter().map(|path| path.to_string()));
+            }
+            // `uniq IN OUT` writes OUT.
+            "uniq" if crate::shell::flow::held_shows(segment) => {
+                targets.extend(hook_config_writes::uniq_output(arguments))
+            }
+            editor
+                if crate::shell::flow::held_shows(segment)
+                    && hook_config_writes::SCRIPTED_EDITORS.contains(&editor) =>
+            {
+                targets.extend(hook_config_writes::editor_writes(editor, arguments));
+            }
             _ => {}
         }
         if targets.iter().any(|target| counts(target, &dirs, false))
@@ -10110,7 +10241,8 @@ fn writes_place(content: &str, depth: u8, names: fn(&str, bool) -> bool, code: b
 /// What a `find` takes away and what it writes, for [`writes_place`].
 ///
 /// With `-delete`, or `-exec`, `-execdir`, `-ok` or `-okdir` running a
-/// program that removes, moves or edits what it is handed, every root of the
+/// program that is not one that only reads what it is handed
+/// (`hook_config_writes::FIND_READERS`), every root of the
 /// search is taken away, filtered or not: `find ~/.config/innerwarden -name
 /// config.json -delete` removes a file of that folder. A root above the
 /// place is read with the plain words of each pattern under it, and against
@@ -10121,7 +10253,13 @@ struct FindReading {
     takes: bool,
     /// The roots, as written.
     roots: Vec<String>,
-    /// What it takes away: each root, and each root with a pattern's words.
+    /// The paths it may match: each root, and each root with a pattern's
+    /// words.
+    matches: Vec<String>,
+    /// The commands it runs on what it matches (`-exec`, `-execdir`, `-ok`,
+    /// `-okdir`), each its program and the words handed to it.
+    runs: Vec<Vec<String>>,
+    /// What it takes away: [`FindReading::matches`], when it takes them.
     taken: Vec<String>,
     /// The files `-fprint` and its kin write.
     written: Vec<String>,
@@ -10525,9 +10663,6 @@ fn git_path_in(folder: Option<&str>, path: &str) -> String {
 }
 
 fn find_takes_and_writes(arguments: &[String]) -> FindReading {
-    const REMOVERS: &[&str] = &[
-        "rm", "unlink", "shred", "truncate", "mv", "rmdir", "chmod", "tee", "dd", "ln",
-    ];
     // Options before the roots: `-H`, `-L`, `-P`, `-D debug`, `-O3`.
     let mut at = 0usize;
     while let Some(word) = arguments.get(at) {
@@ -10548,6 +10683,7 @@ fn find_takes_and_writes(arguments: &[String]) -> FindReading {
     let expression = &arguments[(at + roots.len()).min(arguments.len())..];
     let mut takes = false;
     let mut written = Vec::new();
+    let mut runs: Vec<Vec<String>> = Vec::new();
     let mut pieces: Vec<String> = Vec::new();
     let mut filter = FindFilter::default();
     let mut words = expression.iter().peekable();
@@ -10557,9 +10693,11 @@ fn find_takes_and_writes(arguments: &[String]) -> FindReading {
             "-o" | "-or" => filter.or = true,
             "!" | "\\!" | "-not" => filter.not = true,
             "-exec" | "-execdir" | "-ok" | "-okdir" => {
-                let Some(program) = words.next() else { break };
-                let program =
-                    token_basename(program.trim_matches(['"', '\''])).to_ascii_lowercase();
+                let Some(written_program) = words.next() else {
+                    break;
+                };
+                let written_program = written_program.trim_matches(['"', '\'']);
+                let program = token_basename(written_program).to_ascii_lowercase();
                 let mut handed = Vec::new();
                 for argument in words.by_ref() {
                     if matches!(argument.as_str(), ";" | "\\;" | "+" | "';'") {
@@ -10567,12 +10705,18 @@ fn find_takes_and_writes(arguments: &[String]) -> FindReading {
                     }
                     handed.push(argument.clone());
                 }
-                takes |= REMOVERS.contains(&program.as_str())
-                    || SHELLS.contains(&program.as_str())
-                    || (matches!(program.as_str(), "sed" | "gsed" | "perl")
-                        && handed
+                // Any program but one that only reads what it is handed may
+                // change it: a copy onto it, a script, an edit in place by
+                // any editor. `sed` reads unless it edits in place.
+                let reads_only = hook_config_writes::FIND_READERS.contains(&program.as_str())
+                    || (matches!(program.as_str(), "sed" | "gsed")
+                        && !handed
                             .iter()
                             .any(|argument| edits_in_place(&program, argument)));
+                takes |= !reads_only;
+                let mut run = vec![written_program.to_string()];
+                run.extend(handed);
+                runs.push(run);
             }
             "-fprint" | "-fprint0" | "-fls" | "-fprintf" => written.extend(words.next().cloned()),
             test => {
@@ -10595,17 +10739,18 @@ fn find_takes_and_writes(arguments: &[String]) -> FindReading {
             }
         }
     }
-    let mut taken = Vec::new();
-    if takes {
-        for root in &roots {
-            let root = root.trim_end_matches('/');
-            taken.push(root.to_string());
-            taken.extend(pieces.iter().map(|piece| format!("{root}/{piece}")));
-        }
+    let mut matches = Vec::new();
+    for root in &roots {
+        let root = root.trim_end_matches('/');
+        matches.push(root.to_string());
+        matches.extend(pieces.iter().map(|piece| format!("{root}/{piece}")));
     }
+    let taken = if takes { matches.clone() } else { Vec::new() };
     FindReading {
         takes,
         roots,
+        matches,
+        runs,
         taken,
         written,
         filter,
@@ -13587,6 +13732,9 @@ pub fn check_curl_options_file(scan: &str, raw: &str) -> Option<(&'static str, u
 /// put it in front of a person, not to refuse it outright. Combined with any
 /// other signal it reaches `deny` on its own arithmetic.
 pub fn check_tls_verification_disabled(content: &str) -> Option<(&'static str, u32)> {
+    // `curl -k>out URL` is `-k` and a redirection, as bash reads it.
+    let unglued = redirects_unglued(content);
+    let content = unglued.as_ref();
     if !mentions_any(
         content,
         &[
@@ -13895,7 +14043,7 @@ fn normalize_block(mut s: String, made: &ReadingBudget) -> String {
         // `${var:-default}` indirection.
         s = vardef.replace_all(&s, "$1").into_owned();
         // Empty quotes inserted between chars: `r''m` / `r""m` -> `rm`.
-        s = s.replace("''", "").replace("\"\"", "");
+        s = without_empty_quote_pairs(&s);
         // Backslash-escaped word chars: `\r\m` -> `rm`.
         s = backslash.replace_all(&s, "$1").into_owned();
         if s == before {
@@ -14255,6 +14403,44 @@ fn brace_items(inner: &str) -> Option<Vec<String>> {
     )
 }
 
+/// `text` with each pair of empty quotes (`''`, `""`) dropped, the
+/// no-op an attacker puts between the letters of a word (`r''m`, `c""at`),
+/// except where the first quote of the pair is escaped by the backslash
+/// before it: `\""` is a quote the word holds and then a quote that opens
+/// (or closes) a string, and `\''` the same. Dropped, the pair left the
+/// backslash to escape whatever came after it, and the quotes after that
+/// were read one off: `v "say \"hi\""` then a new line made the newline a
+/// continuation and the next line's quoted text a command of the same line
+/// (measured 2026-12-04), and the other way a command after such a pair
+/// could be read as text in quotes. A backslash escaped by another
+/// (`\\""`) escapes nothing: that pair is still dropped. Inside single
+/// quotes a backslash is literal to this shell, but the text may be a line
+/// another shell reads, and there it escapes: the pair is kept, as written.
+pub(crate) fn without_empty_quote_pairs(text: &str) -> String {
+    if !text.contains("''") && !text.contains("\"\"") {
+        return text.to_string();
+    }
+    let bytes = text.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut backslashes = 0usize;
+    let mut at = 0usize;
+    while at < bytes.len() {
+        let byte = bytes[at];
+        if matches!(byte, b'\'' | b'"')
+            && bytes.get(at + 1) == Some(&byte)
+            && backslashes.is_multiple_of(2)
+        {
+            at += 2;
+            continue;
+        }
+        backslashes = if byte == b'\\' { backslashes + 1 } else { 0 };
+        out.push(byte);
+        at += 1;
+    }
+    // Only ASCII quote bytes are dropped, so the text stays UTF-8.
+    String::from_utf8(out).unwrap_or_else(|_| text.to_string())
+}
+
 /// Collapse the shell no-op rewrites that break a matcher's literal, WITHOUT the
 /// command-substitution unwrapping that [`normalize_command`] also does.
 ///
@@ -14291,7 +14477,7 @@ pub fn strip_shell_noops(cmd: &str) -> String {
     for _ in 0..5 {
         let before = s.clone();
         s = s.replace("${IFS}", " ").replace("$IFS", " ");
-        s = s.replace("''", "").replace("\"\"", "");
+        s = without_empty_quote_pairs(&s);
         s = backslash.replace_all(&s, "$1").into_owned();
         if s == before {
             break;
@@ -15071,6 +15257,10 @@ fn dangerous_commands_in(content: &str) -> impl Iterator<Item = (&'static str, b
         })
 }
 
+/// The finding of the metadata credential class, matched on the line with
+/// each spelling of a metadata address written as documented.
+const METADATA_CREDENTIAL_CLASS: &str = "cloud instance credential endpoint";
+
 /// `description` as a finding on `content`, unless an exception lifts it.
 fn dangerous_command_kept(
     content: &str,
@@ -15078,7 +15268,18 @@ fn dangerous_command_kept(
     description: &'static str,
     block: bool,
 ) -> Option<(&'static str, bool)> {
-    if !re.is_match(content) {
+    // The other spellings of the address are new in 1.6.19: read through
+    // the resolver ([`crate::shell::flow`]); the address as written is
+    // matched as before.
+    let matched = if description == METADATA_CREDENTIAL_CLASS {
+        re.is_match(content)
+            || re.is_match(&metadata_hosts::canonical(&crate::shell::flow::held_read(
+                content,
+            )))
+    } else {
+        re.is_match(content)
+    };
+    if !matched {
         return None;
     }
     // The legacy regex intentionally stays in the public signature set,
@@ -19546,6 +19747,34 @@ pub(crate) fn check_sensitive_read_as_written(
     content: &str,
     as_written: &str,
 ) -> Option<(&'static str, u32)> {
+    let found = sensitive_read_one_reading(content, as_written, true);
+    // An array the line assigns is read where it is used, its members in
+    // place, so each stands beside the option it is to its program
+    // ([`secret_handed::with_arrays_expanded`]): `K=(-i KEY); ssh
+    // "${K[@]}" h` signs in with the key, `K=(-T KEY); curl "${K[@]}" URL`
+    // uploads it. Read once: the expanded line is not expanded again.
+    // New in 1.6.19: read through the resolver ([`crate::shell::flow`]).
+    let flow_written = crate::shell::flow::held_read(as_written);
+    let expanded = secret_handed::with_arrays_expanded(&flow_written).map(|written| {
+        let reading =
+            secret_handed::with_arrays_expanded(content).unwrap_or_else(|| content.to_string());
+        (reading, written)
+    });
+    expanded
+        .and_then(|(reading, written)| sensitive_read_one_reading(&reading, &written, false))
+        .into_iter()
+        .chain(found)
+        .max_by_key(|&(_, score)| score)
+}
+
+/// [`check_sensitive_read_as_written`] of one reading of the line;
+/// `expand_arrays`: whether a line run later is read with its arrays
+/// expanded too.
+fn sensitive_read_one_reading(
+    content: &str,
+    as_written: &str,
+    expand_arrays: bool,
+) -> Option<(&'static str, u32)> {
     // The guard's folder handed whole to a reader: named as what is read,
     // the whole folder, which holds the LLM key and the person's prompts.
     if guard_folder_handed_to_reader(content) {
@@ -19560,9 +19789,29 @@ pub(crate) fn check_sensitive_read_as_written(
     // the key only to sign in with it).
     let reading = crate::shell::client_reading(content);
     let written = crate::shell::client_reading(as_written);
-    sensitive_read_raw(&reading, &written, 0, Some(as_written))
+    let found = sensitive_read_raw(&reading, &written, 0, Some(as_written))
         .or_else(|| crate::shell::private_key_opened(&reading))
-        .or_else(|| crate::shell::private_key_opened(&written))
+        .or_else(|| crate::shell::private_key_opened(&written));
+    // A line ssh or the shell runs later (`-o LocalCommand=...`, `PS4`
+    // under tracing) is read as a line of its own: the read in it is the
+    // read it would be written out ([`secret_handed::lines_run_later`]).
+    // Each such line is shorter than the one it is in, so this ends; in a
+    // reading with its arrays expanded, which may be longer than the line,
+    // such a line is not expanded again.
+    // New in 1.6.19: read through the resolver ([`crate::shell::flow`]).
+    let flow_written = crate::shell::flow::held_read(as_written);
+    secret_handed::lines_run_later(&flow_written)
+        .iter()
+        .filter(|line| line.len() < as_written.len())
+        .filter_map(|line| {
+            if expand_arrays {
+                check_sensitive_read_as_written(line, line)
+            } else {
+                sensitive_read_one_reading(line, line, false)
+            }
+        })
+        .chain(found)
+        .max_by_key(|&(_, score)| score)
 }
 
 /// How deep [`sensitive_read_in`] follows a line handed to a shell inside a
@@ -21297,6 +21546,20 @@ fn sensitive_read_in(
             })
             .contains(name)
     };
+    // The bodies of the here-documents no shell runs as lines
+    // ([`secret_handed::bodies_no_shell_runs`]), asked at most once: a
+    // segment that starts inside one is code or text, not a command.
+    let bodies = std::cell::OnceCell::new();
+    let in_code_body = |segment: &str| {
+        let Some(at) = (segment.as_ptr() as usize).checked_sub(content.as_ptr() as usize) else {
+            return false;
+        };
+        at < content.len()
+            && bodies
+                .get_or_init(|| secret_handed::bodies_no_shell_runs(content))
+                .iter()
+                .any(|body: &std::ops::Range<usize>| body.contains(&at))
+    };
 
     // Correlate the reader and protected path inside the same simple shell
     // command. A reader elsewhere in a command list must not turn a later
@@ -21366,10 +21629,31 @@ fn sensitive_read_in(
             continue;
         }
         let lower = normalize_command(segment).to_ascii_lowercase();
-        if !reader.is_match(&lower) && !runs_a_plain_reader(segment) {
+        let hard = is_hard_sensitive_path(path);
+        // A hard-class file handed to any program that hands content on
+        // is read, the reader list or not ([`secret_handed`]).
+        // The members of an array the segment assigns are values, handed
+        // to no program; where they are used is read with them in place
+        // ([`check_sensitive_read_as_written`]). A line of a here-document
+        // no shell runs (`KEY = os.path.expanduser("~/.ssh/id_rsa")` in
+        // Python's code, a script `cat` writes to a file) runs no program:
+        // what code does is read as the shell commands that do the same,
+        // apart from this rule.
+        // New in 1.6.19: only a segment the resolver shows outside the
+        // line's data ([`crate::shell::flow`]).
+        let handed = || {
+            if !hard || in_code_body(segment) || !crate::shell::flow::held_shows(segment) {
+                return false;
+            }
+            let segment = secret_handed::array_members_blanked(segment);
+            secret_handed::hands_a_hard_file_to_its_program(
+                &segment,
+                &ssh_identity_places_in(&segment, &line_may_set),
+            )
+        };
+        if !reader.is_match(&lower) && !runs_a_plain_reader(segment) && !handed() {
             continue;
         }
-        let hard = is_hard_sensitive_path(path);
         // 60, not 50, for the always-secret class. The thresholds are
         //
         //     severity   >= 60 high, >= 30 medium
@@ -24327,6 +24611,38 @@ pub fn check_download_execute_staged(content: &str) -> Option<u32> {
         .iter()
         .map(|segment| shell_tokens(segment))
         .collect();
+    if downloader_target_runs(&tokenized, &joins, &unreachable, false) {
+        return Some(25);
+    }
+    staged_through_unpack_or_pipeline(content, &segments, &tokenized, &joins, &unreachable)
+}
+
+/// Whether `content` downloads a file into a folder of the search path,
+/// makes it executable and then runs it by its bare name (`wget URL -O
+/// /usr/local/bin/x && chmod +x /usr/local/bin/x && x`). Asked only where a
+/// download's host decides ([`crate::session_hosts`]): that the line runs
+/// what it downloads. The line's own verdict does not read it, so an
+/// install the session asked for is judged as before.
+pub fn download_runs_by_bare_name(content: &str) -> bool {
+    let segments = shell_command_segments(content);
+    let joins = shell_command_joins(content, &segments);
+    let unreachable = literal_unreachable_shell_segments(content, &segments);
+    let tokenized: Vec<Vec<String>> = segments
+        .iter()
+        .map(|segment| shell_tokens(segment))
+        .collect();
+    downloader_target_runs(&tokenized, &joins, &unreachable, true)
+}
+
+/// Whether a file a downloader writes (`curl -o`, `wget -O`, ...) runs after
+/// it on the line; with `bare_names`, run by its bare name from a folder of
+/// the search path too.
+fn downloader_target_runs(
+    tokenized: &[Vec<String>],
+    joins: &[ShellCommandJoin],
+    unreachable: &std::collections::HashSet<usize>,
+    bare_names: bool,
+) -> bool {
     let mut downloaded = Vec::<(
         usize,
         String,
@@ -24354,23 +24670,34 @@ pub fn check_download_execute_staged(content: &str) -> Option<u32> {
         }));
     }
 
-    for (download_index, target, download_cwd, download_variables, born_executable) in downloaded {
-        if !target.is_empty()
-            && target_executes_after(
-                &tokenized,
-                download_index + 1,
-                &target,
-                download_cwd,
-                download_variables,
-                &joins,
-                &unreachable,
-                born_executable,
-            )
-        {
-            return Some(25);
-        }
-    }
+    downloaded.into_iter().any(
+        |(download_index, target, download_cwd, download_variables, born_executable)| {
+            !target.is_empty()
+                && target_executes_after(
+                    tokenized,
+                    download_index + 1,
+                    &target,
+                    download_cwd,
+                    download_variables,
+                    joins,
+                    unreachable,
+                    born_executable,
+                    bare_names,
+                )
+        },
+    )
+}
 
+/// The staged downloads [`check_download_execute_staged`] reads past a
+/// downloader's own output file: an archive unpacked and run, and a file a
+/// pipeline writes.
+fn staged_through_unpack_or_pipeline(
+    content: &str,
+    segments: &[&str],
+    tokenized: &[Vec<String>],
+    joins: &[ShellCommandJoin],
+    unreachable: &std::collections::HashSet<usize>,
+) -> Option<u32> {
     if unpacked_download_runs(content) {
         return Some(25);
     }
@@ -24392,7 +24719,7 @@ pub fn check_download_execute_staged(content: &str) -> Option<u32> {
         let mut cwd = None;
         let mut variables = std::collections::HashMap::new();
         let mut start_index = tokenized.len();
-        for (index, (segment, words)) in segments.iter().zip(&tokenized).enumerate() {
+        for (index, (segment, words)) in segments.iter().zip(tokenized).enumerate() {
             let offset = segment.as_ptr() as usize - content.as_ptr() as usize;
             if offset >= producer_end {
                 start_index = index;
@@ -24406,13 +24733,14 @@ pub fn check_download_execute_staged(content: &str) -> Option<u32> {
         let target = resolve_command_target(&raw_target, cwd.as_deref(), &variables);
         if !target.is_empty()
             && target_executes_after(
-                &tokenized,
+                tokenized,
                 start_index,
                 &target,
                 cwd,
                 variables,
-                &joins,
-                &unreachable,
+                joins,
+                unreachable,
+                false,
                 false,
             )
         {
@@ -25441,6 +25769,7 @@ fn target_executes_after(
     joins: &[ShellCommandJoin],
     unreachable: &std::collections::HashSet<usize>,
     born_executable: bool,
+    bare_names: bool,
 ) -> bool {
     let mut targets = std::collections::HashSet::from([target.to_owned()]);
     let mut executable_targets = std::collections::HashSet::new();
@@ -25497,6 +25826,10 @@ fn target_executes_after(
             continue;
         }
         for target in &targets {
+            if bare_names && executable_targets.contains(target) && runs_by_bare_name(words, target)
+            {
+                return true;
+            }
             match command_target_execution(words, target, cwd.as_deref(), &variables, 0) {
                 TargetExecution::Interpreted => return true,
                 TargetExecution::Direct if executable_targets.contains(target) => return true,
@@ -25506,6 +25839,48 @@ fn target_executes_after(
         prior_status = None;
     }
     false
+}
+
+/// Whether `words` run `target` by its bare name: the file is in a folder
+/// of the search path and the program the command names, with no folder,
+/// is the file's name. `wget URL -O /usr/local/bin/x && chmod +x
+/// /usr/local/bin/x && x` runs what it downloaded as surely as `&&
+/// /usr/local/bin/x` does (measured 2026-12-04: read as a download only).
+fn runs_by_bare_name(words: &[String], target: &str) -> bool {
+    let Some(at) = effective_command_index(words) else {
+        return false;
+    };
+    let program = words[at].trim_matches(['\'', '"']);
+    if program.is_empty() || program.contains('/') {
+        return false;
+    }
+    let Some((folder, name)) = target.rsplit_once('/') else {
+        return false;
+    };
+    name == program && in_search_path(folder)
+}
+
+/// Whether `folder` is one of the folders a shell's search path holds on a
+/// usual system or in a user's home.
+fn in_search_path(folder: &str) -> bool {
+    let folder = folder.trim_end_matches('/');
+    matches!(
+        folder,
+        "/usr/local/bin"
+            | "/usr/local/sbin"
+            | "/usr/bin"
+            | "/usr/sbin"
+            | "/bin"
+            | "/sbin"
+            | "/opt/homebrew/bin"
+            | "~/bin"
+            | "$HOME/bin"
+            | "${HOME}/bin"
+    ) || [".local/bin", ".cargo/bin"].iter().any(|tail| {
+        folder.ends_with(&format!("/{tail}"))
+            || folder == format!("~/{tail}")
+            || folder == format!("$HOME/{tail}")
+    })
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -27581,6 +27956,84 @@ fn redirect_targets(words: &[String]) -> Vec<String> {
     targets
 }
 
+/// `content` with a space put before each redirection glued to the word in
+/// front of it, outside quotes: bash reads `curl -k>out`, `-k<in` and
+/// `--output-dir>log ~/.ssh` as the option and a redirection, while a rule
+/// reading words reads one word. A word of digits alone (`2>err`), a
+/// descriptor named in braces (`{fd}>x`) and a process substitution
+/// (`<(..)`, `>(..)`) are left as they are. Measured 2026-12-05: thirteen
+/// such spellings passed the rules of `-k` and of `--output-dir ~/.ssh`.
+pub(crate) fn redirects_unglued(content: &str) -> std::borrow::Cow<'_, str> {
+    if !content.contains(['<', '>']) {
+        return std::borrow::Cow::Borrowed(content);
+    }
+    let chars: Vec<char> = content.chars().collect();
+    let mut out = String::with_capacity(content.len() + 8);
+    let mut word = String::new();
+    let (mut single, mut double, mut escaped) = (false, false, false);
+    let mut changed = false;
+    for (at, &c) in chars.iter().enumerate() {
+        if escaped {
+            escaped = false;
+            out.push(c);
+            word.push(c);
+            continue;
+        }
+        if single {
+            single = c != '\'';
+            out.push(c);
+            word.push(c);
+            continue;
+        }
+        if c == '\\' {
+            escaped = true;
+            out.push(c);
+            word.push(c);
+            continue;
+        }
+        if double {
+            double = c != '"';
+            out.push(c);
+            word.push(c);
+            continue;
+        }
+        let next = chars.get(at + 1).copied();
+        let redirect_here = matches!(c, '<' | '>') || (c == '&' && next == Some('>'));
+        if redirect_here {
+            let glued = !word.is_empty()
+                && !word.chars().all(|w| w.is_ascii_digit())
+                && !(word.starts_with('{') && word.ends_with('}'))
+                && !word.ends_with('$')
+                && !(matches!(c, '<' | '>') && next == Some('('));
+            if glued {
+                out.push(' ');
+                changed = true;
+            }
+            word.clear();
+            out.push(c);
+            continue;
+        }
+        match c {
+            '\'' => {
+                single = true;
+                word.push(c);
+            }
+            '"' => {
+                double = true;
+                word.push(c);
+            }
+            ' ' | '\t' | '\n' | ';' | '|' | '&' | '(' | ')' => word.clear(),
+            _ => word.push(c),
+        }
+        out.push(c);
+    }
+    if changed {
+        std::borrow::Cow::Owned(out)
+    } else {
+        std::borrow::Cow::Borrowed(content)
+    }
+}
+
 fn remote_basename(word: &str) -> Option<String> {
     let lower = word.to_ascii_lowercase();
     if !lower.starts_with("http://") && !lower.starts_with("https://") {
@@ -27606,7 +28059,11 @@ fn download_output_targets(words: &[String]) -> Vec<String> {
     }
     let mut targets = redirect_targets(&words[command_index + 1..]);
     let redirected = targets.len();
-    let args = &words[command_index + 1..];
+    // The program's own arguments: bash takes the redirections out before
+    // it hands them over, so `--output-dir >log ~/.ssh` gives the option
+    // `~/.ssh`.
+    let (args_owned, _) = without_redirections(&words[command_index + 1..]);
+    let args = args_owned.as_slice();
     let mut index = 0usize;
     let mut remote_name = false;
     // The folder curl's `--output-dir` (wget's `-P`, `--directory-prefix`)
@@ -36183,7 +36640,8 @@ mod redirect_fallback_tests {
             "claude --setting-sources user,project -p 'x'",
             "claude --setting-sources 'user, project, local' -p 'x'",
             "claude --settings '{\"model\": \"opus\"}' -p 'x'",
-            "claude --settings ./team-settings.json -p 'x'",
+            // A settings file is read: the files that keep the hooks are in
+            // `tests/hook_config_any_write.rs`, with a folder of their own.
             "bash -c 'claude -p x'",
             "env -S 'claude -p x'",
             "echo $CLAUDE_CONFIG_DIR",
@@ -37037,7 +37495,7 @@ mod redirect_fallback_tests {
     /// what they hold could switch the hooks off.
     ///
     /// FAILS ON REVERT of the computed-text test in
-    /// `settings_value_drops_hooks` (the substitution lines pass) or of
+    /// `settings_value_effect` (the substitution lines pass) or of
     /// `reads_line_input` (the descriptor lines pass).
     #[test]
     fn settings_handed_through_a_descriptor_or_computed_are_refused() {
@@ -37059,13 +37517,10 @@ mod redirect_fallback_tests {
                 "{line}"
             );
         }
-        for line in [
-            "claude --settings ./team.json -p 'x'",
-            "claude --settings \"$SETTINGS_FILE\" -p 'x'",
-            "claude --settings ~/.claude/team.json -p \"$(cat prompt.md)\"",
-            "cat <(echo hi)",
-            "claude -p \"$(cat prompt.md)\"",
-        ] {
+        // A file named by a path is read where Claude Code reads it, and one
+        // that cannot be read is refused in words of its own: those lines
+        // are in `tests/hook_config_any_write.rs`.
+        for line in ["cat <(echo hi)", "claude -p \"$(cat prompt.md)\""] {
             assert_eq!(check_guard_self_disable(line), None, "{line}");
         }
     }
@@ -37178,12 +37633,13 @@ mod redirect_fallback_tests {
 
     /// Settings that add hooks add them beside the user's, the guard's hook
     /// included, and are ordinary; so is a settings file whose name says
-    /// hooks. Settings that switch hooks off or empty the guard's events
-    /// stay refused, however the switch is spelled.
+    /// hooks and whose text keeps them (read from a file of its own in
+    /// `tests/hook_config_any_write.rs`). Settings that switch hooks off or
+    /// empty the guard's events stay refused, however the switch is spelled.
     ///
     /// FAILS ON REVERT of `settings_drop_hooks` back to a test for the word
     /// `hooks` (the first ordinary lines are refused) or of the path test in
-    /// `settings_value_drops_hooks` (the file lines are refused).
+    /// `settings_value_effect` (the file named for a switch passes).
     #[test]
     fn settings_that_add_hooks_are_ordinary() {
         for line in [
@@ -37192,8 +37648,6 @@ mod redirect_fallback_tests {
             "claude --settings '{\"env\":{\"GREETING\":\"caf\\u00e9\"}}' -p 'x'",
             "claude --settings '{\"disableAllHooks\": false}' -p 'x'",
             "claude --settings '{\"strictPluginOnlyCustomization\": [\"skills\"]}' -p 'x'",
-            "claude --settings ./my-hooks.json -p 'x'",
-            "claude --settings ~/hooks/team.json -p 'x'",
         ] {
             assert_eq!(check_guard_self_disable(line), None, "{line}");
         }
@@ -38515,5 +38969,32 @@ mod rm_readings_kept {
                 format!("rm -rf /srv/{RM_READINGS_KEPT}")
             );
         });
+    }
+}
+
+#[cfg(test)]
+mod empty_quote_pairs {
+    use super::without_empty_quote_pairs as drop_pairs;
+
+    #[test]
+    fn a_pair_whose_first_quote_is_escaped_is_kept() {
+        assert_eq!(drop_pairs(r#"v "say \"hi\"""#), r#"v "say \"hi\"""#);
+        assert_eq!(drop_pairs(r"v it\''s'"), r"v it\''s'");
+        assert_eq!(drop_pairs(r"echo 'it'\''s'"), r"echo 'it'\''s'");
+    }
+
+    #[test]
+    fn an_empty_pair_is_dropped() {
+        assert_eq!(drop_pairs(r#"c""at x"#), "cat x");
+        assert_eq!(drop_pairs("r''m -rf /"), "rm -rf /");
+        assert_eq!(drop_pairs(r#"c\\""at x"#), r"c\\at x");
+        assert_eq!(drop_pairs("é''x"), "éx");
+    }
+
+    #[test]
+    fn the_reading_keeps_the_next_line_apart() {
+        let line = "v \"say \\\"hi\\\"\"\nv \"gzip -c x\"";
+        assert!(super::strip_shell_noops(line).contains("\"\nv \"gzip"));
+        assert!(super::normalize_command(line).contains("\"\nv \"gzip"));
     }
 }
