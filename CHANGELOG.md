@@ -62,9 +62,8 @@ What changes for you:
   a host the session did not name runs with a warning, as in the default
   posture. Downloading and running stays refused everywhere.
 
-The MCP proxy no longer refuses or breaks the ordinary work with a
-read-only catalogue server: list what it holds, ask by what it listed, read
-its long answers.
+The MCP proxy runs the ordinary work with a read-only catalogue server:
+list what it holds, ask by what it listed, read its long answers.
 
 - A key the server listed (a category, a tactic, a surface: words joined by
   `_` or `-`, no digit, no dot), handed back whole to a tool of the same
@@ -103,8 +102,7 @@ before.
 - Measured on the rules today: 83 rules name an ATLAS technique; 63 map to
   NIST AI RMF MEASURE and 47 to MAP (none to GOVERN or MANAGE); 20 resolve
   to no NIST subcategory because the pinned CoSAI map gives none for their
-  techniques. No shipped rule reads a shell line, so a shell verdict carries
-  no block yet.
+  techniques. MCP verdicts carry the block.
 
 MITRE ATLAS and ATT&CK are trademarks of The MITRE Corporation; InnerWarden
 is not affiliated with MITRE, NIST, OWASP or CoSAI.
