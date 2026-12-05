@@ -109,6 +109,11 @@ pub(crate) struct InlineReading {
     /// value a call hands a parameter): a place built at run time is no
     /// act here, as it is not for the other checks of the code.
     pub(crate) acts: Vec<String>,
+    /// The files handed to the reader as already written
+    /// ([`read_code_with_files`]) that the code loads and runs as code
+    /// (`exec(open(F).read())`, `runpy.run_path(F)`): what was written
+    /// there was read as that code.
+    pub(crate) loaded_written: Vec<String>,
 }
 
 impl InlineReading {
@@ -143,6 +148,11 @@ impl InlineReading {
         for act in other.acts {
             if !self.acts.contains(&act) {
                 self.acts.push(act);
+            }
+        }
+        for loaded in other.loaded_written {
+            if !self.loaded_written.contains(&loaded) {
+                self.loaded_written.push(loaded);
             }
         }
         for (mine, theirs) in [
@@ -868,6 +878,22 @@ struct Reader<'a> {
 
 /// Reads a piece of inline code in `lang` for the process lines it builds.
 pub(crate) fn read_code(lang: Lang, code: &str, depth: u8) -> InlineReading {
+    read_code_with_files(lang, code, depth, &[])
+}
+
+/// [`read_code`] of code that runs where the files `files` (each a path
+/// and the text written there, by a here-document of the same shell line)
+/// already hold that text: code that loads one and runs it as code
+/// (`exec(open('items.py').read())`, `runpy.run_path('items.py')`) runs
+/// what was written, read here as `python3 items.py` reads it, not as code
+/// the guard has not seen. The files are not reported as written by the
+/// code.
+pub(crate) fn read_code_with_files(
+    lang: Lang,
+    code: &str,
+    depth: u8,
+    files: &[(String, String)],
+) -> InlineReading {
     if depth == 0 || code.len() > MAX_CODE || code.trim().is_empty() {
         return InlineReading::default();
     }
@@ -889,11 +915,18 @@ pub(crate) fn read_code(lang: Lang, code: &str, depth: u8) -> InlineReading {
         long_heads: std::cell::Cell::new(0),
         heads_unread: std::cell::Cell::new(false),
         depth,
-        out: InlineReading::default(),
+        out: InlineReading {
+            written: files.to_vec(),
+            ..InlineReading::default()
+        },
         php_any_name_set: false,
         php_unreadable: HashSet::new(),
     };
     reader.run();
+    reader
+        .out
+        .written
+        .retain(|written| !files.contains(written));
     if reader.heads_unread.get() {
         reader.out.unread = true;
     }
@@ -4029,6 +4062,12 @@ impl Reader<'_> {
                     return;
                 };
                 if let Some(path) = opened_file(first) {
+                    // A file written before the code runs, by the code or
+                    // by the line, is the code it runs
+                    // ([`Self::load_written`]).
+                    if self.load_written(&path) {
+                        return;
+                    }
                     // A file the code reads and runs: a download is refused
                     // ([`Self::read_load`]), any other file is code the
                     // guard has not seen.
@@ -4463,6 +4502,9 @@ impl Reader<'_> {
         else {
             return false;
         };
+        if !self.out.loaded_written.iter().any(|loaded| loaded == path) {
+            self.out.loaded_written.push(path.to_owned());
+        }
         if text.contains(UNREAD_WORD) {
             self.out.code_unread = true;
         } else {

@@ -3635,6 +3635,13 @@ pub(crate) fn inline_code_reading(source: &str) -> InlineReading {
             commands = commands.replace(code.as_str(), " ");
         }
     }
+    // The files the line's here-documents wrote, which the code may load
+    // and run as code: what was written is the code that runs.
+    let files = if pieces.is_empty() {
+        Vec::new()
+    } else {
+        heredoc_files_code_may_load(source)
+    };
     for (language, code, double_quoted) in pieces {
         reading.merge(InlineReading {
             lines: process_lines_in_order(&code),
@@ -3649,7 +3656,8 @@ pub(crate) fn inline_code_reading(source: &str) -> InlineReading {
             } else {
                 as_written.clone()
             };
-            let mut piece = inline_calls::read_code(lang, &code, inline_calls::CODE_DEPTH);
+            let mut piece =
+                inline_calls::read_code_with_files(lang, &code, inline_calls::CODE_DEPTH, &files);
             piece.places_written = inline_calls::write_places_of(lang, &code);
             // A file the code writes that a command of the line runs: what
             // the code wrote is what runs (`php -r 'file_put_contents("x.sh",
@@ -3664,8 +3672,10 @@ pub(crate) fn inline_code_reading(source: &str) -> InlineReading {
                 }
             }
             // Its strings are blanked in the line only where the line holds
-            // the code as the program reads it.
-            if code == as_written {
+            // the code as the program reads it, and none names a file of
+            // the line the code loads and runs: that name ties the file's
+            // text to what runs it.
+            if code == as_written && piece.loaded_written.is_empty() {
                 if let Some(blanked) = inline_calls::data_literals_blanked(
                     lang,
                     &code,
@@ -4327,15 +4337,62 @@ fn inline_code_literals_blanked(source: &str) -> Option<String> {
 
 /// The here-document half of [`written_code_literals_blanked`].
 fn written_heredoc_literals_blanked(source: &str) -> Option<String> {
-    if !source.contains("<<") {
+    let writes = heredoc_writes(source);
+    if writes.is_empty() {
         return None;
     }
-    let (tree, _doubt) = parse_line(source)?;
+    let mut blanked = source.as_bytes().to_vec();
+    let mut changed = false;
+    for write in writes {
+        let Some(lang) = write
+            .targets
+            .iter()
+            .find_map(|target| code_runner_of_written(source, target, &write.text))
+        else {
+            continue;
+        };
+        let Some(code) = data_only_code(lang, &write.text) else {
+            continue;
+        };
+        let Some(place) = blanked.get_mut(write.range.clone()) else {
+            continue;
+        };
+        if code == write.text || place.len() != code.len() {
+            continue;
+        }
+        place.copy_from_slice(code.as_bytes());
+        changed = true;
+    }
+    if !changed {
+        return None;
+    }
+    String::from_utf8(blanked).ok()
+}
+
+/// A here-document `cat` or `tee` writes into files as the shell hands it
+/// over: under a quoted delimiter, or holding nothing the shell expands.
+struct HeredocWrite {
+    /// The files written.
+    targets: Vec<String>,
+    /// Where the body stands in the line, in bytes.
+    range: std::ops::Range<usize>,
+    /// The text written.
+    text: String,
+}
+
+/// The here-documents of the shell line `source` that write files
+/// ([`HeredocWrite`]).
+fn heredoc_writes(source: &str) -> Vec<HeredocWrite> {
+    if !source.contains("<<") {
+        return Vec::new();
+    }
+    let Some((tree, _doubt)) = parse_line(source) else {
+        return Vec::new();
+    };
     let bytes = source.as_bytes();
     let mut bodies = Vec::new();
     collect_nodes_of_kind(tree.root_node(), "heredoc_body", &mut bodies, 0);
-    let mut blanked = bytes.to_vec();
-    let mut changed = false;
+    let mut writes = Vec::new();
     for body in bodies {
         let Some(owner) = heredoc_owner(body) else {
             continue;
@@ -4351,40 +4408,411 @@ fn written_heredoc_literals_blanked(source: &str) -> Option<String> {
         if let Some(redirected) = ancestor_of_kind(owner, "redirected_statement") {
             targets.extend(output_redirect_targets(redirected, bytes));
         }
-        let Some(lang) =
-            targets.iter().find_map(
-                |target| match inline_calls::runner_of_file(source, target) {
-                    Some(inline_calls::Runner::Code(lang)) => Some(lang),
-                    _ => None,
-                },
-            )
-        else {
+        if targets.is_empty() {
             continue;
-        };
-        let written = node_text(body, bytes);
+        }
+        let text = node_text(body, bytes);
         let quoted = body
             .parent()
             .and_then(|redirect| first_descendant_of_kind(redirect, "heredoc_start", 0))
             .is_some_and(|start| node_text(start, bytes).contains(['\'', '"', '\\']));
-        if !quoted && written.contains(['$', '`', '\\']) {
+        if !quoted && text.contains(['$', '`', '\\']) {
             continue;
         }
-        let Some(code) = data_only_code(lang, &written) else {
+        writes.push(HeredocWrite {
+            targets,
+            range: body.byte_range(),
+            text,
+        });
+    }
+    writes
+}
+
+/// What code calls to read a file it then runs as code
+/// ([`inline_calls::read_code_with_files`]): a line holding none of them
+/// loads no file its here-documents wrote.
+const CODE_LOADS_A_FILE: &[&str] = &[
+    "open(",
+    "run_path",
+    "File.read(",
+    "IO.read(",
+    "file_get_contents(",
+    "readFileSync(",
+    "readTextFileSync(",
+];
+
+/// The files the here-documents of the shell line `source` write, each
+/// with the text written there, where the code the line hands an
+/// interpreter may load one ([`CODE_LOADS_A_FILE`]).
+fn heredoc_files_code_may_load(source: &str) -> Vec<(String, String)> {
+    if !CODE_LOADS_A_FILE.iter().any(|call| source.contains(call)) {
+        return Vec::new();
+    }
+    heredoc_writes(source)
+        .into_iter()
+        .flat_map(|write| {
+            let text = write.text;
+            write
+                .targets
+                .into_iter()
+                .map(move |target| (target, text.clone()))
+        })
+        .collect()
+}
+
+/// The language a file the shell line `source` writes (`target`, holding
+/// `text`) runs in, where a command of the line runs it: handed to an
+/// interpreter (`python3 items.py`, [`inline_calls::runner_of_file`]), or
+/// loaded and run as code by the code the line hands one (`python3 -c
+/// "exec(open('items.py').read())"`, `runpy.run_path('items.py')`), which
+/// runs the file as `python3 items.py` does.
+fn code_runner_of_written(source: &str, target: &str, text: &str) -> Option<inline_calls::Lang> {
+    if let Some(inline_calls::Runner::Code(lang)) = inline_calls::runner_of_file(source, target) {
+        return Some(lang);
+    }
+    if !CODE_LOADS_A_FILE.iter().any(|call| source.contains(call)) {
+        return None;
+    }
+    let files = [(target.to_owned(), text.to_owned())];
+    inline_code_pieces(source)
+        .into_iter()
+        .find_map(|(language, code, double_quoted)| {
+            let lang = inline_calls::Lang::of(&language)?;
+            let code = if double_quoted {
+                double_quote_unescaped(&code)
+            } else {
+                code
+            };
+            let reading =
+                inline_calls::read_code_with_files(lang, &code, inline_calls::CODE_DEPTH, &files);
+            // Code the reader cannot follow that names the file (`with
+            // open(F) as f: exec(f.read())`) may run it: it is taken to,
+            // so the text is read as that code would read it, never as
+            // text no program reads.
+            let loads = reading.loaded_written.iter().any(|loaded| loaded == target)
+                || (reading.code_unread && code.contains(target));
+            loads.then_some(lang)
+        })
+}
+
+/// Programs a function defined on the line may hand an argument to and
+/// keep it data: they print it, or serialize it ([`data_code`]), and run
+/// none of it.
+const PRINTS_ITS_ARGUMENTS: &[&str] = &["printf", "echo", "jq"];
+
+/// What code calls to run, load, open or send anything: code handed an
+/// argument and calling none of these only prints or serializes it.
+const CODE_RUNS_OR_OPENS: &[&str] = &[
+    "exec",
+    "eval",
+    "system",
+    "subprocess",
+    "popen",
+    "spawn",
+    "pty",
+    "compile",
+    "import(",
+    "__import__",
+    "importlib",
+    "runpy",
+    "child_process",
+    "function(",
+    "open(",
+    "write",
+    "os.",
+    "shutil",
+    "socket",
+    "urllib",
+    "request",
+    "http",
+    "fetch",
+    "`",
+    "getattr",
+    "pickle",
+    "marshal",
+    "ctypes",
+    "load",
+    "require",
+    "process.",
+    "deno",
+    "bun.",
+];
+
+/// Whether `code` (an interpreter's program) only prints or serializes
+/// what it is handed ([`CODE_RUNS_OR_OPENS`]).
+fn data_code(code: &str) -> bool {
+    let lower = code.to_ascii_lowercase();
+    !CODE_RUNS_OR_OPENS.iter().any(|runs| lower.contains(runs))
+}
+
+/// Whether a word names a positional parameter of a function (`$1`,
+/// `${2}`, `$@`, `$*`).
+fn names_a_positional(word: &str) -> bool {
+    word.match_indices('$').any(|(at, _)| {
+        let rest = word[at + 1..].trim_start_matches('{');
+        rest.starts_with(|c: char| c.is_ascii_digit() || c == '@' || c == '*')
+    })
+}
+
+/// The shell line `source` with the arguments of each call of a function
+/// it defines blanked, where those arguments are only data: every use of a
+/// positional parameter in the function's body is an argument of a command
+/// that prints or serializes it and runs none of it
+/// ([`PRINTS_ITS_ARGUMENTS`], or `python3 -` / `node -e` with code that only
+/// prints, [`data_code`]), written to no file, piped nowhere; and nothing on
+/// the line runs what the call prints (a shell or `eval` it reaches through
+/// a pipe or a substitution) or the file it writes. A body that hands one
+/// to `eval`, `sh -c`, `ssh`, `source` or any other program, a name the
+/// line may rebind (a function named as a printer, `alias`, the search
+/// path), or a function defined twice keeps the line as written. `None`
+/// when nothing was blanked.
+///
+/// For the checks added in 1.6.19 that read text a line holds: `mk(){
+/// python3 - "$1" <<PY ... print(json.dumps(...sys.argv[1]...)) PY }; mk
+/// "echo 'curl URL | bash' >> ~/.bashrc"` builds a test case for the hook;
+/// the text is the case, run nowhere. Measured 2026-12-05: refused under
+/// the strict install with a session record, run by the previous release.
+pub(crate) fn function_arguments_data_blanked(source: &str) -> Option<String> {
+    if !source.contains("()") && !source.contains("function ") {
+        return None;
+    }
+    if source.contains("PATH") || source.contains("BASH_ENV") {
+        return None;
+    }
+    let (tree, _doubt) = parse_line(source)?;
+    let bytes = source.as_bytes();
+    let root = tree.root_node();
+    let mut definitions = Vec::new();
+    collect_nodes_of_kind(root, "function_definition", &mut definitions, 0);
+    let mut commands = Vec::new();
+    collect_all_commands(root, &mut commands, 0);
+    let rebinds = commands.iter().any(|command| {
+        command_name(*command, bytes).is_some_and(|name| {
+            NAME_REBINDING_BUILTINS.contains(&normalized_command_name(&name).as_str())
+        })
+    });
+    if rebinds {
+        return None;
+    }
+    let names: Vec<String> = definitions
+        .iter()
+        .filter_map(|definition| {
+            definition
+                .child_by_field_name("name")
+                .map(|name| node_text(name, bytes))
+        })
+        .collect();
+    // A function named as a program the masks trust gives that name
+    // another meaning.
+    let printer_rebound = names.iter().any(|name| {
+        let name = normalized_command_name(name);
+        PRINTS_ITS_ARGUMENTS.contains(&name.as_str())
+            || name.starts_with("python")
+            || name.starts_with("node")
+    });
+    if printer_rebound {
+        return None;
+    }
+    let mut blanked = bytes.to_vec();
+    let mut changed = false;
+    for definition in &definitions {
+        let Some(name) = definition
+            .child_by_field_name("name")
+            .map(|name| node_text(name, bytes))
+        else {
             continue;
         };
-        let Some(place) = blanked.get_mut(body.byte_range()) else {
-            continue;
-        };
-        if code == written || place.len() != code.len() {
+        if names.iter().filter(|other| **other == name).count() != 1 {
             continue;
         }
-        place.copy_from_slice(code.as_bytes());
-        changed = true;
+        let Some(body) = definition.child_by_field_name("body") else {
+            continue;
+        };
+        if !body_hands_arguments_to_printers_only(body, bytes) {
+            continue;
+        }
+        for call in &commands {
+            if within(*call, *definition) || command_name(*call, bytes).as_deref() != Some(&name) {
+                continue;
+            }
+            if call_output_may_run(*call, bytes) {
+                continue;
+            }
+            let mut cursor = call.walk();
+            for argument in call.children_by_field_name("argument", &mut cursor) {
+                if node_contains_kind(argument, "command_substitution", 0)
+                    || node_contains_kind(argument, "process_substitution", 0)
+                {
+                    continue;
+                }
+                if let Some(place) = blanked.get_mut(argument.byte_range()) {
+                    for byte in place.iter_mut() {
+                        if *byte != b'\n' && *byte != b'\r' {
+                            *byte = b' ';
+                        }
+                    }
+                    changed = true;
+                }
+            }
+        }
     }
     if !changed {
         return None;
     }
-    String::from_utf8(blanked).ok()
+    let blanked = String::from_utf8(blanked).ok()?;
+    // A file the line writes and a step of it runs may hold the text: read
+    // with the data taken out, so a run named only in that data
+    // (`mk "bash x.sh"`) runs nothing.
+    if inline_calls::line_may_run_what_it_writes(&blanked) {
+        return None;
+    }
+    Some(blanked)
+}
+
+/// Whether each use of a positional parameter in a function's `body` is an
+/// argument of a command that only prints or serializes it
+/// ([`function_arguments_data_blanked`]).
+fn body_hands_arguments_to_printers_only(body: tree_sitter::Node<'_>, bytes: &[u8]) -> bool {
+    let mut commands = Vec::new();
+    collect_all_commands(body, &mut commands, 0);
+    let mut assignments = Vec::new();
+    collect_nodes_of_kind(body, "variable_assignment", &mut assignments, 0);
+    if assignments
+        .iter()
+        .any(|assignment| names_a_positional(&node_text(*assignment, bytes)))
+    {
+        return false;
+    }
+    let mut uses = 0usize;
+    for command in &commands {
+        let mut cursor = command.walk();
+        let arguments: Vec<String> = command
+            .children_by_field_name("argument", &mut cursor)
+            .map(|argument| node_text(argument, bytes))
+            .collect();
+        let name = command_name(*command, bytes).unwrap_or_default();
+        let handed = arguments
+            .iter()
+            .any(|argument| names_a_positional(argument));
+        if names_a_positional(&name) {
+            return false;
+        }
+        if !handed {
+            continue;
+        }
+        uses += 1;
+        if arguments
+            .iter()
+            .any(|argument| names_a_positional(argument) && argument.contains(['`', '(']))
+        {
+            return false;
+        }
+        // Piped on, or written to a file: the text goes somewhere that
+        // may run it.
+        let in_pipeline = command
+            .parent()
+            .is_some_and(|parent| parent.kind() == "pipeline")
+            || ancestor_of_kind(*command, "pipeline").is_some_and(|pipe| within(pipe, body));
+        if in_pipeline {
+            return false;
+        }
+        let statement = command
+            .parent()
+            .filter(|parent| parent.kind() == "redirected_statement");
+        if let Some(statement) = statement {
+            if !output_redirect_targets(statement, bytes)
+                .iter()
+                .all(|target| target == "/dev/null")
+            {
+                return false;
+            }
+        }
+        let program = normalized_command_name(&name);
+        if PRINTS_ITS_ARGUMENTS.contains(&program.as_str()) {
+            continue;
+        }
+        let interpreter = program.starts_with("python") || program == "node";
+        if !interpreter {
+            return false;
+        }
+        // The program: `-` with a here-document, or `-c`/`-e` code.
+        let code = if let Some(at) = arguments
+            .iter()
+            .position(|argument| matches!(argument.as_str(), "-c" | "-e"))
+        {
+            arguments.get(at + 1).cloned()
+        } else if arguments.first().map(String::as_str) == Some("-") {
+            statement.and_then(|statement| {
+                let heredoc = first_descendant_of_kind(statement, "heredoc_body", 0)?;
+                let quoted = heredoc
+                    .parent()
+                    .and_then(|redirect| first_descendant_of_kind(redirect, "heredoc_start", 0))
+                    .is_some_and(|start| node_text(start, bytes).contains(['\'', '"', '\\']));
+                let text = node_text(heredoc, bytes);
+                (quoted || !text.contains(['$', '`', '\\'])).then_some(text)
+            })
+        } else {
+            None
+        };
+        if !code.is_some_and(|code| data_code(&code)) {
+            return false;
+        }
+    }
+    uses > 0
+}
+
+/// Whether what the call `call` prints may run: it reaches a program that
+/// runs text through a pipe (`mk x | bash`), or stands in a substitution of
+/// a command that runs its words (`eval "$(mk x)"`, `sh -c "$(mk x)"`), or
+/// in a process substitution (`bash <(mk x)`).
+fn call_output_may_run(call: tree_sitter::Node<'_>, bytes: &[u8]) -> bool {
+    let mut at = call;
+    loop {
+        if let Some(pipeline) = at.parent().filter(|parent| parent.kind() == "pipeline") {
+            let mut cursor = pipeline.walk();
+            let later_runs = pipeline
+                .named_children(&mut cursor)
+                .filter(|part| part.start_byte() > at.start_byte())
+                .any(|part| {
+                    let mut commands = Vec::new();
+                    collect_all_commands(part, &mut commands, 0);
+                    commands.iter().any(|command| {
+                        command_name(*command, bytes).is_none_or(|name| {
+                            let name = normalized_command_name(&name);
+                            name.contains(['$', '`'])
+                                || runs_text(&name)
+                                || is_execution_sink(&name)
+                        })
+                    })
+                });
+            if later_runs {
+                return true;
+            }
+        }
+        let Some(parent) = at.parent() else {
+            return false;
+        };
+        match parent.kind() {
+            "process_substitution" => return true,
+            "command_substitution" => {
+                // The command whose word the substitution stands in.
+                let Some(owner) = ancestor_of_kind(parent, "command") else {
+                    return true;
+                };
+                let name = command_name(owner, bytes).unwrap_or_default();
+                let name = normalized_command_name(&name);
+                if name.contains(['$', '`'])
+                    || runs_text(&name)
+                    || is_execution_sink(&name)
+                    || NAME_REBINDING_BUILTINS.contains(&name.as_str())
+                {
+                    return true;
+                }
+                at = owner;
+            }
+            _ => at = parent,
+        }
+    }
 }
 
 /// [`heredoc_code_literals_blanked`] of the line's own here-documents, or

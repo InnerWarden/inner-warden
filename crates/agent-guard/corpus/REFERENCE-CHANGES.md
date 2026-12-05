@@ -872,3 +872,16 @@ harmless. A malicious or `must_refuse` line cannot be waived here.
   connects is no fetch for the reading past the levels the guard reads; a
   socket read from, handed to a descriptor or a process, or code that runs
   anything stays a fetch. No case of another corpus moved to allow.
+- 2026-12-05: harmless-proven: loaded-code-env-flow-2026-12/lf-001,
+  loaded-code-env-flow-2026-12/lf-002 go from deny to allow and
+  loaded-code-env-flow-2026-12/lf-003 from review to allow, new lines that
+  the previous release ran or held only for review. A file a here-document
+  wrote that the line's code loads and runs as code (`exec(open(F).read())`,
+  `compile`, `runpy.run_path`) is read as that code, as `python3 F` is: a
+  data list whose notes name another process's environment opens nothing,
+  and a loaded file that opens the path is refused as before
+  (lf-101, lf-102). After a `.env` load a network client reads the file
+  only where a value the line did not write out reaches it: a header the
+  line set to written text sends nothing the file held, and a loaded value
+  or the environment piped to the client stays a read (lf-103, lf-104).
+  No case of another corpus moved to allow.

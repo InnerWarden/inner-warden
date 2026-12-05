@@ -99,6 +99,28 @@ fn loaded_for_use(read: &crate::shell_words::Line, at: usize) -> bool {
         .flat_map(|command| command.words.iter().take_while(|word| is_assignment(word)))
         .filter_map(|word| word.text.split_once('=').map(|(name, _)| name))
         .collect();
+    // The names every assignment of the line sets to text written out
+    // (`H="x-api-key: abc"`): a network client handed one of them sends
+    // nothing the file held. One set from a value (`H="$API_KEY"`,
+    // `H=$(cat k)`) anywhere on the line may carry it.
+    let literal: Vec<&str> = set_here
+        .iter()
+        .copied()
+        .filter(|name| {
+            commands
+                .iter()
+                .flat_map(|command| command.words.iter().take_while(|word| is_assignment(word)))
+                .filter(|word| {
+                    word.text
+                        .split_once('=')
+                        .is_some_and(|(set, _)| set == *name)
+                })
+                .all(|word| {
+                    let value = word.text.split_once('=').map_or("", |(_, value)| value);
+                    !value.contains(['$', '`']) && word.substitutions.is_empty()
+                })
+        })
+        .collect();
     // A load no command after it uses (only `set +a` follows) hands the
     // values to nothing: it stays what it was read as.
     let used = commands[at + 1..].iter().any(|command| {
@@ -122,21 +144,49 @@ fn loaded_for_use(read: &crate::shell_words::Line, at: usize) -> bool {
     if !used {
         return false;
     }
-    !commands[at + 1..].iter().any(|command| {
-        command.writes_file || shows_values(&command.words, &command.inputs, &set_here, 0)
-    }) && !read.nested.iter().any(|nested| {
-        read_line(nested)
-            .commands
-            .iter()
-            .any(|command| shows_values(&command.words, &command.inputs, &set_here, 1))
-    })
+    !commands[at + 1..]
+        .iter()
+        .any(|command| command.writes_file || shows_values(command, &set_here, &literal, 0))
+        && !read.nested.iter().any(|nested| {
+            read_line(nested)
+                .commands
+                .iter()
+                .any(|command| shows_values(command, &set_here, &literal, 1))
+        })
 }
 
 /// Programs that print or send what they are handed, or every variable.
 const SHOWS: &[&str] = &[
-    "env", "printenv", "compgen", "cat", "tee", "curl", "wget", "nc", "ncat", "netcat", "socat",
-    "telnet", "scp", "sftp", "ftp", "rsync", "http", "https", "xh", "mail", "sendmail",
+    "env", "printenv", "compgen", "cat", "tee", "scp", "sftp", "ftp", "rsync", "mail", "sendmail",
 ];
+
+/// Network clients: they send a value a load exported when it reaches
+/// them ([`carries_a_value`]), and nothing else of the file.
+const NETWORK_CLIENTS: &[&str] = &[
+    "curl", "wget", "nc", "ncat", "netcat", "socat", "telnet", "http", "https", "xh",
+];
+
+/// Whether a network client, handed `words` after its name, takes a value
+/// the load may have set: a word that names a variable the line does not
+/// set to text written out (`-d "$SECRET"`, a header, a URL), a
+/// substitution, or input of its own (a here-document, a here-string, a
+/// file on `<`). `curl -H "$H"` with `H="x-api-key: abc"` set on the line
+/// sends nothing the file held. What a pipe hands it is judged at the
+/// command that prints it (`env | curl -d @- h`).
+fn carries_a_value(
+    command: &crate::shell_words::Command,
+    words: &[Word],
+    literal: &[&str],
+) -> bool {
+    !command.inputs.is_empty()
+        || !command.reads.is_empty()
+        || words.iter().any(|word| {
+            names_a_variable(&word.text, literal)
+                || word.text.contains("$(")
+                || word.text.contains('`')
+                || !word.substitutions.is_empty()
+        })
+}
 
 /// Programs that print the words they are handed: they show a value when a
 /// word names a variable the line does not set itself.
@@ -166,11 +216,21 @@ const INLINE_CODE: &[&str] = &[
 /// alone, `export`, `declare` or `typeset` with nothing or `-p`, an
 /// interpreter handed code that shows them ([`code_shows_values`]), or code
 /// the line does not show (a file on its input, a word it expands).
-fn shows_values(words: &[Word], inputs: &[String], set_here: &[&str], depth: u8) -> bool {
+fn shows_values(
+    command: &crate::shell_words::Command,
+    set_here: &[&str],
+    literal: &[&str],
+    depth: u8,
+) -> bool {
+    let words = &command.words;
+    let inputs = &command.inputs;
     for (at, word) in words.iter().enumerate() {
         let name = word.text.rsplit('/').next().unwrap_or("");
         let next = words.get(at + 1).map(|word| word.text.as_str());
         if SHOWS.contains(&name) {
+            return true;
+        }
+        if NETWORK_CLIENTS.contains(&name) && carries_a_value(command, &words[at + 1..], literal) {
             return true;
         }
         if PRINTS.contains(&name)
@@ -219,8 +279,7 @@ fn shows_values(words: &[Word], inputs: &[String], set_here: &[&str], depth: u8)
         if depth < MAX_DEPTH && word.text.contains(char::is_whitespace) {
             let inner = read_line(&word.text);
             if inner.commands.iter().any(|command| {
-                command.writes_file
-                    || shows_values(&command.words, &command.inputs, set_here, depth + 1)
+                command.writes_file || shows_values(command, set_here, literal, depth + 1)
             }) {
                 return true;
             }

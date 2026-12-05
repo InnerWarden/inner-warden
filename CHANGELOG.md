@@ -28,12 +28,20 @@ What changes for you:
   use (with every variable exported, or named by the command that uses it,
   a here-document's code handed the value included) are not reads of the
   file. A value printed after the load, `env`, `printenv`, a network
-  client, or code that reads the environment, runs a program or prints
-  what it was handed still is. One read of a secret is charged once.
+  client handed a value the line did not write out (`curl -d "$SECRET"`,
+  the environment on its input), or code that reads the environment, runs
+  a program or prints what it was handed still is. A client handed only
+  what the line set to written text (`H="x-api-key: k"; curl -H "$H"`)
+  sends nothing of the file. One read of a secret is charged once.
 - The strings of code that opens and runs nothing, and text a line only
   writes to a file, are data: a list of example paths a script only
   counts reads no other process's environment, and a URL in such text is
-  no download. A socket that only connects is no fetch. A download piped
+  no download. A file a here-document wrote that code loads and runs
+  (`exec(open(F).read())`, `runpy.run_path(F)`) is read as that code, as
+  `python3 F` is. Text a function of the line only prints or serializes
+  (`printf`, `jq`, `python3 -` that prints JSON) is data; one whose body
+  hands it to `eval`, a shell or `ssh` runs it. A URL only in text the
+  shell reads as data (a comment, a commit message) is no download. A socket that only connects is no fetch. A download piped
   into a script of the project warns as before. `curl -k>out` and
   `--output-dir>log ~/.ssh` are read as the option and the redirection.
 - An agent's settings edited in place by `yq -i`, gawk's `inplace`, `ex`,

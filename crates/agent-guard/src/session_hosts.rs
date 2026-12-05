@@ -197,14 +197,38 @@ fn fetches(line: &str) -> bool {
 ///
 /// A URL that stands only in text the line writes to a file as data
 /// ([`without_written_text`]) is no fetch of this line.
+///
+/// Nor is one that stands only in text the shell projection masks as data
+/// (what `echo` or `printf` print, a here-document `cat` writes, the data a
+/// `curl` posts, a comment): this check is new in 1.6.19, so what the masks
+/// hide counts only where the projection keeps it in view as text that
+/// runs (handed to a shell or an interpreter, a substitution, a file the
+/// line runs). Whatever puts the masks in doubt for the older rules, a
+/// host that only that doubt would show raises nothing here. A line the
+/// grammar cannot read is read as written, as before.
 pub fn fetched_hosts(line: &str) -> Vec<String> {
     if !line.contains("://") {
         return Vec::new();
     }
-    match without_written_text(line, 0, true) {
+    let mut hosts = match without_written_text(line, 0, true) {
         Some(run) => hosts_in(&run),
         None => hosts_in(line),
+    };
+    if hosts.is_empty() {
+        return hosts;
     }
+    // A line that may run what it writes (a later step runs the file, a
+    // place that runs on its own, a target the shell builds) keeps its
+    // written text in view: that text may reach a run.
+    if crate::shell::line_may_run_what_it_writes(line) {
+        return hosts;
+    }
+    let projection = crate::shell::project(line);
+    if projection.parsed {
+        let shown = projection.scan.to_ascii_lowercase();
+        hosts.retain(|host| shown.contains(host.as_str()));
+    }
+    hosts
 }
 
 /// How deep the lines a line holds (`ssh h '...'`, `bash -c "..."`, a
@@ -222,13 +246,20 @@ const WRITTEN_TEXT_DEPTH: u8 = 4;
 /// URL | bash' >> ~/.bashrc` into a file as the text to judge was taken for
 /// a download from that URL, and refused under the strict install.
 fn without_written_text(line: &str, depth: u8, outer_data_ok: bool) -> Option<String> {
+    // The text handed to a function of the line that only prints or
+    // serializes it is no fetch, at each level a line holds
+    // ([`crate::shell::function_arguments_data_blanked`]).
+    let blanked = outer_data_ok
+        .then(|| crate::shell::function_arguments_data_blanked(line))
+        .flatten();
+    let line = blanked.as_deref().unwrap_or(line);
     let read = crate::shell_words::read_line(line);
     // A line held by one that may run what it writes keeps its text too:
     // `bash -c 'echo ... > f'; sh f`.
     let data_ok = outer_data_ok && !crate::shell::line_may_run_what_it_writes(line);
     // A line this one holds writes for a step of this one to run.
     let inner_ok = data_ok && !crate::shell::line_may_run_a_written_file(line);
-    let mut found = false;
+    let mut found = blanked.is_some();
     let mut out: Vec<String> = Vec::new();
     for command in &read.commands {
         let words: Vec<String> = command.words.iter().map(|w| w.text.clone()).collect();
