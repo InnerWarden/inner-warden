@@ -359,3 +359,35 @@ describe("the span a newest case opens in", () => {
     expect(latestCaseWindow({ at: "2026-09-27T12:00:05Z" }, "24h", now)).toBe("24h");
   });
 });
+
+/**
+ * The server lane on a Community host: an offer that fills the card, under
+ * the Warden's mark, only where Pro installs (a Linux host). Off Linux the
+ * lane is not drawn, and the grid holds the lanes the host has.
+ */
+describe("the server lane on a Community host", () => {
+  afterEach(async () => {
+    const { setPlanOf, setHostOsOf } = await import("../plan-of");
+    setPlanOf("pro");
+    setHostOsOf("other");
+  });
+
+  it("is a full Pro offer on Linux, linking to what Pro adds there", async () => {
+    const { setPlanOf, setHostOsOf } = await import("../plan-of");
+    setPlanOf("community");
+    setHostOsOf("linux");
+    const html = renderToStaticMarkup(<LaneCards cards={cards} edition="enterprise" />);
+    expect(html).toContain('data-pro-card=""');
+    expect(html).toContain('href="?view=pro&amp;about=server"');
+    expect(html).toContain("InnerWarden Pro");
+  });
+
+  it("is not drawn off Linux", async () => {
+    const { setPlanOf, setHostOsOf } = await import("../plan-of");
+    setPlanOf("community");
+    setHostOsOf("macos");
+    const html = renderToStaticMarkup(<LaneCards cards={cards} edition="enterprise" />);
+    expect(html).not.toContain("data-pro-card");
+    expect(html).not.toContain('data-lane-card="server_attacks"');
+  });
+});

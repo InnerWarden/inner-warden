@@ -5,12 +5,13 @@ import {
   IDENTITY_TOOLTIP,
   LIVE_OBSERVATION_MAX_AGE_SECS,
   agentDisplay,
-  agentsCardSpanClass,
-  agentsGridClass,
+  agentsSummary,
   discoveryFootnote,
   guardrailObservation,
   guardrailStatusLine,
   identityTooltip,
+  openFromAddress,
+  orderAgents,
 } from "./Agents";
 
 const NOW = Date.UTC(2026, 7, 7, 12, 0, 0);
@@ -156,46 +157,30 @@ describe("the empty state names the next step", () => {
 });
 
 /**
- * The half empty box. One agent used to take exactly half the page under a flat
- * `lg:grid-cols-2`, leaving a card-sized hole beside it; three agents left the
- * same hole beside the third. The grid now asks for no more columns than it has
- * cards, and a trailing card in an odd row widens to close the gap.
+ * Many agents. Cards two to a row turned five agents into a page of tall
+ * boxes in the host's order, with the one that needed a person anywhere in
+ * it. The screen is now one list, a row per agent, the ones to act on first.
+ *
+ * FAILS ON REVERT: order by the host's order, or count an agent configured
+ * and never seen as working.
  */
-describe("the agent grid fills the row it is given", () => {
-  it("gives a single agent the whole width", () => {
-    expect(agentsGridClass(1)).toBe("grid gap-4");
-    expect(agentsCardSpanClass(0, 1)).toBe("");
+describe("the agent list, at any count", () => {
+  const seen = subject({ agent_id: "b", product: "Codex", guardrail_last_observed_at: new Date(NOW - 60_000).toISOString(), guardrail_recorded_activity: 4 });
+  const never = subject({ agent_id: "c", product: "Cursor" });
+  const none = subject({ agent_id: "d", product: "Aider", guardrail_mode: null, guardrail_configured_at: null, guardrail_recorded_activity: null });
+
+  it("puts the agent with no guardrail first and the one seen working last", () => {
+    expect(orderAgents([seen, never, none], NOW).map((row) => row.agent_id)).toEqual(["d", "c", "b"]);
   });
 
-  it("splits the row between two agents", () => {
-    expect(agentsGridClass(2)).toBe("grid gap-4 lg:grid-cols-2");
-    expect(agentsCardSpanClass(0, 2)).toBe("");
-    expect(agentsCardSpanClass(1, 2)).toBe("");
+  it("says how many were seen working, and never counts intent as working", () => {
+    expect(agentsSummary([seen, never, none], NOW)).toBe("3 agents: 1 seen working in the last day, 1 with no guardrail recorded, 1 configured, not seen working.");
+    expect(agentsSummary([never], NOW)).toBe("1 agent: 0 seen working in the last day, 1 configured, not seen working.");
   });
 
-  it("widens the trailing card at every odd count so no cell is left empty", () => {
-    for (const count of [3, 5, 7, 9]) {
-      expect(agentsGridClass(count)).toBe("grid gap-4 lg:grid-cols-2");
-      expect(agentsCardSpanClass(count - 1, count)).toBe("lg:col-span-2");
-      for (let index = 0; index < count - 1; index += 1) expect(agentsCardSpanClass(index, count)).toBe("");
-    }
-  });
-
-  it("leaves even counts alone, because they already fill both columns", () => {
-    for (const count of [2, 4, 6, 12]) {
-      for (let index = 0; index < count; index += 1) expect(agentsCardSpanClass(index, count)).toBe("");
-    }
-  });
-
-  it("is one column below the lg breakpoint at every count from 1 to 6", () => {
-    for (const count of [1, 2, 3, 4, 5, 6]) {
-      for (const token of agentsGridClass(count).split(" ")) {
-        expect(token === "grid" || token === "gap-4" || token.startsWith("lg:")).toBe(true);
-      }
-      for (let index = 0; index < count; index += 1) {
-        const span = agentsCardSpanClass(index, count);
-        if (span !== "") expect(span.startsWith("lg:")).toBe(true);
-      }
-    }
+  it("opens the one agent there is, or the one the address names", () => {
+    expect(openFromAddress([seen], "")).toBe("b");
+    expect(openFromAddress([seen, never], "?agent=c")).toBe("c");
+    expect(openFromAddress([seen, never], "?agent=zzz")).toBeNull();
   });
 });

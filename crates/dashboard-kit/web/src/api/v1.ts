@@ -158,6 +158,8 @@ export type DashboardBootstrap = {
   schema_version: typeof DASHBOARD_SCHEMA_VERSION;
   generated_at: string;
   edition: "community" | "enterprise";
+  /** The plan this host runs (one layout for both); absent from a Pro host older than the field. */
+  plan?: "community" | "pro";
   product_version: string;
   community_contract: VersionRef;
   assurance_matrix: VersionRef | null;
@@ -257,6 +259,14 @@ export type ProtectionLayer = {
   // fall back to the claim_state reading. See dispositionOf in Posture.
   disposition?: LayerDisposition;
   disposition_reason?: string;
+  // The command this control waits on: set only when it does nothing at all
+  // until the reader runs it (a guard not turned on). The onward offer a
+  // control that watches on purpose makes ("when you are ready for it to
+  // block") is null: it is doing what it was told, so it waits on nobody.
+  // The host counts its verdict's `waiting` off this field, so the screen
+  // puts its "Your step" badge where this is set, never where it guesses.
+  // Absent from an older agent; null when the host requires nothing.
+  required_next_step?: string | null;
   effective_mode: EffectiveMode;
   // The configured/armed intent, independent of runtime verification. When
   // effective_mode is "unknown" because active containment is not fully
@@ -349,6 +359,27 @@ export type AgentLayerReport = {
   summary: string;
 };
 
+/** `posture.verdict` on the wire. `summary` carries the same sentence. */
+export type PostureVerdict = {
+  total: number;
+  protecting: number;
+  /** Reported proven, but the host's own claim does not carry it now. */
+  containing_unproven: number;
+  working: number;
+  not_enabled: number;
+  cannot_verify: number;
+  needs_operator: number;
+  /** Protecting, containing and working: what a ring may light. Never called "working". */
+  on: number;
+  /** Controls waiting on a person or carrying their command, each counted once. */
+  waiting: number;
+  /** The layer ids counted in `containing_unproven`. */
+  softened: string[];
+  sentence: string;
+  /** The sentence says "Nothing needs you.": the only verdict a screen may call calm. */
+  calm: boolean;
+};
+
 export type DashboardPosture = {
   schema_version: typeof DASHBOARD_SCHEMA_VERSION;
   generated_at: string;
@@ -371,6 +402,15 @@ export type DashboardPosture = {
   enforcing_count?: number;
   /** Total controls the host counted, the denominator of `enforcing_count`. */
   control_count?: number;
+  /**
+   * The one verdict about the host's guards, counted by the host off the
+   * layers it serves after the same softening the page's assurance veto
+   * applies. The ring, the Host guards card and the last-step panel read it,
+   * so the same guards never get two verdicts on one page. Absent from a
+   * Community or older host, and dropped whole when its parts do not add up:
+   * the page then counts the layers itself, as it did before.
+   */
+  verdict?: PostureVerdict;
   /**
    * The on-device model, in its own section rather than in `layers`.
    *
@@ -505,6 +545,30 @@ export type AgentSubject = {
    * absent from every producer but Active Defence (see `AgentKernel`).
    */
   kernel?: AgentKernel;
+  /**
+   * A person's stop holds the agent (`held`), or nothing of its systemd unit
+   * runs (`stopped`), as the host read it. Absent when the agent runs, has no
+   * unit, or was not read: absence is never read as running or stopped. Only
+   * Active Defence sends it.
+   */
+  hold?: AgentHold;
+};
+
+/** A step the host writes for a person: what it does, the command, one line on it. */
+export type AgentStep = { label: string; command: string; line: string };
+
+/**
+ * `frozen` is the unit's freezer as read (`null`: not read). `words` is the
+ * host's own sentence for the row. Only a held agent carries `resume_step`,
+ * the person's way to let it run again; InnerWarden did not stop a
+ * `stopped` one, so it has none.
+ */
+export type AgentHold = {
+  state: "held" | "stopped";
+  unit: string;
+  frozen: boolean | null;
+  words: string;
+  resume_step?: AgentStep;
 };
 
 export type AgentInventory = {

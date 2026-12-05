@@ -3,6 +3,7 @@ import {
   DASHBOARD_SCHEMA_VERSION,
   PLAN_STATES,
   type AgentCapabilityState,
+  type AgentHold,
   type AgentInventory,
   type AgentKernel,
   type AgentLayerReport,
@@ -272,6 +273,11 @@ function layer(value: unknown, path: string): ProtectionLayer {
     ...(item.disposition_reason === undefined
       ? {}
       : { disposition_reason: text(item.disposition_reason, `${path}.disposition_reason`) }),
+    // Kept for the same reason: rebuilt field by field, a required command the
+    // host sent would die here and the badge would go back to a guess.
+    ...(item.required_next_step === undefined
+      ? {}
+      : { required_next_step: nullableText(item.required_next_step, `${path}.required_next_step`) }),
     effective_scope: array(item.effective_scope, `${path}.effective_scope`, scope), covered_action_classes: stringArray(item.covered_action_classes, `${path}.covered_action_classes`),
     known_gaps: array(item.known_gaps, `${path}.known_gaps`, gap),
     freshness: freshness(item.freshness, `${path}.freshness`),
@@ -381,6 +387,7 @@ export function parseDashboardBootstrap(value: unknown): DashboardBootstrap {
     ...(access === undefined ? {} : { dashboard_access: access }),
     ...(auditTrail === undefined ? {} : { audit_trail_view: auditTrail }),
     ...(plan === undefined ? {} : { plan_notice: plan }),
+    ...(item.plan === "community" || item.plan === "pro" ? { plan: item.plan } : {}),
     schema_version: DASHBOARD_SCHEMA_VERSION, generated_at: text(item.generated_at, "bootstrap.generated_at"),
     edition: oneOf(item.edition, ["community", "enterprise"] as const, "bootstrap.edition"), product_version: text(item.product_version, "bootstrap.product_version"),
     community_contract: versionRef(item.community_contract, "bootstrap.community_contract"),
@@ -490,7 +497,45 @@ export function parseDashboardPosture(value: unknown): DashboardPosture {
     // failed when malformed: the tally is a split that must add up, and one
     // that does not is no reason to lose every host control above it.
     ...agentCommandsOf(item.agent_commands),
+    ...postureVerdictOf(item.verdict),
   };
+}
+
+const VERDICT_LAYER = /^[a-z0-9][a-z0-9_.-]{0,127}$/;
+// Control and format characters, including the invisible ones that can hide
+// words inside a sentence that looks short.
+const VERDICT_HIDDEN = /[\u0000-\u001f\u007f-\u009f\u00ad\u061c\u180e\u200b-\u200f\u202a-\u202e\u2060-\u206f\ufeff\ufff9-\ufffb]/u;
+
+function verdictCount(value: unknown): number | undefined {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0 ? value : undefined;
+}
+
+/**
+ * PURE. The host's verdict, or nothing. Dropped whole, never repaired: when
+ * its parts do not add up to its total, `on` is not what it lights,
+ * `softened` does not name each softened control, or it calls itself calm
+ * over a control that waits, a screen saying it would be the contradiction it
+ * exists to end. The page then counts the layers as it did before.
+ */
+export function postureVerdictOf(value: unknown): Pick<DashboardPosture, "verdict"> {
+  if (value === null || typeof value !== "object" || Array.isArray(value)) return {};
+  const v = value as Record<string, unknown>;
+  const keys = ["total", "protecting", "containing_unproven", "working", "not_enabled", "cannot_verify", "needs_operator", "on", "waiting"] as const;
+  const n = {} as Record<(typeof keys)[number], number>;
+  for (const key of keys) {
+    const count = verdictCount(v[key]);
+    if (count === undefined) return {};
+    n[key] = count;
+  }
+  const parts = n.protecting + n.containing_unproven + n.working + n.not_enabled + n.cannot_verify + n.needs_operator;
+  if (parts !== n.total || n.on !== n.protecting + n.containing_unproven + n.working || n.waiting > n.total) return {};
+  if (!Array.isArray(v.softened) || v.softened.length !== n.containing_unproven) return {};
+  if (!v.softened.every((id) => typeof id === "string" && VERDICT_LAYER.test(id))) return {};
+  if (typeof v.sentence !== "string" || typeof v.calm !== "boolean") return {};
+  const sentence = v.sentence.trim();
+  if (sentence.length === 0 || sentence.length > 300 || VERDICT_HIDDEN.test(sentence)) return {};
+  if (v.calm !== sentence.endsWith("Nothing needs you.") || (v.calm && (n.waiting > 0 || n.needs_operator > 0))) return {};
+  return { verdict: { ...n, softened: v.softened as string[], sentence, calm: v.calm } };
 }
 
 function metricValue(value: unknown, path: string): Metric["value"] {
@@ -634,6 +679,48 @@ function agentKernelOf(value: unknown, path: string): Pick<AgentSubject, "kernel
   }
 }
 
+const HOLD_UNIT = /^[A-Za-z0-9][A-Za-z0-9._:@-]{0,250}\.service$/;
+
+function holdWords(value: unknown, path: string, max: number): string {
+  const words = text(value, path);
+  if (words.trim() === "") throw new Error(`${path}: empty`);
+  if (words.length > max) throw new Error(`${path}: longer than ${max} characters`);
+  return words;
+}
+
+function agentHold(value: unknown, path: string): AgentHold {
+  const item = record(value, path);
+  const state = oneOf(item.state, ["held", "stopped"] as const, `${path}.state`);
+  if (typeof item.unit !== "string" || !HOLD_UNIT.test(item.unit)) throw new Error(`${path}.unit: not a systemd service unit`);
+  if (item.frozen !== null && typeof item.frozen !== "boolean") throw new Error(`${path}.frozen: expected a boolean or null`);
+  const words = holdWords(item.words, `${path}.words`, 300);
+  if (item.resume_step === undefined) return { state, unit: item.unit, frozen: item.frozen, words };
+  // Only a held agent has a way back to offer; InnerWarden did not stop a stopped one.
+  if (state === "stopped") throw new Error(`${path}.resume_step: a stopped agent has no resume step`);
+  const step = record(item.resume_step, `${path}.resume_step`);
+  return {
+    state,
+    unit: item.unit,
+    frozen: item.frozen,
+    words,
+    resume_step: {
+      label: holdWords(step.label, `${path}.resume_step.label`, 120),
+      command: holdWords(step.command, `${path}.resume_step.command`, 400),
+      line: holdWords(step.line, `${path}.resume_step.line`, 300),
+    },
+  };
+}
+
+/** `hold` when it is there and holds its shape; nothing otherwise: a malformed one is dropped alone, as if not read. */
+function agentHoldOf(value: unknown, path: string): Pick<AgentSubject, "hold"> {
+  if (value === undefined || value === null) return {};
+  try {
+    return { hold: agentHold(value, path) };
+  } catch {
+    return {};
+  }
+}
+
 function agentSubject(value: unknown, path: string): AgentSubject {
   const item = record(value, path);
   const parsed: AgentSubject = {
@@ -656,6 +743,7 @@ function agentSubject(value: unknown, path: string): AgentSubject {
     guardrail_recorded_activity: item.guardrail_recorded_activity === undefined ? null : nullableInteger(item.guardrail_recorded_activity, `${path}.guardrail_recorded_activity`),
     guardrail_last_observed_at: item.guardrail_last_observed_at === undefined ? null : nullableText(item.guardrail_last_observed_at, `${path}.guardrail_last_observed_at`),
     ...agentKernelOf(item.kernel, `${path}.kernel`),
+    ...agentHoldOf(item.hold, `${path}.hold`),
   };
   if (parsed.identity_confidence === "host_verified"
     && !parsed.identity_evidence.some((entry) => entry.integrity === "verified")) {

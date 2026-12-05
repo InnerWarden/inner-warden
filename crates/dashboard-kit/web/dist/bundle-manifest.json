@@ -1,21 +1,71 @@
 {
   "schema": "innerwarden.dashboard.bundle.v1",
-  "source_digest": "sha256:9940e695c61b46c7ef6526dbd1cd0841a8b98c127d2a20bb7b6be75a7d64bb3f",
+  "source_digest": "sha256:00ed4f61e5344f7fa25252d0595861001817fd8c243dbd3e2a8f350d3b547f59",
   "entrypoint": "index.html",
   "assets": [
     {
-      "path": "assets/index-D8TFxXGD.js",
-      "sha256": "sha256:ba4f1168e08ba27460f27ac7625aebc74efb3bfddeecedc3ae5335f3e9fb2b56",
-      "size": 610394
+      "path": "assets/Agents-7bB9w7EV.js",
+      "sha256": "sha256:1d11b6aeb08863a4fe3f26744a55fc3fd92aeaa1e85ed780952fde722e17e1fe",
+      "size": 9622
     },
     {
-      "path": "assets/index-DaJcN31N.css",
-      "sha256": "sha256:a44239003162bd07c5b837cf4373843ad8e27e33ce1b0bacdccb85ccd9c9240c",
-      "size": 54733
+      "path": "assets/Agents-BhKc3rDD.js",
+      "sha256": "sha256:76320c6277c0bb729b18bd3822c35950b36c0dfae6aa0d48d1578cbdd2e413c4",
+      "size": 16208
+    },
+    {
+      "path": "assets/Decisions-Ccqlx2J7.js",
+      "sha256": "sha256:5acfe86de1568230b832ef522c2d5393db074d86d8f0e98457ab5bb263a9b8c5",
+      "size": 47523
+    },
+    {
+      "path": "assets/Posture-D_pZFunG.js",
+      "sha256": "sha256:937f73b0dad278a85d76375aee1c077b221b4cf71324829b25922b25e632889e",
+      "size": 68558
+    },
+    {
+      "path": "assets/Protection-CYeh38wm.js",
+      "sha256": "sha256:a973e86d2b6ac6ecd4f8df5b0e0dedd618e2b717ee89d2e31543fdec9eab575a",
+      "size": 17442
+    },
+    {
+      "path": "assets/TokenIntelligence-CZ_BeqBk.js",
+      "sha256": "sha256:a627165e4fd7d0e08d7844cbb1671796447474277783445844f957092f27fff6",
+      "size": 4914
+    },
+    {
+      "path": "assets/Tokens-DMrvVyJX.js",
+      "sha256": "sha256:313bbdf05e75bec8ddb6abaa770f119ccf61402e8a48aa711b71ee69c3874f96",
+      "size": 8265
+    },
+    {
+      "path": "assets/TourOverlay-BgyI9yZP.js",
+      "sha256": "sha256:41516c04fa61b995140f5c9171bd2fe5e11548a18ce088be12b12775613037a1",
+      "size": 6043
+    },
+    {
+      "path": "assets/dismiss-LLHsnuYN.js",
+      "sha256": "sha256:512382b30100f1b9a8e5119f18037e9413e09734e780fb7c921e0ab77a1c1c0f",
+      "size": 448
+    },
+    {
+      "path": "assets/icons-BiWaeWLs.js",
+      "sha256": "sha256:ff91b9c7381ff55070626e69a2919acebbff8509a8afb590263cd0a325ffac19",
+      "size": 2323
+    },
+    {
+      "path": "assets/index-B9HSQCLD.css",
+      "sha256": "sha256:393e8535cbd40cded5fb2523b6b6f7d86994349c29c8d13af71135217c134c37",
+      "size": 53428
+    },
+    {
+      "path": "assets/index-DiRcs9Cw.js",
+      "sha256": "sha256:ee9fbd6c76fba107c9ea8f7af4f5607ab44afd1d89b7ea75406265a9c2e5b6d5",
+      "size": 495084
     },
     {
       "path": "index.html",
-      "sha256": "sha256:9d41bc776dfa791b7b2bd4c8934356e6cd6cba2daf2f4b933126a8a287ce86c6",
+      "sha256": "sha256:dbf313ce5706b6f23c888b2f51ac9ef6e5e6fcc12c8cf24a63e0ab3985423837",
       "size": 543
     }
   ]

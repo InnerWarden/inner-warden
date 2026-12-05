@@ -7,6 +7,7 @@ import {
 } from "node:fs/promises";
 import { dirname, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
+import { describeMeasures, overAllBudgets, readMeasures } from "./bundle-budget.mjs";
 
 const scriptDirectory = dirname(fileURLToPath(import.meta.url));
 const webRoot = resolve(scriptDirectory, "..");
@@ -186,6 +187,13 @@ async function checkManifest() {
     await assertRegularFile(join(distRoot, asset), `dist/${asset}`);
   }
   process.stdout.write(`dashboard bundle is fresh (${manifest.source_digest}; ${manifest.assets.length} hashed files; ${references.length} entrypoint references)\n`);
+
+  // The first screen and the whole bundle, each against its own ceilings
+  // (`scripts/bundle-budget.mjs`).
+  const measures = await readMeasures();
+  for (const line of describeMeasures(measures)) process.stdout.write(`  ${line}\n`);
+  const over = overAllBudgets(measures);
+  if (over.length > 0) throw new Error(over.join("\n"));
 }
 
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {

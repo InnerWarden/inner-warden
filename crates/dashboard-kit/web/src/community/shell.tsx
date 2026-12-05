@@ -1,17 +1,20 @@
-import { useEffect, useRef, type ReactNode } from "react";
-import { PROTECTION_LABEL, type CommunityScreenContext, type CommunityShell } from "../App";
+import { lazy, Suspense, useEffect, useRef, type ReactNode } from "react";
+import { PROTECTION_LABEL, ScreenLoading, type CommunityScreenContext, type CommunityShell } from "../App";
 import { TechnicalOnly } from "../components/TechnicalDetail";
-import { CommunityAgents } from "./Agents";
-import { CommunityDecisions } from "./Decisions";
 import { HeaderStatus } from "./HeaderStatus";
 import { PageNotices } from "./Notices";
 import { CommunityOverview } from "./Overview";
-import { CommunityProtection } from "./Protection";
-import { CommunityTokens } from "./Tokens";
 import { HatchDefs } from "./ui/marks";
 // Community's tokens and tone rules. Imported here and nowhere else, so only
 // the Community entry point, which mounts this shell, loads them.
 import "./theme.css";
+
+// The pages after the Overview load when they open: the first screen
+// downloads the Overview only (`scripts/bundle-budget.mjs`).
+const CommunityProtection = lazy(() => import("./Protection").then((module) => ({ default: module.CommunityProtection })));
+const CommunityDecisions = lazy(() => import("./Decisions").then((module) => ({ default: module.CommunityDecisions })));
+const CommunityAgents = lazy(() => import("./Agents").then((module) => ({ default: module.CommunityAgents })));
+const CommunityTokens = lazy(() => import("./Tokens").then((module) => ({ default: module.CommunityTokens })));
 
 /** How long a page's heading is waited for after a route change: a page draws it once its first answer lands. */
 export const HEADING_WAIT_MS = 5_000;
@@ -39,8 +42,10 @@ export function useFocusOnRouteChange(route: string) {
     const focusHeading = (): boolean => {
       // Someone already working inside the new page keeps their place.
       if (document.activeElement !== null && document.activeElement !== document.body && page.contains(document.activeElement)) return true;
-      const heading = page.querySelector<HTMLHeadingElement>("h1");
-      if (heading === null) return false;
+      // A drawn heading only: while the next page's file loads, React keeps
+      // the page before it in place, hidden, and its heading is no landing.
+      const heading = Array.from(page.querySelectorAll<HTMLHeadingElement>("h1")).find((candidate) => candidate.getClientRects().length > 0);
+      if (heading === undefined) return false;
       if (!heading.hasAttribute("tabindex")) heading.setAttribute("tabindex", "-1");
       heading.focus();
       return true;
@@ -72,7 +77,8 @@ function Page({ context, route, children }: { context: CommunityScreenContext; r
     <div ref={root} data-community-page={route} className="min-w-0 space-y-6">
       <HatchDefs />
       <PageNotices meta={context.meta} route={route} onOverview={() => context.navigate("overview")} />
-      {children}
+      {/* The notices stay while a page's own file loads. */}
+      <Suspense fallback={<ScreenLoading />}>{children}</Suspense>
       {context.meta?.exposed === false ? (
         <TechnicalOnly>
           <p data-local-only className="border-t border-slate-200 pt-4 text-xs text-slate-500">

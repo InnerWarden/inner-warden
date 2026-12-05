@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type ReactNode } from "react";
+import { lazy, Suspense, useEffect, useRef, useState, type ReactNode } from "react";
 import { fetchMeta, type DashboardMeta } from "./api";
 import {
   dashboardV1Client,
@@ -18,12 +18,25 @@ import { Home, type MachinePanels, type QueueOpenOptions } from "./screens/Home"
 import { isCaseLane, type CaseLane } from "./api/lanes";
 import type { CaseListWindow } from "./api/cases";
 import type { LaneOpenOptions } from "./components/LaneCards";
-import { Agents } from "./screens/Agents";
-import { Posture } from "./screens/Posture";
-import { TokenIntelligence } from "./screens/TokenIntelligence";
 import { EMPTY_BODY } from "./components/classes";
+
+/**
+ * Screens that are not the first one load when they open, so the first
+ * screen downloads the Overview and the shell only. The first screen has its
+ * own size ceiling (`scripts/bundle-budget.mjs`); a screen imported here
+ * statically would count against it.
+ */
+const Agents = lazy(() => import("./screens/Agents").then((module) => ({ default: module.Agents })));
+const Posture = lazy(() => import("./screens/Posture").then((module) => ({ default: module.Posture })));
+const TokenIntelligence = lazy(() => import("./screens/TokenIntelligence").then((module) => ({ default: module.TokenIntelligence })));
+
+/** What a screen shows while its own file loads: a line, never an empty page. */
+export function ScreenLoading() {
+  return <p role="status" data-screen-loading="" className={EMPTY_BODY}>Loading this page.</p>;
+}
 import { PlanNotice } from "./components/PlanNotice";
 import { bootstrapRefreshMs, editionLabelFor, hidePlan, planStep, RENEWED_SHOW_MS, type PlanStep } from "./plan";
+import { hostOsOf, planLabel, setHostOsOf, setPlanOf } from "./plan-of";
 
 /**
  * The routes this repository builds. A contributed screen widens the type but
@@ -246,7 +259,7 @@ function routeFromLocation(extraScreens: readonly ScreenModule[]): ShellRoute {
 const SCREEN_PARAMS = [
   "q", "outcome", "severity", "status", "mode", "authority", "capability", "scope_kind",
   "scope", "window", "cursor", "case", "decision", "session", "verdict", "action", "lane",
-  "reason", "hide", "lens",
+  "reason", "hide", "lens", "about",
 ] as const;
 
 const ACTIVITY_PARAM_LIMIT = 256;
@@ -665,9 +678,15 @@ export function App({
     metaStatus,
   );
   const editionLabel = editionLabelFor(
-    edition === "enterprise" ? "Enterprise" : edition === "community" ? "Community" : "Dashboard",
+    edition === "enterprise" ? planLabel(bootstrap?.plan ?? "pro") : edition === "community" ? "Community" : "Dashboard",
     plan.view,
   );
+  // Every part that only Pro gives reads the plan from here (`ProOnly`).
+  const hostPlan = edition === "enterprise" ? bootstrap?.plan ?? "pro" : "community";
+  useEffect(() => setPlanOf(hostPlan), [hostPlan]);
+  // Pro is offered only where it installs (`offersPro`): the host says its system.
+  const hostOs = hostOsOf(bootstrap?.platform.os);
+  useEffect(() => setHostOsOf(hostOs), [hostOs]);
   const version = bootstrap?.product_version ?? (edition === "community" ? meta?.version : undefined);
   const community = edition === "community" ? communityScreens : undefined;
   const navigation = deriveShellNavigation(bootstrap, edition, contributed, community?.screens);
@@ -785,6 +804,7 @@ export function App({
         account={edition === "enterprise" ? signedInAccount(bootstrapResource) : undefined}
         navLayout={edition === "community" && community !== undefined ? "fit" : undefined}
         technicalLabel={edition === "community" && community !== undefined ? "Technical detail" : undefined}
+        offersSetup={contributed.some((screen) => screen.route === "setup")}
         status={edition === "community"
           // `data-meta-status` says which reading the status is drawn from:
           // a test waits on it, never on a default the page shows before
@@ -804,6 +824,7 @@ export function App({
             <PlanNotice view={plan.view} onHide={() => setPlan(hidePlan)} />
           </div>
         )}
+        <Suspense fallback={<ScreenLoading />}>
         {edition === "enterprise" && bootstrap && enterpriseAuthorized ? (
           <EnterpriseRoute
             route={route}
@@ -836,6 +857,7 @@ export function App({
         ) : (
           <DashboardContractState resource={bootstrapResource} />
         )}
+        </Suspense>
       </main>
     </div>
   );

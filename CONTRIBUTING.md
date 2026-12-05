@@ -49,7 +49,15 @@ does not cover, so "all four pass" is not the same as "CI will be green":
 - The dashboard bundle: for any change under `crates/dashboard-kit/web`, run
   `npm ci && npm run build` there and commit the rebuilt `dist/`, or
   `npm run bundle:check` fails because the committed bundle no longer matches
-  its sources.
+  its sources. The bundle has two size ceilings, both in
+  `scripts/bundle-budget.mjs` and both checked by `npm run test:bundle`:
+  the FIRST SCREEN (what `index.html` loads and its static imports, before
+  the first page draws: `FIRST_SCREEN_MAX_JS_BYTES` 610,400,
+  `FIRST_SCREEN_MAX_CSS_BYTES` 56,000) and the TOTAL (every file, the
+  screens that load later included: `TOTAL_MAX_JS_BYTES` 680,000,
+  `TOTAL_MAX_CSS_BYTES` 60,000). A screen that is not the first one is
+  imported with `lazy(() => import(...))`; importing it statically puts it
+  back on the first screen.
 - The packaging verifier (`node npm/scripts/verify-release-asset.test.mjs`),
   which also proves itself against a real published artifact.
 - The npm/Cargo version agreement, including the six pinned

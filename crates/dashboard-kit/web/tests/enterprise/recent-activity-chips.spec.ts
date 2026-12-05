@@ -82,12 +82,17 @@ test.describe("Recent activity keeps each outcome chip inside its column", () =>
     for (const start of chipStarts) expect.soft(start).toBeCloseTo(chipStarts[0], 0);
   });
 
-  test("on a phone a chip may wrap but never leaves its column", async ({ page }) => {
+  // On a phone the row stacks: the outcome sits on its own line above the
+  // command, which then has the row's whole width. Beside it or above it, the
+  // chip never runs over the command.
+  test("on a phone a chip may wrap but never runs over its command or leaves its row", async ({ page }) => {
     await page.setViewportSize({ width: 375, height: 800 });
     const measured = await rows(page);
 
     for (const { chip, box: chipBox, command, row } of measured) {
-      expect.soft(chipBox.x + chipBox.width, `"${chip}" runs over its command`).toBeLessThanOrEqual(command.x);
+      const beside = chipBox.x + chipBox.width <= command.x;
+      const above = chipBox.y + chipBox.height <= command.y;
+      expect.soft(beside || above, `"${chip}" runs over its command`).toBe(true);
       // Inside the row it sits in, on the left.
       expect.soft(chipBox.x, `"${chip}" leaves the row`).toBeGreaterThanOrEqual(row.x);
       expect.soft(command.x + command.width, "the command leaves the row").toBeLessThanOrEqual(row.x + row.width + 0.5);

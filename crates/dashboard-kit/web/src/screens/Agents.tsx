@@ -1,8 +1,10 @@
-import type { AgentInventory, AgentSubject, IdentityConfidence } from "../api/v1";
-import { gridColumnsClass, gridSpanClass, joinClasses } from "../components/cardGrid";
+import { useState } from "react";
+import type { AgentHold, AgentInventory, AgentSubject, IdentityConfidence } from "../api/v1";
+import { AskAgent, CommandCopy, SkillLine, type AgentAsk } from "../components/AskAgent";
+import { joinClasses, rowLine } from "../components/cardGrid";
 import { StatusBadge } from "../components/StatusBadge";
 import { TruncatedId } from "../components/TruncatedId";
-import { EMPTY_BODY_TIGHT, EYEBROW_CYAN_WIDE, LEAD, NOTE } from "../components/classes";
+import { EYEBROW_CYAN_WIDE, LEAD, NOTE } from "../components/classes";
 
 // ─────────────────────────── guardrail liveness ──────────────────────────────
 //
@@ -73,9 +75,45 @@ function configuredClause(subject: AgentSubject, nowMs: number): string {
  * may appear. Positive wording requires observation "observed"; every other
  * state leads with "Configured", never with the mode's verb.
  */
+export const NO_GUARDRAIL = "No guardrail recorded for this agent";
+
+/**
+ * Where a host layer says what it PROVED about the agent's running instance
+ * (its trust, read by the host), in the row's head beside the kit's badge.
+ * The kit's badge is what the agent's own record says ("Declared only"): one
+ * card read "Declared only" above a live "Host verified" instance. When a
+ * layer fills this slot, the kit's badge yields to it (`IDENTITY_YIELD_STYLE`):
+ * the host's proof is the stronger reading, and two answers to one question
+ * on one row was the defect.
+ */
+export const AGENT_IDENTITY_SLOT = "data-agent-identity-slot";
+
+/** PURE. The rule that hides the kit's own identity badge on a row whose identity slot a host layer filled. */
+export const IDENTITY_YIELD_STYLE = `[data-agent-head]:has([${AGENT_IDENTITY_SLOT}]:not(:empty)) [data-kit-identity]{display:none}`;
+
+/**
+ * PURE. The head line of a held or stopped agent: said as not running,
+ * whichever way it stopped. The host layer's hold block (Pro) opens with the
+ * same words and carries the rest: the host's sentence, the unit and the
+ * person's resume. The kit draws only this line, so nothing shows twice.
+ */
+export function holdLine(hold: AgentHold): string {
+  return hold.state === "held" ? "Not running: held by a person's stop" : "Not running: its service is stopped";
+}
+
+/**
+ * PURE. The row's status line. A held or stopped agent says it is not
+ * running, never green: a guardrail last seen before a person's stop must
+ * not make a stopped agent look like it runs. Otherwise the guardrail line.
+ */
+export function agentStatusLine(subject: AgentSubject, nowMs: number): { text: string; observed: boolean } {
+  if (subject.hold) return { text: holdLine(subject.hold), observed: false };
+  return guardrailStatusLine(subject, nowMs);
+}
+
 export function guardrailStatusLine(subject: AgentSubject, nowMs: number): { text: string; observed: boolean } {
   if (!subject.guardrail_mode && subject.guardrail_configured_at == null && subject.guardrail_recorded_activity == null && subject.guardrail_last_observed_at == null) {
-    return { text: "No guardrail recorded for this agent", observed: false };
+    return { text: NO_GUARDRAIL, observed: false };
   }
   const observation = guardrailObservation(subject, nowMs);
   const observedAt = parseTime(subject.guardrail_last_observed_at);
@@ -148,106 +186,196 @@ export const EMPTY_STATE = {
   command: "innerwarden agents connect",
 } as const;
 
-// ──────────────────────────────── layout ─────────────────────────────────────
+// ─────────────────────────────── order ───────────────────────────────────────
 //
-// An agent card carries a heading, a status line and up to three detail cells,
-// so two across is the widest it reads well at. Everything else about the grid
-// is the shared fill rule: the row the cards are given is the row they fill, at
-// one agent as much as at five. Before this, one agent took half the page and
-// the other half was an empty box.
+// One list, one row per agent, so ten agents read as ten lines and not as ten
+// tall cards. The agents a person has to do something for come first: no
+// guardrail at all, then one configured and not seen working, then the ones
+// seen working. Within each, by name, so the order does not move between
+// reads.
 
-export function agentsGridClass(count: number): string {
-  return joinClasses("grid gap-4", gridColumnsClass("pair-lg", count));
+const ORDER: Record<GuardrailObservation | "none", number> = { none: 0, never_observed: 1, unknown: 2, not_observed_recently: 3, observed: 4 };
+
+export function agentStanding(subject: AgentSubject, nowMs: number): GuardrailObservation | "none" {
+  return guardrailStatusLine(subject, nowMs).text === NO_GUARDRAIL ? "none" : guardrailObservation(subject, nowMs);
 }
 
-export function agentsCardSpanClass(index: number, count: number): string {
-  return gridSpanClass("pair-lg", index, count);
+/** PURE. The list's order: the ones to act on first, then by name. */
+export function orderAgents(subjects: readonly AgentSubject[], nowMs: number): AgentSubject[] {
+  const name = (subject: AgentSubject) => agentDisplay(subject).heading.toLowerCase();
+  return [...subjects].sort((a, b) => ORDER[agentStanding(a, nowMs)] - ORDER[agentStanding(b, nowMs)] || name(a).localeCompare(name(b)));
+}
+
+/** PURE. The sentence over the list: how many, and how many seen working. */
+export function agentsSummary(subjects: readonly AgentSubject[], nowMs: number): string {
+  const total = subjects.length;
+  const seen = subjects.filter((subject) => agentStanding(subject, nowMs) === "observed").length;
+  const none = subjects.filter((subject) => agentStanding(subject, nowMs) === "none").length;
+  const parts = [`${seen} seen working in the last day`];
+  if (none > 0) parts.push(`${none} with no guardrail recorded`);
+  const rest = total - seen - none;
+  if (rest > 0) parts.push(`${rest} configured, not seen working`);
+  return `${total} ${total === 1 ? "agent" : "agents"}: ${parts.join(", ")}.`;
+}
+
+/** The agent the address opens (`?agent=`), when it names one on the list. */
+export function openFromAddress(subjects: readonly AgentSubject[], search = typeof window === "undefined" ? "" : window.location.search): string | null {
+  const wanted = new URLSearchParams(search).get("agent");
+  if (subjects.length === 1) return subjects[0].agent_id;
+  return subjects.some((subject) => subject.agent_id === wanted) ? wanted : null;
+}
+
+function writeAddress(agentId: string | null) {
+  if (typeof window === "undefined") return;
+  const url = new URL(window.location.href);
+  if (agentId === null) url.searchParams.delete("agent");
+  else url.searchParams.set("agent", agentId);
+  window.history.replaceState(window.history.state, "", url.toString());
 }
 
 // ─────────────────────────────── screen ──────────────────────────────────────
 
+export const CONNECT_ASK: AgentAsk = {
+  task: "Connect the AI agents on this machine to InnerWarden, then prove that each one is screened.",
+  command: EMPTY_STATE.command,
+};
+
+/** How to connect one more agent: the command, the same step asked of the agent, and where it learns how. */
+function ConnectPanel({ first }: { first: boolean }) {
+  return (
+    <section data-agents-connect="" aria-labelledby="agents-connect-title" className="rounded-2xl border border-slate-200 bg-white p-5">
+      <h2 id="agents-connect-title" className="text-sm font-semibold text-slate-950">{first ? EMPTY_STATE.title : "Connect another agent"}</h2>
+      <p className="mt-1 text-sm leading-6 text-slate-600">
+        Run this on the machine the agent works on. It finds the agents there and puts InnerWarden in front of each one. Or ask the agent to do it for you.
+      </p>
+      <CommandCopy command={EMPTY_STATE.command} />
+      <AskAgent ask={CONNECT_ASK} className="mt-3" />
+      <SkillLine className="mt-3" />
+    </section>
+  );
+}
+
 export function Agents({ inventory, stale = false, nowMs }: { inventory: AgentInventory; stale?: boolean; nowMs?: number }) {
   const now = nowMs ?? Date.now();
   const footnote = discoveryFootnote(inventory.discovery_limited);
+  const ordered = orderAgents(inventory.subjects, now);
+  const [open, setOpen] = useState<string | null>(() => openFromAddress(inventory.subjects));
+  const toggle = (agentId: string) => {
+    const next = open === agentId ? null : agentId;
+    setOpen(next);
+    if (inventory.subjects.length > 1) writeAddress(next);
+  };
   return (
     <div data-tour="agents" className="space-y-6">
+      <style>{IDENTITY_YIELD_STYLE}</style>
       <div className="flex flex-col gap-3 sm:flex-row sm:items-end sm:justify-between">
         <div>
           <p className={EYEBROW_CYAN_WIDE}>Agents</p>
-          <h1 className="mt-1 text-2xl font-semibold tracking-tight text-slate-950">Connected agents</h1>
+          <h1 className="mt-1 text-2xl font-semibold tracking-tight text-slate-950">Your AI agents</h1>
           <p className={LEAD}>
-            Which agents are wired through the guardrail, and whether each guardrail has actually been seen running.
+            Each AI agent on this machine, whether InnerWarden is in front of it, and whether that was seen working. Open one for what it ran and what you can change.
           </p>
         </div>
-        <StatusBadge status={stale ? "stale" : inventory.availability} />
+        {/* Said only when the list may be wrong: the route answering is no news. */}
+        {stale || inventory.availability !== "available" ? <StatusBadge status={stale ? "stale" : inventory.availability} /> : null}
       </div>
 
       {inventory.subjects.length > 0 ? (
-        <div className={agentsGridClass(inventory.subjects.length)}>
-          {inventory.subjects.map((agent, index) => (
-            <AgentCard
-              key={agent.agent_id}
-              agent={agent}
-              stale={stale}
-              nowMs={now}
-              spanClass={agentsCardSpanClass(index, inventory.subjects.length)}
-            />
-          ))}
-        </div>
-      ) : (
-        <div className="rounded-xl border border-dashed border-slate-300 bg-white px-5 py-10 text-center">
-          <h2 className="font-semibold text-slate-900">{EMPTY_STATE.title}</h2>
-          <p className={EMPTY_BODY_TIGHT}>
-            Run <code className="rounded bg-slate-100 px-1.5 py-0.5 font-mono text-xs text-slate-800">{EMPTY_STATE.command}</code> to put a guardrail on an agent.
-          </p>
-        </div>
-      )}
+        <section aria-labelledby="agents-list-title" className="space-y-2">
+          <h2 id="agents-list-title" data-agents-summary="" className="text-sm font-medium text-slate-700">{agentsSummary(inventory.subjects, now)}</h2>
+          <div data-agents-list="" className="overflow-hidden rounded-2xl border border-slate-200 bg-white shadow-sm">
+            {ordered.map((agent, index) => (
+              <AgentCard key={agent.agent_id} index={index} agent={agent} stale={stale} nowMs={now} open={open === agent.agent_id} onToggle={() => toggle(agent.agent_id)} single={inventory.subjects.length === 1} />
+            ))}
+          </div>
+        </section>
+      ) : null}
+
+      <ConnectPanel first={inventory.subjects.length === 0} />
 
       {footnote ? <p className={NOTE}>{footnote.text}</p> : null}
     </div>
   );
 }
 
-function AgentCard({ agent, stale, nowMs, spanClass = "" }: { agent: AgentSubject; stale: boolean; nowMs: number; spanClass?: string }) {
+/** What the agent is asked about one agent: the row's own facts, never more. */
+export function agentAsk(agent: AgentSubject, nowMs: number): AgentAsk {
   const display = agentDisplay(agent);
-  const status = guardrailStatusLine(agent, nowMs);
+  return {
+    task: `Explain what InnerWarden shows for my AI agent ${display.heading}, and tell me whether anything needs doing.`,
+    context: [
+      `The dashboard says: ${agentStatusLine(agent, nowMs).text}.`,
+      // The host's own sentence, never its resume command: resuming is the person's.
+      ...(agent.hold ? [`What the host says about it: ${agent.hold.words}`] : []),
+    ],
+  };
+}
+
+function AgentCard({ index, agent, stale, nowMs, open, onToggle, single }: { index: number; agent: AgentSubject; stale: boolean; nowMs: number; open: boolean; onToggle: () => void; single: boolean }) {
+  const display = agentDisplay(agent);
+  const status = agentStatusLine(agent, nowMs);
   const tooltip = identityTooltip(agent.identity_confidence);
+  const bodyId = `agent-body-${agent.agent_id}`;
   const detailRows: Array<[string, string | null]> = [
     ["Principal", agent.principal],
     ["Runtime", agent.runtime],
     ["Model", agent.model],
   ];
   const presentRows = detailRows.filter((row): row is [string, string] => row[1] !== null && row[1] !== undefined);
+  const name = display.headingIsId ? <TruncatedId value={display.heading} labelClassName="text-slate-950 text-base" /> : display.heading;
   return (
-    <article className={joinClasses("min-w-0 rounded-2xl border border-slate-200 bg-white p-5 shadow-sm", spanClass)}>
-      <div className="flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
+    // Every child but the head is the agent's detail, the host's layers'
+    // slots included, so a closed row hides all of it with one rule.
+    <article data-agent-row={agent.agent_id} data-open={open ? "true" : "false"} className={joinClasses("min-w-0 px-4 sm:px-5", rowLine(index, "border-slate-200"), open ? "pb-5" : "[&>:not([data-agent-head])]:hidden")}>
+      {/* Columns line up from lg: name, status, the host's chip, identity, the arrow. */}
+      <div data-agent-head="" className="relative grid min-w-0 grid-cols-[minmax(0,1fr)_auto] items-center gap-x-4 gap-y-1 py-3 lg:grid-cols-[minmax(0,13rem)_minmax(0,1fr)_auto_auto_1rem]">
         <div className="min-w-0">
-          {display.headingIsId ? (
-            <h2 className="mt-0.5 text-lg font-semibold text-slate-950"><TruncatedId value={display.heading} labelClassName="text-slate-950 text-base" /></h2>
-          ) : (
-            <h2 className="[overflow-wrap:anywhere] text-lg font-semibold text-slate-950">{display.heading}</h2>
-          )}
-          {display.subtitle ? <p className="mt-0.5 text-xs font-medium text-slate-500">{display.subtitle}</p> : null}
+          <h2 className="[overflow-wrap:anywhere] text-base font-semibold text-slate-950">
+            {single ? (
+              name
+            ) : (
+              <button type="button" aria-expanded={open} aria-controls={bodyId} onClick={onToggle} className="text-left after:absolute after:inset-0 after:content-[''] focus:outline-none focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-cyan-600">
+                {name}
+              </button>
+            )}
+          </h2>
+          {display.subtitle ? <p className="text-xs font-medium text-slate-500">{display.subtitle}</p> : null}
         </div>
-        <span title={tooltip} className="shrink-0">
-          <StatusBadge status={stale ? "stale" : agent.identity_confidence} />
-        </span>
+        <p data-agent-status="" className={`col-span-2 min-w-0 text-sm font-medium lg:col-span-1 ${status.observed ? "text-emerald-800" : "text-slate-700"}`}>{status.text}</p>
+        {/* Under the status on a phone, their own columns from lg. */}
+        <div className="col-span-2 flex flex-wrap items-center gap-2 empty:hidden lg:contents">
+          <span data-agent-head-slot={agent.agent_id} className="relative z-10 inline-flex lg:justify-self-end" />
+          {/* One grid column: the host's proven identity when a layer draws
+              it, else the agent's own record. */}
+          <span className="relative z-10 inline-flex shrink-0 items-center gap-2 lg:justify-self-end">
+            <span {...{ [AGENT_IDENTITY_SLOT]: agent.agent_id }} className="inline-flex empty:hidden" />
+            <span data-kit-identity="" title={tooltip} className="inline-flex">
+              <StatusBadge status={stale ? "stale" : agent.identity_confidence} />
+            </span>
+          </span>
+        </div>
+        {/* The arrow's column stays empty for a lone agent: nothing to open. */}
+        {single ? null : (
+          <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth={1.8} strokeLinecap="round" strokeLinejoin="round" aria-hidden="true" className="col-start-2 row-start-1 h-4 w-4 shrink-0 justify-self-end text-slate-500 lg:col-start-auto lg:row-start-auto">
+            {/* Down to open, up to close. */}
+            <path d={open ? "M4 10l4-4 4 4" : "M4 6l4 4 4-4"} />
+          </svg>
+        )}
       </div>
 
-      <p className={`mt-4 border-t border-slate-100 pt-4 text-sm font-medium ${status.observed ? "text-emerald-800" : "text-slate-700"}`}>
-        {status.text}
-      </p>
-
-      {presentRows.length > 0 ? (
-        <dl className="mt-3 grid gap-3 sm:grid-cols-2">
-          {presentRows.map(([label, value]) => (
-            <div key={label}>
-              <dt className="text-[11px] font-semibold uppercase tracking-wide text-slate-500">{label}</dt>
-              <dd className="mt-1 [overflow-wrap:anywhere] text-sm font-medium text-slate-900">{value}</dd>
-            </div>
-          ))}
-        </dl>
-      ) : null}
+      <div id={bodyId} data-agent-body="" className="border-t border-slate-100 pt-4">
+        {presentRows.length > 0 ? (
+          <dl className="mb-3 grid gap-3 sm:grid-cols-3">
+            {presentRows.map(([label, value]) => (
+              <div key={label}>
+                <dt className="text-[11px] font-semibold uppercase tracking-wide text-slate-500">{label}</dt>
+                <dd className="mt-1 [overflow-wrap:anywhere] text-sm font-medium text-slate-900">{value}</dd>
+              </div>
+            ))}
+          </dl>
+        ) : null}
+        <AskAgent ask={agentAsk(agent, nowMs)} label="Ask your AI agent about it" />
+      </div>
     </article>
   );
 }
