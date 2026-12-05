@@ -206,3 +206,69 @@ describe("the last step of a guard not turned on", () => {
     expect(lastStep({ ...off("Secret Read Guard has not been turned on on this host."), required_next_step: null }, true).owner).toBe("optional");
   });
 });
+
+/**
+ * The DNS Guard set to watch while nothing InnerWarden set up sends the AI
+ * agent's lookups to it, the row a host serves on that read: observe, so
+ * Enforcing and Verified "not applicable", working as configured, and the
+ * one command that routes the agent's lookups through it required. Its twin
+ * is the same guard set to block, where Verified applies and is not known.
+ */
+describe("the step a host waits on, beside a stage its card says does not apply", () => {
+  const ROUTE = "sudo innerwarden-config-sign dns-guard scope-agent --pid <agent pid> --apply";
+  const reason = (doing: string, cost: string) =>
+    `DNS resolution control ${doing}, but nothing InnerWarden set up sends your AI agent's lookups to it, so ${cost}. Send them through it with \`${ROUTE}\`.`;
+  const stage = (state: string, reason_code: string | null) => ({ state, evidence: [], reason_code }) as unknown as ProtectionLayer["convergence"]["configured"];
+
+  function dns(mode: "observe" | "enforce"): typeof withVerdict {
+    if (verdict === undefined) throw new Error("fixture has no verdict");
+    const layers = withVerdict.layers.map((layer) => {
+      if (layer.id !== "dns_resolution_control-layer") return layer;
+      const watching = mode === "observe";
+      return {
+        ...layer,
+        disposition: "working_as_configured" as const,
+        disposition_reason: watching ? reason("is watching what it is asked", "it may be recording none of them") : reason("is blocking what it is asked", "it is not shown as protecting the agent"),
+        required_next_step: ROUTE,
+        desired_mode: mode,
+        effective_mode: mode,
+        convergence: {
+          ...layer.convergence,
+          enforcing: watching ? stage("not_applicable", "control_not_in_enforce") : stage("yes", null),
+          verified_effective: watching ? stage("not_applicable", "control_not_in_enforce") : stage("unknown", "dns_guard_not_scoped_to_agent"),
+        },
+      };
+    });
+    return {
+      ...withVerdict,
+      layers,
+      verdict: { ...verdict, working: 3, cannot_verify: 0, on: 4, waiting: 2, sentence: "5 host controls: 1 protecting, 3 working, 1 not turned on. 2 steps are yours." },
+    };
+  }
+
+  const dnsRow = (html: string) => rows(html, "you").find((row) => row.includes("DNS Guard"));
+
+  /**
+   * FAILS ON REVERT: the step read "Missing: Enforcing. It is set to watch
+   * and record ... switch it to blocking" over the routing command, while
+   * the card below drew Enforcing as "does not apply".
+   */
+  it("says what the host says is missing, never the stage the card says does not apply", () => {
+    const html = render(dns("observe"));
+    expect(html).toContain("Enforcing: does not apply");
+    const row = dnsRow(html);
+    expect(row).toBeDefined();
+    expect(row).not.toContain("Missing:");
+    expect(row).not.toContain("switch it to blocking");
+    expect(row).toContain("nothing InnerWarden set up sends your AI agent&#x27;s lookups to it");
+    expect(row).toContain("dns-guard scope-agent");
+    expect(html).toContain("2 steps are yours.");
+  });
+
+  it("keeps the stage in the step when it applies", () => {
+    const row = dnsRow(render(dns("enforce")));
+    expect(row).toBeDefined();
+    expect(row).toContain("Missing: Verified. ");
+    expect(row).toContain("dns-guard scope-agent");
+  });
+});

@@ -39,7 +39,8 @@ describe("what stands between a guard and its last step", () => {
       layer(["yes", "yes", "yes", "not_applicable", "not_applicable"], { enforcing: "control_not_in_enforce" }, "DNS resolution control is watching. When you are ready for it to block, run `innerwarden-config-sign dns-guard arm`."),
     );
     expect(step.owner).toBe("you");
-    expect(step.missing).toBe("Enforcing");
+    // The host reports Enforcing as not applying while it watches.
+    expect(step.missing).toBeUndefined();
     expect(step.command).toBe("innerwarden-config-sign dns-guard arm");
   });
 
@@ -63,7 +64,7 @@ describe("what stands between a guard and its last step", () => {
     it("offers a watching guard's next step without making it the reader's", () => {
       const step = lastStep(watching(null), true);
       expect(step.owner).toBe("offer");
-      expect(step.missing).toBe("Enforcing");
+      expect(step.missing).toBeUndefined();
       expect(step.command).toBe("innerwarden-config-sign exec-gate arm");
       expect(step.why).toContain("When you are ready for it to block");
     });
@@ -94,6 +95,59 @@ describe("what stands between a guard and its last step", () => {
       expect(requiredStep({ required_next_step: "  " })).toBeUndefined();
       expect(requiredStep({})).toBeUndefined();
       expect(requiredStep({ required_next_step: " a b " })).toBe("a b");
+    });
+  });
+
+  /**
+   * A DNS Guard set to watch while nothing InnerWarden set up sends the AI
+   * agent's lookups to it: the host waits on the command that routes them.
+   * Its card draws Enforcing as "does not apply"; the step read "Missing:
+   * Enforcing" and "switch it to blocking" over the routing command.
+   */
+  describe("a step the host waits on, beside a stage that does not apply", () => {
+    const ROUTE = "sudo innerwarden-config-sign dns-guard scope-agent --pid <agent pid> --apply";
+    const watching = {
+      ...layer(
+        ["yes", "yes", "yes", "not_applicable", "not_applicable"],
+        { enforcing: "control_not_in_enforce", verified_effective: "control_not_in_enforce" },
+        `DNS resolution control is watching what it is asked, but nothing InnerWarden set up sends your AI agent's lookups to it, so it may be recording none of them. Send them through it with \`${ROUTE}\`.`,
+      ),
+      disposition: "working_as_configured" as const,
+      required_next_step: ROUTE,
+    };
+    /** The same guard set to block: Verified applies, and is not known. */
+    const blocking = {
+      ...layer(
+        ["yes", "yes", "yes", "yes", "unknown"],
+        { verified_effective: "dns_guard_not_scoped_to_agent" },
+        `DNS resolution control is blocking what it is asked, but nothing InnerWarden set up sends your AI agent's lookups to it, so it is not shown as protecting the agent. Send them through it with \`${ROUTE}\`.`,
+      ),
+      disposition: "working_as_configured" as const,
+      required_next_step: ROUTE,
+    };
+
+    /** FAILS ON REVERT: "Missing: Enforcing" and the page's sentence about blocking. */
+    it("names what the host says is missing, never the stage", () => {
+      const step = lastStep(watching, true);
+      expect(step.owner).toBe("you");
+      expect(step.missing).toBeUndefined();
+      expect(step.why).toContain("nothing InnerWarden set up sends your AI agent's lookups to it");
+      expect(step.why).not.toContain("switch it to blocking");
+      expect(step.command).toBe(ROUTE);
+    });
+
+    it("still names the stage when it applies", () => {
+      const step = lastStep(blocking, true);
+      expect(step.owner).toBe("you");
+      expect(step.missing).toBe("Verified");
+      expect(step.command).toBe(ROUTE);
+    });
+
+    it("never names a stage that does not apply, whatever the control", () => {
+      // An older host, no verdict: the stages alone, first one not so is "not applicable".
+      const step = lastStep(layer(["yes", "yes", "yes", "not_applicable", "unknown"], {}, "Run `a b` to finish."));
+      expect(step.owner).toBe("you");
+      expect(step.missing).toBeUndefined();
     });
   });
 
