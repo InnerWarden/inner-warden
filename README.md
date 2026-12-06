@@ -300,10 +300,15 @@ Whatever agent you run, there is a mechanism and a command for it:
   `apply_patch`) are asked about through its `before_tool_call` plugin hook,
   which needs OpenClaw 2026.9.7 or newer: `innerwarden agents connect
   openclaw` installs the `innerwarden-guard` plugin next to the MCP proxy
-  that carries its MCP servers. Monitor (the default) records only; after
-  `innerwarden enforce` a deny is refused (the model is told only "Refused by
-  InnerWarden.") and a review asks you to allow it once or deny it.
-  Reversible with `agents disconnect openclaw`.
+  that carries its MCP servers. A new connect lays it in the default
+  posture, as every other agent starts: the high-certainty class is refused
+  (the model is told only "Refused by InnerWarden."), every other deny or
+  review runs and is recorded as `would_block`, and nobody is asked.
+  `--strict` refuses every deny and every review, `--monitor` records only,
+  and after `innerwarden enforce` a deny is refused and a review asks you to
+  allow it once or deny it. A plugin an earlier release laid in monitor
+  stays in monitor across an upgrade. `innerwarden status` says the mode in
+  force and what it refuses. Reversible with `agents disconnect openclaw`.
 - **Cursor** - its own hooks, in `~/.cursor/hooks.json`, judge its agent's
   shell commands (`beforeShellExecution`), the command lines and file paths
   in its MCP tool calls (`beforeMCPExecution`) and its reads of secrets

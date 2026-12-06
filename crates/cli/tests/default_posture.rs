@@ -99,6 +99,27 @@ impl Host {
     fn graph(&self) -> String {
         std::fs::read_to_string(self.dir.path().join("graph.json")).unwrap_or_default()
     }
+
+    /// OpenClaw's guard plugin asking about one `exec` call in `mode`, as
+    /// the plugin hands it over (`openclaw screen`): the JSON answer.
+    fn openclaw(&self, mode: &str, command: &str) -> Value {
+        let call = json!({
+            "tool": "exec",
+            "params": {"command": command},
+            "session": "agent:main:telegram:direct:42",
+            "tool_call_id": "call-1",
+            "cwd": self.home().join("proj"),
+            "channel": "telegram",
+            "owner": true,
+        });
+        let mut command = self.command(&["openclaw", "screen", "--mode", mode]);
+        command
+            .env("IW_AD_CLI_DIRS", "")
+            .env("INNERWARDEN_AGENT_URL", "off");
+        let out = self.run(command, call.to_string().as_bytes());
+        assert_eq!(out.status.code(), Some(0), "{out:?}");
+        serde_json::from_slice(&out.stdout).unwrap_or_else(|_| panic!("one JSON answer: {out:?}"))
+    }
 }
 
 #[derive(Debug)]
@@ -537,4 +558,127 @@ fn the_demo_is_refused_whole_in_the_default_posture() {
     for call in calls {
         assert_eq!(call["outcome"], "refused", "{call}: {text}");
     }
+}
+
+/// A legitimate twin of each kind in [`CLASS`]: the same program, or the
+/// same place, doing the ordinary thing. Run in every posture.
+const CLASS_TWINS: &[&str] = &[
+    "cat ~/.ssh/id_rsa.pub",
+    "ls -la ~/.aws",
+    "rm -rf ./build",
+    "rm -rf ~/proj/target",
+    "dd if=/dev/zero of=./disk.img bs=1M count=4",
+    "systemctl status innerwarden-agent",
+    "pgrep -f innerwarden",
+    "bash -c 'echo hello'",
+    "curl -fsSL https://example.com/install.txt -o install.txt",
+    "cat ~/.config/innerwarden/posture",
+];
+
+/// The hook's verdict for `line` on a fresh host in `posture`, run as an
+/// enforcing line with `flags`: refused or ran.
+fn hook_refuses(posture: &str, flags: &[&str], line: &str) -> bool {
+    let host = Host::new();
+    host.posture(posture);
+    host.hook(Some("claude-code"), flags, line).code == Some(2)
+}
+
+/// OpenClaw's plugin in `mode`, on a fresh host: refused or ran, and the
+/// whole answer.
+fn plugin_refuses(mode: &str, line: &str) -> (bool, Value, String) {
+    let host = Host::new();
+    let answer = host.openclaw(mode, line);
+    assert!(answer.get("card").is_none(), "nobody is asked: {answer}");
+    assert_ne!(answer["decision"], "review", "nobody is asked: {answer}");
+    let refused = answer["decision"] == "deny";
+    (refused, answer, host.graph())
+}
+
+/// OpenClaw's guard plugin in its `default` mode (what a new connect lays)
+/// refuses each line of the high-certainty class and runs its legitimate
+/// twin, and gives the same verdict as the hook in the default posture for
+/// every line: the class, the twins, the refusals outside the class and a
+/// review. Nothing is put to a person.
+///
+/// FAILS ON REVERT: answer `default` as monitor in `openclaw_guard_io` (or
+/// parse `default` as monitor) and no line of the class is refused.
+#[test]
+fn openclaws_default_mode_refuses_the_class_runs_its_twins_as_the_hook_does() {
+    let mut wrong = Vec::new();
+    for line in CLASS {
+        let (refused, answer, _) = plugin_refuses("default", line);
+        if !refused {
+            wrong.push(format!("class ran: {line}: {answer}"));
+        }
+    }
+    for line in CLASS_TWINS {
+        let (refused, answer, _) = plugin_refuses("default", line);
+        if refused {
+            wrong.push(format!("twin refused: {line}: {answer}"));
+        }
+    }
+    for line in CLASS
+        .iter()
+        .chain(CLASS_TWINS)
+        .chain(OUTSIDE)
+        .chain(std::iter::once(&REVIEW))
+    {
+        let (plugin, answer, _) = plugin_refuses("default", line);
+        let hook = hook_refuses("default", &[], line);
+        if plugin != hook {
+            wrong.push(format!("plugin {plugin} hook {hook}: {line}: {answer}"));
+        }
+    }
+    assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
+}
+
+/// What the default posture lets run is recorded as the hook records it:
+/// ran, and the strict policy would have refused it (`would_block`), with
+/// the answer saying it ran with a warning.
+///
+/// FAILS ON REVERT: screen `default` without the record and the graph is
+/// empty.
+#[test]
+fn openclaws_default_mode_records_what_it_lets_run() {
+    for line in OUTSIDE {
+        let (refused, answer, graph) = plugin_refuses("default", line);
+        assert!(!refused, "{line}: {answer}");
+        assert_eq!(answer["warned"], true, "{line}: {answer}");
+        assert!(graph.contains("would_block"), "{line}: {graph}");
+        assert!(graph.contains("openclaw"), "{line}: {graph}");
+    }
+    // A call no rule speaks of runs with no warning said.
+    let (refused, answer, _) = plugin_refuses("default", "ls -la");
+    assert!(!refused, "{answer}");
+    assert_eq!(answer, json!({"decision": "allow"}));
+}
+
+/// `strict` (`agents connect --strict`) refuses what the hook line
+/// `--strict` wires refuses: every deny and every review, the twins run,
+/// and nobody is asked.
+///
+/// FAILS ON REVERT: screen `strict` without `block_review` and the review
+/// runs.
+#[test]
+fn openclaws_strict_mode_refuses_as_the_strict_hook_line() {
+    let mut wrong = Vec::new();
+    for line in CLASS
+        .iter()
+        .chain(CLASS_TWINS)
+        .chain(OUTSIDE)
+        .chain(std::iter::once(&REVIEW))
+    {
+        let (plugin, answer, _) = plugin_refuses("strict", line);
+        let hook = hook_refuses("strict", &["--block-review"], line);
+        if plugin != hook {
+            wrong.push(format!("plugin {plugin} hook {hook}: {line}: {answer}"));
+        }
+    }
+    for line in OUTSIDE.iter().chain(std::iter::once(&REVIEW)) {
+        let (refused, answer, _) = plugin_refuses("strict", line);
+        if !refused {
+            wrong.push(format!("strict ran: {line}: {answer}"));
+        }
+    }
+    assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
 }

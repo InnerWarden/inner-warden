@@ -367,7 +367,9 @@ pub fn cmd(rest: &[String]) -> std::process::ExitCode {
             let mut outcome = agents_ops::run_outcome(&home, rest);
             // OpenClaw's own tools never reach the MCP proxy: the plugin
             // that screens them goes in (and out) next to it.
-            outcome.lines.extend(openclaw_guard_lines(&home, rest));
+            outcome
+                .lines
+                .extend(openclaw_guard_lines(&home, rest, posture_asked));
             Ok(outcome)
         }) {
             Ok(outcome) => outcome,
@@ -547,11 +549,34 @@ pub(crate) fn names_openclaw(rest: &[String]) -> bool {
     command_target(rest).is_none_or(|name| name.eq_ignore_ascii_case("openclaw"))
 }
 
-/// The guard plugin, installed by a connect that reaches a detected OpenClaw
-/// (in monitor unless the entry holds a mode, and in monitor with
-/// `--monitor`), taken out by a disconnect that reaches it.
-fn openclaw_guard_lines(home: &std::path::Path, rest: &[String]) -> Vec<String> {
+/// PURE. The mode a connect asks of OpenClaw's guard plugin: `--monitor`,
+/// or the posture the person named (`--strict`, `--guard`). `None` keeps the
+/// mode the entry holds, and a new entry gets the default posture
+/// ([`crate::openclaw_guard::NEW_ENTRY_MODE`]).
+pub(crate) fn openclaw_mode_asked(
+    rest: &[String],
+    posture: Option<innerwarden_agent_guard::posture::Posture>,
+) -> Option<crate::openclaw_guard::Mode> {
     use crate::openclaw_guard::Mode;
+    use innerwarden_agent_guard::posture::Posture;
+    if rest.iter().any(|a| a == "--monitor") {
+        return Some(Mode::Monitor);
+    }
+    match posture? {
+        Posture::Strict => Some(Mode::Strict),
+        Posture::Default => Some(Mode::Default),
+    }
+}
+
+/// The guard plugin, installed by a connect that reaches a detected OpenClaw
+/// (in the default posture unless the entry holds a mode, and in the mode
+/// [`openclaw_mode_asked`] reads off the line), taken out by a disconnect
+/// that reaches it.
+fn openclaw_guard_lines(
+    home: &std::path::Path,
+    rest: &[String],
+    posture: Option<innerwarden_agent_guard::posture::Posture>,
+) -> Vec<String> {
     use crate::openclaw_guard_io as guard;
     if !names_openclaw(rest) {
         return Vec::new();
@@ -565,10 +590,10 @@ fn openclaw_guard_lines(home: &std::path::Path, rest: &[String]) -> Vec<String> 
                 return Vec::new();
             }
             let mut installed = guard::install(home, &agents_ops::guard_bin());
-            if rest.iter().any(|a| a == "--monitor") {
+            if let Some(asked) = openclaw_mode_asked(rest, posture) {
                 if let guard::Installed::Enabled { mode, .. } = &mut installed {
-                    match guard::set_mode(home, Mode::Monitor) {
-                        Ok(_) => *mode = Mode::Monitor,
+                    match guard::set_mode(home, asked) {
+                        Ok(_) => *mode = asked,
                         Err(error) => installed = guard::Installed::Failed(error),
                     }
                 }
@@ -895,5 +920,38 @@ mod openclaw_guard_tests {
         assert!(names_openclaw(&args(&["connect", "--all"])));
         assert!(names_openclaw(&args(&["disconnect"])));
         assert!(!names_openclaw(&args(&["connect", "claude-code"])));
+    }
+
+    /// The plugin's mode follows `--monitor` and a posture the person
+    /// named; a connect that names none leaves the entry's mode (a new
+    /// entry gets the default posture), and `--block-review` that a connect
+    /// from an agent's shell adds to keep a hook line is no mode of the
+    /// plugin's.
+    ///
+    /// FAILS ON REVERT: drop the posture arm and `--strict` lays the plugin
+    /// in the default posture.
+    #[test]
+    fn the_plugin_mode_follows_the_flags_the_person_named() {
+        use super::openclaw_mode_asked;
+        use crate::openclaw_guard::Mode;
+        use innerwarden_agent_guard::posture::Posture;
+        let connect = args(&["connect", "openclaw"]);
+        assert_eq!(openclaw_mode_asked(&connect, None), None);
+        assert_eq!(
+            openclaw_mode_asked(&connect, Some(Posture::Strict)),
+            Some(Mode::Strict)
+        );
+        assert_eq!(
+            openclaw_mode_asked(&connect, Some(Posture::Default)),
+            Some(Mode::Default)
+        );
+        assert_eq!(
+            openclaw_mode_asked(&args(&["connect", "openclaw", "--monitor"]), None),
+            Some(Mode::Monitor)
+        );
+        assert_eq!(
+            openclaw_mode_asked(&args(&["connect", "openclaw", "--block-review"]), None),
+            None
+        );
     }
 }

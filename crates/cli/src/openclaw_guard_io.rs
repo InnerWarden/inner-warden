@@ -27,17 +27,18 @@ const ENTRY: &str = include_str!("../assets/openclaw-guard/index.js");
 const MANIFEST: &str = include_str!("../assets/openclaw-guard/openclaw.plugin.json");
 const PACKAGE: &str = include_str!("../assets/openclaw-guard/package.json");
 
-/// The plugin's files, its entry first. No earlier release shipped it.
+/// The plugin's files, its entry first. `earlier`: what 1.6.15 to 1.6.18
+/// shipped (monitor and enforce only), so an upgrade replaces it.
 pub(crate) const FILES: [ShippedFile; 3] = [
     ShippedFile {
         name: "index.js",
         body: ENTRY,
-        earlier: &[],
+        earlier: &["9921d7a1583b21c54fa9f87e3418addd856cf2526a68b567fd5c11075203272a"],
     },
     ShippedFile {
         name: "openclaw.plugin.json",
         body: MANIFEST,
-        earlier: &[],
+        earlier: &["19074d477431c5f941be329a025f40b5ed920230403bd4afb6d282c27b94c9ce"],
     },
     ShippedFile {
         name: "package.json",
@@ -101,9 +102,11 @@ pub(crate) fn help_text() -> String {
          `{prog} agents connect openclaw` installs next to the MCP proxy, asks\n\
          this binary about each call before it runs.\n\
          \n\
-         Monitor (the default) records only. `{prog} enforce` turns refusals on:\n\
-         a deny is refused (the model hears only \"{reason}\"), a\n\
-         review asks you to allow it once or deny it.\n\
+         A connect lays it in the default posture: the high-certainty class is\n\
+         refused (the model hears only \"{reason}\"), every other deny\n\
+         or review runs and is recorded, and nobody is asked. `--strict` refuses\n\
+         every deny and every review, `--monitor` records only, and `{prog} enforce`\n\
+         refuses every deny and asks you to allow a review once or deny it.\n\
          \n\
          Usage:\n  \
          {prog} openclaw [status]      is the plugin installed, in which mode, and\n  \
@@ -199,7 +202,7 @@ fn cmd_screen(rest: &[String]) -> std::process::ExitCode {
         return answer_line(&too_long_answer(monitor));
     };
     let Ok(call) = serde_json::from_str::<ToolCall>(&text) else {
-        // Unreadable: the plugin refuses in enforce, records nothing in monitor.
+        // Unreadable: the plugin refuses outside monitor, records nothing in it.
         return answer_line(&json!({ "decision": "deny", "unreadable": true }));
     };
     if !SCREENED_TOOLS.contains(&call.tool.as_str()) {
@@ -239,6 +242,9 @@ fn screen_command(
     rest: &[String],
     mode: Mode,
 ) -> std::process::ExitCode {
+    if matches!(mode, Mode::Default | Mode::Strict) {
+        return screen_command_unattended(buf, rest, mode);
+    }
     let monitor = mode == Mode::Monitor;
     let pro_installed = crate::upsell_io::active_defence_installed();
     let ask_pro = |command: &str| pro_check_command(command);
@@ -315,6 +321,57 @@ fn screen_command(
         Some(&card),
         Some(record),
     )))
+}
+
+/// `default` and `strict`: the call is refused or runs as an enforcing hook
+/// line in that posture refuses or runs it (`strict` is the line `--strict`
+/// wires, which refuses every review), and is recorded as that hook records
+/// it: a refusal the posture lets run is a `would_block`. Nobody is asked,
+/// so no card: an agent nobody watches never waits for a person.
+fn screen_command_unattended(buf: &str, rest: &[String], mode: Mode) -> std::process::ExitCode {
+    use innerwarden_agent_guard::posture::Posture;
+    let strict = mode == Mode::Strict;
+    let pro_installed = crate::upsell_io::active_defence_installed();
+    let ask_pro = |command: &str| pro_check_command(command);
+    let options = crate::ShellScreenOptions {
+        monitor: false,
+        block_review: strict,
+        record: true,
+        demo: false,
+        host: pro_installed.then_some(&ask_pro as crate::HostAsk<'_>),
+        posture: if strict {
+            Posture::Strict
+        } else {
+            Posture::Default
+        },
+    };
+    let screened = match crate::screen_shell(buf, rest, &options) {
+        crate::ShellScreen::Nothing => {
+            return answer_line(&guard::answer(Decision::Allow, None, None))
+        }
+        crate::ShellScreen::Unreadable(_) | crate::ShellScreen::ProfilesInvalid(_) => {
+            return answer_line(&json!({ "decision": "deny", "unreadable": true }))
+        }
+        crate::ShellScreen::Screened(screened) => screened,
+    };
+    let refused =
+        crate::enforcing_line_refuses(screened.blocks, screened.warned, &screened.verdict);
+    let mut answer = guard::answer(
+        if refused {
+            Decision::Deny
+        } else {
+            Decision::Allow
+        },
+        None,
+        None,
+    );
+    if !refused && screened.warned {
+        answer["warned"] = json!(true);
+    }
+    if let Some(host) = screened.verdict.get("host_recommendation") {
+        answer["host"] = host.clone();
+    }
+    answer_line(&answer)
 }
 
 // ── resolved ─────────────────────────────────────────────────────────────────
@@ -735,8 +792,9 @@ fn write_root(config_path: &Path, source: &[u8], root: &Value) -> Result<(), Str
     )
 }
 
-/// Lay the plugin's files and enable its entry, in monitor unless it holds a
-/// mode already. `binary`: the absolute path the plugin runs.
+/// Lay the plugin's files and enable its entry, in the default posture
+/// unless it holds a mode already. `binary`: the absolute path the plugin
+/// runs.
 pub(crate) fn install(home: &Path, binary: &str) -> Installed {
     let config_path = crate::observe_io::openclaw_config(home);
     if !config_path.is_file() {
@@ -784,8 +842,10 @@ pub(crate) fn install_lines(installed: &Installed, home: &Path) -> Vec<String> {
             )];
             if *mode == Mode::Monitor {
                 lines.push(format!(
-                    "    monitor records what enforce would refuse and refuses nothing; `{prog} enforce` turns refusals on"
+                    "    monitor records what enforce would refuse and refuses nothing; `{prog} agents connect openclaw --guard` turns the default posture on, `{prog} enforce` every refusal"
                 ));
+            } else {
+                lines.push(format!("    {} {}", mode.as_str(), mode.refuses()));
             }
             if let Some(blocker) = blocker {
                 lines.push(format!(
@@ -897,7 +957,9 @@ pub(crate) fn status_lines(home: &Path) -> Vec<String> {
     let mut lines = Vec::new();
     let screened = match (state.files, state.mode, state.turned_off) {
         (_, _, true) => format!("turned off in your config (plugins.entries.{PLUGIN_ID})"),
-        (true, Some(mode), false) => format!("screened, {}", mode.as_str()),
+        (true, Some(mode), false) => {
+            format!("screened, {} ({})", mode.as_str(), mode.refuses())
+        }
         _ => format!("not screened (`{prog} agents connect openclaw` installs the guard)"),
     };
     lines.push(format!("  OpenClaw's own tools: {screened}"));

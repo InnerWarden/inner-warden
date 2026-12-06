@@ -356,12 +356,13 @@ fn a_file_path_too_long_to_read_is_refused_in_enforce_only() {
     assert_eq!(monitor["unreadable"], true, "{monitor}");
 }
 
-/// `agents connect openclaw` lays the plugin next to the MCP proxy, in
-/// monitor, and never touches the person's plugin policy; `enforce` turns
-/// it on; `dry-run` back; `disconnect` takes it out.
+/// `agents connect openclaw` lays the plugin next to the MCP proxy, in the
+/// default posture (monitor before 1.6.19), and never touches the person's
+/// plugin policy; `enforce` turns it to enforce; `dry-run` to monitor;
+/// `disconnect` takes it out.
 ///
 /// FAILS ON REVERT: drop the guard from `agents connect` and no plugin is
-/// laid.
+/// laid; lay a new entry in monitor and the mode is not `default`.
 #[test]
 fn connect_lays_the_guard_in_monitor_and_enforce_turns_it_on() {
     let host = Host::new();
@@ -384,7 +385,8 @@ fn connect_lays_the_guard_in_monitor_and_enforce_turns_it_on() {
     let config = host.config();
     let entry = &config["plugins"]["entries"]["innerwarden-guard"];
     assert_eq!(entry["enabled"], true);
-    assert_eq!(entry["config"]["mode"], "monitor");
+    assert_eq!(entry["config"]["mode"], "default");
+    assert!(stdout.contains("mode default"), "{stdout}");
     assert_eq!(
         config["plugins"]["allow"],
         json!([]),
@@ -432,6 +434,152 @@ fn connect_lays_the_guard_in_monitor_and_enforce_turns_it_on() {
         .get("innerwarden-guard")
         .is_none());
     assert!(!plugin.join("index.js").exists());
+}
+
+fn plugin_mode(host: &Host) -> Value {
+    host.config()["plugins"]["entries"]["innerwarden-guard"]["config"]["mode"].clone()
+}
+
+/// A plugin entry the person turned off is said to be off, whatever mode it
+/// holds, and never said to screen.
+///
+/// FAILS ON REVERT: drop the turned-off arm of `status_lines` and the entry
+/// is said to screen in its mode.
+#[test]
+fn openclaw_status_says_a_turned_off_plugin_is_off() {
+    let host = Host::new();
+    host.run(&["agents", "connect", "openclaw"], "");
+    let mut config = host.config();
+    config["plugins"]["entries"]["innerwarden-guard"]["enabled"] = json!(false);
+    std::fs::write(
+        host.home().join(".openclaw/openclaw.json"),
+        config.to_string(),
+    )
+    .unwrap();
+    let own = host.run(&["openclaw", "status"], "");
+    let own = String::from_utf8_lossy(&own.stdout);
+    assert!(
+        own.contains("OpenClaw's own tools: turned off in your config"),
+        "{own}"
+    );
+    assert!(!own.contains("screened, default"), "{own}");
+}
+
+/// A new connect lays the default posture and `status` says what it
+/// refuses; `--strict` lays strict, as it wires every other agent; a
+/// connect that names no mode keeps the one the entry holds; `--monitor`
+/// still lays monitor.
+///
+/// FAILS ON REVERT: lay a new entry in monitor and the first assert sees
+/// it; ignore the posture the person named and `--strict` stays default.
+#[test]
+fn a_connect_lays_the_default_posture_strict_or_monitor_as_named() {
+    let host = Host::new();
+    host.run(&["agents", "connect", "openclaw"], "");
+    assert_eq!(plugin_mode(&host), "default");
+    let status = host.run(&["status"], "");
+    let status = String::from_utf8_lossy(&status.stdout);
+    assert!(
+        status.contains("through the innerwarden-guard plugin (default)"),
+        "{status}"
+    );
+    assert!(
+        status.contains("refuses secret reads (hard class)"),
+        "{status}"
+    );
+    assert!(status.contains("nobody is asked"), "{status}");
+    let own = host.run(&["openclaw", "status"], "");
+    let own = String::from_utf8_lossy(&own.stdout);
+    assert!(
+        own.contains("OpenClaw's own tools: screened, default (refuses secret reads"),
+        "{own}"
+    );
+
+    let out = host.run(&["agents", "connect", "openclaw", "--strict"], "");
+    assert_eq!(plugin_mode(&host), "strict", "{out:?}");
+    host.run(&["agents", "connect", "openclaw"], "");
+    assert_eq!(plugin_mode(&host), "strict", "a plain connect keeps it");
+
+    let out = host.run(
+        &["agents", "connect", "openclaw", "--monitor", "--operator"],
+        "",
+    );
+    assert_eq!(plugin_mode(&host), "monitor", "{out:?}");
+    host.run(&["agents", "connect", "openclaw"], "");
+    assert_eq!(plugin_mode(&host), "monitor", "a plain connect keeps it");
+}
+
+/// An install an earlier release laid in monitor stays in monitor through
+/// an upgrade: `observe refresh` (what `upgrade` runs) replaces the 1.6.18
+/// files with this version's and leaves the entry's mode, and so does a
+/// plain connect after it. `status` says monitor refuses nothing.
+///
+/// FAILS ON REVERT: take the 1.6.18 digests out of `FILES` and the old
+/// files are named as changed and left; write the default posture over an
+/// entry that holds a mode and monitor is lost.
+#[test]
+fn an_upgrade_keeps_a_plugin_laid_in_monitor() {
+    let host = Host::new();
+    let plugin = host.home().join(".openclaw/extensions/innerwarden-guard");
+    std::fs::create_dir_all(&plugin).unwrap();
+    for (name, body) in [
+        (
+            "index.js",
+            include_str!("fixtures/openclaw-guard-1.6.18/index.js"),
+        ),
+        (
+            "openclaw.plugin.json",
+            include_str!("fixtures/openclaw-guard-1.6.18/openclaw.plugin.json"),
+        ),
+        (
+            "package.json",
+            include_str!("fixtures/openclaw-guard-1.6.18/package.json"),
+        ),
+    ] {
+        std::fs::write(plugin.join(name), body).unwrap();
+    }
+    std::fs::write(plugin.join("bin.json"), json!({"bin": bin()}).to_string()).unwrap();
+    std::fs::write(
+        host.home().join(".openclaw/openclaw.json"),
+        json!({
+            "mcp": {"servers": {}},
+            "plugins": {"allow": [], "entries": {"innerwarden-guard": {
+                "enabled": true, "config": {"mode": "monitor"}
+            }}}
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let out = host.run(&["observe", "refresh"], "");
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    for (name, body) in [
+        (
+            "index.js",
+            include_str!("../assets/openclaw-guard/index.js"),
+        ),
+        (
+            "openclaw.plugin.json",
+            include_str!("../assets/openclaw-guard/openclaw.plugin.json"),
+        ),
+    ] {
+        assert_eq!(
+            std::fs::read_to_string(plugin.join(name)).unwrap(),
+            body,
+            "{name} brought up to this version"
+        );
+    }
+    assert_eq!(plugin_mode(&host), "monitor");
+
+    host.run(&["agents", "connect", "openclaw"], "");
+    assert_eq!(plugin_mode(&host), "monitor");
+    let status = host.run(&["status"], "");
+    let status = String::from_utf8_lossy(&status.stdout);
+    assert!(
+        status.contains("through the innerwarden-guard plugin (monitor)"),
+        "{status}"
+    );
+    assert!(status.contains("the plugin refuses nothing"), "{status}");
 }
 
 /// Inside OpenClaw's own exec shell, lowering the guard is refused by the

@@ -3010,6 +3010,19 @@ fn runs_with_a_warning(warned: bool, verdict: &serde_json::Value) -> bool {
             && !innerwarden_agent_guard::posture::verdict_is_high_certainty(verdict))
 }
 
+/// PURE. Whether an enforcing hook line refuses a call [`screen_shell`]
+/// screened (`blocks` and `warned` as it gave them): what the policy refuses
+/// in the posture, or a review of the high-certainty class. The hook's own
+/// order, for a caller that answers in another shape (OpenClaw's guard
+/// plugin in its `default` and `strict` modes).
+pub(crate) fn enforcing_line_refuses(
+    blocks: bool,
+    warned: bool,
+    verdict: &serde_json::Value,
+) -> bool {
+    blocks || (!runs_with_a_warning(warned, verdict) && is_review(verdict))
+}
+
 /// The agents that type into a running command in a call their hook never
 /// sees: Codex (`write_stdin`) and Hermes (`process_manage`, which the hook
 /// does see, but which a guard reading `data` as a shell line cannot follow

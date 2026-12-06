@@ -112,6 +112,29 @@ What changes for you:
   a host the session did not name runs with a warning, as in the default
   posture. Downloading and running stays refused everywhere.
 
+OpenClaw's own tools start in the default posture, as every other agent
+does. Before, `innerwarden agents connect openclaw` laid the
+`innerwarden-guard` plugin in monitor, which refused nothing, not even the
+high-certainty class, until you ran `innerwarden enforce`.
+
+- A new connect lays the plugin in `default`: a hard secret read,
+  destruction of the system, a home or a cloud resource, the guard taken
+  down, a reverse shell, the machine's credentials from the cloud's
+  metadata service, a library preloaded from a temp folder and download and
+  run are refused ("Refused by InnerWarden."); every other deny or review
+  runs and is recorded as `would_block`. Nobody is asked: the verdict is the
+  hook's in the default posture for the same command.
+- `agents connect openclaw --strict` lays `strict`, which refuses every
+  deny and every review, as `--strict` wires the other agents' hooks.
+  `--monitor` still records only, and `innerwarden enforce` still refuses
+  every deny and asks you about a review.
+- A plugin laid in monitor by an earlier release stays in monitor through
+  the upgrade (the plugin's files are brought up to this version's, its mode
+  is left as it is), and so does any mode you chose: a connect that names no
+  mode keeps it.
+- `innerwarden status` and `innerwarden openclaw status` say the plugin's
+  mode and what it refuses.
+
 The MCP proxy runs the ordinary work with a read-only catalogue server:
 list what it holds, ask by what it listed, read its long answers.
 

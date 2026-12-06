@@ -18,13 +18,27 @@
 //! * `deny`: the call is refused. The model hears "Refused by InnerWarden."
 //!   and nothing else ([`MODEL_REASON`]): which rule fired is an evasion
 //!   oracle, and the record holds it for the person.
-//! * `review`: the person is asked. Allow once or deny; no allow-always by
-//!   default, and an approval nobody answers is a refusal.
+//! * `review`: in enforce the person is asked. Allow once or deny; no
+//!   allow-always by default, and an approval nobody answers is a refusal.
 //! * `allow`: nothing, and the call runs as screened.
 //!
-//! Monitor is the default and records only: what enforce would refuse is
-//! recorded as `would_block` and the call runs. Enforce is the person's
-//! choice (`innerwarden enforce`).
+//! The plugin's modes ([`Mode`]):
+//!
+//! * `default`, what a new `agents connect` writes: the default posture of
+//!   the hook ([`innerwarden_agent_guard::posture::Posture::Default`]). The
+//!   high-certainty class is refused; every other deny or review runs and is
+//!   recorded as `would_block`. Nobody is asked: an agent never waits for a
+//!   person.
+//! * `strict` (`agents connect --strict`): every deny and every review is
+//!   refused, as the hook line `--strict` wires refuses them.
+//! * `monitor` (`agents connect --monitor`, `innerwarden dry-run`): records
+//!   only, what enforce would refuse is recorded as `would_block` and the
+//!   call runs.
+//! * `enforce` (`innerwarden enforce`): a deny is refused and the person is
+//!   asked about a review.
+//!
+//! A connect keeps the mode an entry already holds: an install laid in
+//! monitor by an earlier release stays in monitor until the person moves it.
 //!
 //! This module decides what to screen in a call and what to say about it.
 //! The I/O (stdin, the screening, the record, the Pro status, the plugin's
@@ -61,16 +75,29 @@ const MAX_PATCH_BYTES: usize = 256 * 1024;
 /// The plugin's mode, from `plugins.entries.innerwarden-guard.config.mode`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Mode {
-    /// Record what enforce would refuse, refuse nothing. The default.
+    /// Record what enforce would refuse, refuse nothing.
     Monitor,
-    /// Refuse a deny, ask the person about a review.
+    /// The hook's default posture: refuse the high-certainty class, let
+    /// every other deny or review run, recorded as `would_block`. Nobody is
+    /// asked. What a new connect writes ([`NEW_ENTRY_MODE`]).
+    Default,
+    /// Refuse every deny and every review (`agents connect --strict`).
+    Strict,
+    /// Refuse a deny, ask the person about a review (`innerwarden enforce`).
     Enforce,
 }
 
+/// The mode a connect writes into an entry that holds none: the default
+/// posture, as every other agent starts in.
+pub const NEW_ENTRY_MODE: Mode = Mode::Default;
+
 impl Mode {
-    /// Anything but `enforce` is monitor: a typo never turns refusals on.
+    /// Only an exact mode word turns refusals on; anything else is monitor,
+    /// so a typo never does.
     pub fn parse(value: Option<&str>) -> Self {
         match value.map(str::trim) {
+            Some("default") => Self::Default,
+            Some("strict") => Self::Strict,
             Some("enforce") => Self::Enforce,
             _ => Self::Monitor,
         }
@@ -79,7 +106,29 @@ impl Mode {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Monitor => "monitor",
+            Self::Default => "default",
+            Self::Strict => "strict",
             Self::Enforce => "enforce",
+        }
+    }
+
+    /// What a call in this mode is refused for, in the words `status`,
+    /// `openclaw status` and `agents connect` print.
+    pub fn refuses(self) -> &'static str {
+        match self {
+            Self::Monitor => "refuses nothing and records what enforce would refuse",
+            // The hook's default posture (`posture::refuses_summary`), less
+            // the warning line: OpenClaw shows no words beside a call that
+            // runs, so the record is where it is said.
+            Self::Default => {
+                "refuses secret reads (hard class), destruction of the system, a home or \
+                 a cloud resource, acts that take the guard down, reverse shells, the \
+                 machine's credentials from the cloud's metadata service, a library \
+                 preloaded from a temp folder and download-and-run; every other deny or \
+                 review runs and is recorded, and nobody is asked"
+            }
+            Self::Strict => "refuses every deny and every review",
+            Self::Enforce => "refuses every deny and asks you about every review",
         }
     }
 }
@@ -803,8 +852,8 @@ pub fn guard_turned_off(root: &Value) -> bool {
 }
 
 /// PURE. Enable the guard's entry (`plugins.entries.innerwarden-guard`),
-/// in monitor unless it already holds a mode: a connect never raises or
-/// lowers the mode the person chose. Only the entry is written; the
+/// in [`NEW_ENTRY_MODE`] unless it already holds a mode: a connect never
+/// raises or lowers the mode the person (or an earlier release) chose. Only the entry is written; the
 /// person's `plugins.enabled`, `allow` and `deny` are never edited.
 pub fn enable_guard_entry(mut root: Value) -> (Value, GuardEntry) {
     if !root.is_object() {
@@ -814,7 +863,7 @@ pub fn enable_guard_entry(mut root: Value) -> (Value, GuardEntry) {
         return (root, GuardEntry::LeftOff);
     }
     let before = root.clone();
-    let mode = guard_mode(&root).unwrap_or(Mode::Monitor);
+    let mode = guard_mode(&root).unwrap_or(NEW_ENTRY_MODE);
     let Some(entry) = object_at(&mut root, &["plugins", "entries", PLUGIN_ID]) else {
         return (before, GuardEntry::UnexpectedShape);
     };
@@ -856,13 +905,14 @@ pub fn remove_guard_entry(mut root: Value) -> (Value, bool) {
 mod tests {
     use super::*;
 
-    /// A connect enables the guard in monitor, keeps a mode the person
-    /// chose, leaves an entry they turned off, and touches nothing else.
+    /// A connect enables the guard in the default posture, keeps a mode the
+    /// person chose, leaves an entry they turned off, and touches nothing
+    /// else. (Before 1.6.19 a new entry was laid in monitor.)
     ///
-    /// FAILS ON REVERT: write `enforce` as the first mode and the first
-    /// assert sees it.
+    /// FAILS ON REVERT: write `monitor` (or `enforce`) as the first mode and
+    /// the first assert sees it.
     #[test]
-    fn a_connect_enables_the_guard_in_monitor_and_keeps_the_persons_mode() {
+    fn a_connect_enables_the_guard_in_the_default_posture_and_keeps_the_persons_mode() {
         let root = json!({
             "mcp": {"servers": {"x": {"command": "innerwarden"}}},
             "plugins": {"allow": ["other"], "entries": {"other": {"enabled": true}}}
@@ -872,12 +922,12 @@ mod tests {
             entry,
             GuardEntry::Enabled {
                 changed: true,
-                mode: Mode::Monitor
+                mode: Mode::Default
             }
         );
         assert_eq!(
             out["plugins"]["entries"][PLUGIN_ID]["config"]["mode"],
-            "monitor"
+            "default"
         );
         assert_eq!(
             out["plugins"]["allow"],
@@ -928,16 +978,72 @@ mod tests {
         }
     }
 
-    /// Anything but the exact word `enforce` is monitor.
+    /// A new entry gets the default posture; only an exact mode word turns
+    /// refusals on, so a missing or misspelt mode is monitor, as it was.
     ///
-    /// FAILS ON REVERT: default the mode to enforce and the first assert sees it.
+    /// FAILS ON REVERT: set `NEW_ENTRY_MODE` back to monitor and the first
+    /// assert sees it; parse `default` as monitor and the second does.
     #[test]
-    fn monitor_is_the_default_and_only_enforce_refuses() {
-        assert_eq!(Mode::parse(None), Mode::Monitor);
-        assert_eq!(Mode::parse(Some("")), Mode::Monitor);
-        assert_eq!(Mode::parse(Some("Enforce")), Mode::Monitor);
-        assert_eq!(Mode::parse(Some("guard")), Mode::Monitor);
+    fn a_new_entry_is_the_default_posture_and_only_a_mode_word_refuses() {
+        assert_eq!(NEW_ENTRY_MODE, Mode::Default);
+        assert_eq!(Mode::parse(Some("default")), Mode::Default);
+        assert_eq!(Mode::parse(Some("strict")), Mode::Strict);
         assert_eq!(Mode::parse(Some("enforce")), Mode::Enforce);
+        assert_eq!(Mode::parse(Some(" default\n")), Mode::Default);
+        for word in [
+            None,
+            Some(""),
+            Some("monitor"),
+            Some("Enforce"),
+            Some("Default"),
+            Some("guard"),
+            Some("block-review"),
+        ] {
+            assert_eq!(Mode::parse(word), Mode::Monitor, "{word:?}");
+        }
+        for mode in [Mode::Monitor, Mode::Default, Mode::Strict, Mode::Enforce] {
+            assert_eq!(Mode::parse(Some(mode.as_str())), mode);
+        }
+    }
+
+    /// An entry an earlier release laid in monitor stays in monitor across
+    /// a connect that names no mode (an upgrade's reconnect), as strict and
+    /// enforce stay what they are; an entry with no mode word is monitor.
+    ///
+    /// FAILS ON REVERT: write `NEW_ENTRY_MODE` over every entry in
+    /// `enable_guard_entry` and the monitor entry becomes default.
+    #[test]
+    fn a_connect_keeps_an_entry_laid_in_monitor() {
+        for (written, kept) in [
+            (json!({"mode": "monitor"}), Mode::Monitor),
+            (json!({}), Mode::Monitor),
+            (json!({"mode": "enforce"}), Mode::Enforce),
+            (json!({"mode": "strict"}), Mode::Strict),
+        ] {
+            let root =
+                json!({"plugins": {"entries": {PLUGIN_ID: {"enabled": true, "config": written}}}});
+            let (out, entry) = enable_guard_entry(root);
+            assert!(
+                matches!(entry, GuardEntry::Enabled { mode, .. } if mode == kept),
+                "{entry:?}"
+            );
+            assert_eq!(guard_mode(&out), Some(kept));
+            assert_eq!(
+                out["plugins"]["entries"][PLUGIN_ID]["config"]["mode"],
+                kept.as_str()
+            );
+        }
+    }
+
+    /// What `status` says each mode refuses: the default posture names the
+    /// class and says nobody is asked; monitor refuses nothing.
+    #[test]
+    fn each_mode_says_what_it_refuses() {
+        assert!(Mode::Default.refuses().contains("reverse shells"));
+        assert!(Mode::Default.refuses().contains("nobody is asked"));
+        assert!(Mode::Monitor.refuses().starts_with("refuses nothing"));
+        assert!(Mode::Strict.refuses().contains("every review"));
+        assert!(Mode::Enforce.refuses().contains("asks you"));
     }
 
     /// An exec call is screened as the command the shell runs, the
