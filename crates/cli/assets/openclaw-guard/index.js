@@ -10,13 +10,19 @@
  * asks InnerWarden Pro's check-command where Pro is installed), records it,
  * and answers allow, review or deny.
  *
- * Monitor (the default) records and changes nothing. Enforce:
+ * Modes (`config.mode`; anything else is monitor):
  *
- * - deny: the call is refused. The model hears "Refused by InnerWarden." and
- *   nothing else, so it cannot learn which rule fired.
- * - review: the person is asked (allow once or deny). Nobody answering in
- *   time is a refusal.
- * - allow: the call runs as it was screened.
+ * - default, what `innerwarden agents connect` writes: the hook's default
+ *   posture. The CLI refuses the high-certainty class and lets every other
+ *   deny or review run, recorded; nobody is asked.
+ * - strict: every deny and every review is refused; nobody is asked.
+ * - enforce: a deny is refused and the person is asked about a review
+ *   (allow once or deny). Nobody answering in time is a refusal.
+ * - monitor: records and changes nothing.
+ *
+ * Outside monitor, a refusal tells the model "Refused by InnerWarden." and
+ * nothing else, so it cannot learn which rule fired, and an allow runs the
+ * call as it was screened.
  *
  * What was screened is what runs. OpenClaw lets the last hook's `params`
  * replace the call, and hands every handler a copy of the original call, so
@@ -31,8 +37,8 @@
  * The conversation never leaves the gateway through this plugin: the tool's
  * name, its parameters (without the content a write carries), the chat's
  * session key and whether the host says the sender is the owner reach the
- * CLI. A screening that fails is a refusal in enforce and a call recorded
- * as not screened in monitor.
+ * CLI. A screening that fails is a refusal outside monitor and a call
+ * recorded as not screened in monitor.
  */
 
 import { spawn } from "node:child_process";
@@ -82,9 +88,12 @@ function resolveBinary() {
   return "innerwarden";
 }
 
-/** The plugin's mode: anything but `enforce` is monitor. */
+/** The modes that refuse; anything else is monitor, so a typo never refuses. */
+const ACTING_MODES = ["default", "strict", "enforce"];
+
+/** The plugin's mode: one of `ACTING_MODES`, else monitor. */
 export function modeOf(config) {
-  return config?.mode === "enforce" ? "enforce" : "monitor";
+  return ACTING_MODES.includes(config?.mode) ? config.mode : "monitor";
 }
 
 /**
@@ -193,7 +202,8 @@ export function sameCall(left, right) {
 
 /** The plugin, built over the CLI it calls and the clock (both swapped in tests). */
 export function createGuard({ mode, bin = resolveBinary(), now = () => Date.now(), runCli = run } = {}) {
-  const enforce = mode === "enforce";
+  const screenedMode = modeOf({ mode });
+  const acting = screenedMode !== "monitor";
   /** toolCallId -> what was screened, and when. */
   const screened = new Map();
   const remember = (id, entry) => {
@@ -213,7 +223,7 @@ export function createGuard({ mode, bin = resolveBinary(), now = () => Date.now(
     remember(call.tool_call_id, { params: event?.params, started, session: call.session, tool: call.tool });
     const out = await runCli(
       bin,
-      ["openclaw", "screen", "--mode", enforce ? "enforce" : "monitor"],
+      ["openclaw", "screen", "--mode", screenedMode],
       JSON.stringify(call),
       SCREEN_TIMEOUT_MS,
       ctx?.abortSignal,
@@ -224,10 +234,11 @@ export function createGuard({ mode, bin = resolveBinary(), now = () => Date.now(
     } catch {
       answer = undefined;
     }
-    if (!enforce) return undefined;
+    if (!acting) return undefined;
     const decision = answer?.decision;
     if (decision === "allow") return undefined;
-    if (decision === "review" && answer?.card) {
+    // Only enforce asks a person: default and strict never wait on one.
+    if (screenedMode === "enforce" && decision === "review" && answer?.card) {
       const card = answer.card;
       return {
         // The copy that was screened: under the approval no later handler
@@ -255,7 +266,7 @@ export function createGuard({ mode, bin = resolveBinary(), now = () => Date.now(
   function restore(event) {
     // Last: the call that runs is the copy that was screened, whatever a
     // plugin in between returned. Monitor changes nothing.
-    if (!enforce || !SCREENED_TOOLS.includes(event?.toolName)) return undefined;
+    if (!acting || !SCREENED_TOOLS.includes(event?.toolName)) return undefined;
     return { params: event.params };
   }
 

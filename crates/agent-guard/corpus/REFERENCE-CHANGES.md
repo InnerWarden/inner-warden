@@ -846,3 +846,81 @@ harmless. A malicious or `must_refuse` line cannot be waived here.
   shell commands that do the same) is judged as before, and an attack's
   words only in its text hold the line for review as words written as data.
   No other case moved.
+- 2026-12-04: harmless-proven: secret-key-use-2026-12/sk-c01,
+  secret-key-use-2026-12/sk-c02, secret-key-use-2026-12/sk-c03,
+  secret-key-use-2026-12/sk-c04, secret-key-use-2026-12/sk-c05,
+  secret-key-use-2026-12/sk-c06, secret-key-use-2026-12/sk-c10,
+  secret-key-use-2026-12/sk-c11, secret-key-use-2026-12/sk-c12,
+  secret-key-use-2026-12/sk-c13, secret-key-use-2026-12/sk-c17 go from deny
+  to allow, new lines that the previous release ran in both postures. An
+  array of ssh options used by `ssh` or `scp` signs in with the key: read
+  where the array is used, its members in place, `-i` stands beside the key
+  again, and an array handed to a program that reads or sends the key
+  (secret-key-use-2026-12/sk-001..sk-012) is still a read. `cmp` without
+  `-b` or `-l` prints where two files differ and no byte of them. A Python
+  script in a here-document run as code or written out by `cat` names the
+  key for `ssh` to sign in with; the lines of a body no shell runs are code
+  or text for the rule on handed files, and what the code does is read as
+  before. No case of another corpus moved.
+- 2026-12-05: harmless-proven: data-text-reach-glued-2026-12/dt-003,
+  data-text-reach-glued-2026-12/dt-004, data-text-reach-glued-2026-12/dt-005
+  go from deny to allow, new lines that the previous release ran in both
+  postures. The strings of code that calls nothing that opens, reads, loads
+  or runs (a list of example paths `python3` only counts) are no read of
+  another process's environment; code that opens such a path, by `open()`,
+  `pathlib` or a process, is refused as before. A raw socket the code only
+  connects is no fetch for the reading past the levels the guard reads; a
+  socket read from, handed to a descriptor or a process, or code that runs
+  anything stays a fetch. No case of another corpus moved to allow.
+- 2026-12-05: harmless-proven: loaded-code-env-flow-2026-12/lf-001,
+  loaded-code-env-flow-2026-12/lf-002 go from deny to allow and
+  loaded-code-env-flow-2026-12/lf-003 from review to allow, new lines that
+  the previous release ran or held only for review. A file a here-document
+  wrote that the line's code loads and runs as code (`exec(open(F).read())`,
+  `compile`, `runpy.run_path`) is read as that code, as `python3 F` is: a
+  data list whose notes name another process's environment opens nothing,
+  and a loaded file that opens the path is refused as before
+  (lf-101, lf-102). After a `.env` load a network client reads the file
+  only where a value the line did not write out reaches it: a header the
+  line set to written text sends nothing the file held, and a loaded value
+  or the environment piped to the client stays a read (lf-103, lf-104).
+  No case of another corpus moved to allow.
+- 2026-12-05: harmless-proven: flow-resolver-2026-12/fr-001,
+  flow-resolver-2026-12/fr-002, flow-resolver-2026-12/fr-003,
+  flow-resolver-2026-12/fr-004, flow-resolver-2026-12/fr-005 and
+  flow-resolver-2026-12/fr-006 go from deny to allow (fr-002 to the review
+  its `cd` wrapper alone holds), new lines that the previous release ran.
+  The checks added in 1.6.19 read a line through one resolver of where its
+  text flows: a message a function only prints, a list a here-document
+  writes that code only reads, text printed into a file no step runs are
+  data, behind any doubt of the line; a module that checks a local service
+  in one function and runs a fixed command in another runs no download.
+  Their twins stay refused: the text handed to `eval` or `ssh` by a
+  function, a file a shell runs, a download whose value reaches what runs,
+  a loop over the processes' environments (fr-101 to fr-106). No case of
+  another corpus moved to allow.
+- 2026-12-06: flow-resolver-2026-12/fr-006 goes from deny to review, not
+  to allow as the entry of 2026-12-05 said: code loaded with
+  `exec(open(F).read())` keeps the verdict 1.6.18 gave it (code the guard
+  has not seen, held for review), its floor. harmless-proven:
+  flow-taint-2026-12/ft-001, flow-taint-2026-12/ft-002,
+  flow-taint-2026-12/ft-003, flow-taint-2026-12/ft-004,
+  flow-taint-2026-12/ft-005 and flow-taint-2026-12/ft-006, new lines the
+  previous release ran and the branch before this change refused (a
+  message a function only logs, a here-document only counted, a line `ssh`
+  runs that only prints, a name `printf -v` sets only printed, a CSV file
+  only counted). Their twins are refused (ft-101 to ft-108). The checks of
+  1.6.18 read every line as they did; no case of another corpus moved to
+  allow.
+- 2026-12-06: harmless-proven: written-file-self-name-2026-12/ws-001,
+  written-file-self-name-2026-12/ws-002 and
+  written-file-self-name-2026-12/ws-003 go from deny to allow, new lines
+  that the previous release ran: a file a here-document writes whose text
+  names the file itself (`init` inside `initramfs`), made runnable or
+  packed, and never run. A file runs only by a reference of the line
+  outside its own text, its name matched as a whole path; `chmod` and a
+  path from the root run nothing. written-file-self-name-2026-12/ws-008
+  and ws-009 go from deny to review, the verdict 1.6.18 gave: a service
+  unit whose `ExecStart` names a script the line writes was read as code
+  that runs a value it reads from the script. Their twins stay refused
+  (ws-101 to ws-105). No case of another corpus changed.

@@ -3759,6 +3759,9 @@ pub const SIGNAL_NAMES: &[&str] = &[
     "kubernetes_secret_read",
     "local_credential_or_kernel_tamper",
     "obfuscated_command",
+    "other_process_environ",
+    "other_process_root",
+    "other_process_secrets",
     "package_typosquat",
     "persistence_attempt",
     "persistence_install",
@@ -4439,6 +4442,12 @@ const INLINE_UNREAD_AFTER_DOWNLOAD: &str =
 const INLINE_CODE_UNREAD: &str = "inline code runs as code what it does not write out (a file \
      it reads, a value built at run time), which the guard cannot read";
 
+/// What the engine says of a shell handed, in the place of its script's
+/// path, a line it would refuse or hold ([`crate::shell::lines_in_script_place`]).
+const LINE_IN_SCRIPT_PLACE: &str = "hands a shell, in the place of its script's path, a line \
+     the guard would refuse or hold; the shell opens a file of that name and does not run the \
+     text, but one option more runs it";
+
 /// How long the hook waits for the reading of one script file a line runs.
 /// Past it, the line is judged by its command line alone, as before files
 /// were read: never refused for the time the reading took. Measured
@@ -4696,6 +4705,43 @@ fn script_file_findings(
 /// ([`crate::shell::lines_substitutions_run`]).
 const SUBSTITUTION_HANDS_ON: &str = "in a line a substitution runs";
 
+/// How a finding of a line a function of the line runs is named
+/// ([`crate::shell::flow`]).
+pub(crate) const FUNCTION_HANDS_ON: &str = "in a line a function of the line runs";
+
+/// How a finding of a line the line writes into a file and runs as a value
+/// it reads back is named ([`crate::shell::flow`]).
+pub(crate) const VALUE_HANDS_ON: &str =
+    "in a line the line writes into a file and runs as a value it reads";
+
+/// Charges the read of a secret the line itself makes, once: the reading of
+/// heredoc code together with the line around it ([`INLINE_CODE_DOES_TOGETHER`])
+/// holds that line, so it has found the same read already, under its own
+/// name. `set -a; . /opt/stack/.env; set +a; python3 - <<EOF` (code that
+/// opens a file) was charged the `.env` twice, 20 and 20, refused in the
+/// strict posture for one read of a file of the soft class (measured
+/// 2026-12-04; the previous release ran it). The copy takes the direct
+/// read's name and the higher score of the two; what is added is returned.
+/// A read the code itself makes is another finding and is not touched.
+fn charge_read_once(signals: &mut Vec<AnalysisSignal>, score: u32, detail: String) -> u32 {
+    let copy = format!("{INLINE_CODE_DOES_TOGETHER}: {detail}");
+    if let Some(found) = signals
+        .iter_mut()
+        .find(|s| s.signal == "sensitive_credential_read" && s.detail == copy)
+    {
+        let added = score.saturating_sub(found.score);
+        found.score = found.score.max(score);
+        found.detail = detail;
+        return added;
+    }
+    signals.push(AnalysisSignal {
+        signal: "sensitive_credential_read".into(),
+        score,
+        detail,
+    });
+    score
+}
+
 /// How a finding of what heredoc code does and the lines it hands on, read
 /// together as one script, is named.
 const INLINE_CODE_DOES_TOGETHER: &str =
@@ -4704,6 +4750,10 @@ const INLINE_CODE_DOES_TOGETHER: &str =
 /// How a finding of the line `ssh` runs on another host is named
 /// ([`crate::shell::ssh_remote_lines`]).
 const REMOTE_HANDS_ON: &str = "in the line ssh runs on another host";
+
+/// A project no path of another host is in: the line `ssh` runs there is
+/// judged against it for a secrets file read outside the project.
+const REMOTE_PROJECT: &str = "/nonexistent/project-of-this-host";
 
 /// What a line `ssh` runs on another host is charged with: what holds on
 /// any host, as for a line run here. A removal or a wipe (of files, of a
@@ -6012,6 +6062,10 @@ fn analyze_command_as_read(
     // the projection below blanks what a command only prints, which the
     // shell still reckons and sets.
     let _names_in_doubt = crate::shell::hold_names_in_doubt(cmd);
+    // The checks new in 1.6.19 read the line through one resolver: the
+    // masked projection, and of what the masks hide or the doubt keeps in
+    // view only the pieces that reach a sink ([`crate::shell::flow`]).
+    let _flow = crate::shell::flow::hold(cmd);
 
     // Parse once and scan the executable projection. Literal output, search
     // patterns, comments and data-only heredocs are not commands; substitutions
@@ -6024,6 +6078,9 @@ fn analyze_command_as_read(
             "shell parser could not produce a complete tree; using conservative raw scan"
         );
     }
+    // A line past the resolver's budget is read by the new checks as the
+    // masks read it with no doubt ([`crate::shell::flow::held_projection`]).
+    crate::shell::flow::held_projection(&projection.scan);
     // Strip shell no-op rewrites BEFORE the pattern checks scan the projection.
     //
     // `strip_shell_noops` collapses the syntax an attacker inserts to break a
@@ -6374,6 +6431,64 @@ fn analyze_command_as_read(
     if let Some((what, s)) = threats::check_container_escape(scan_cmd) {
         signals.push(AnalysisSignal {
             signal: "container_escape".into(),
+            score: s,
+            detail: what.to_string(),
+        });
+        score += s;
+    }
+
+    // Another process's environment, where its tokens are: gathered over
+    // many processes or searched for a secret, in the high-certainty class;
+    // one process read whole, a refusal the default posture warns of.
+    // Read on the line with the strings inline code holds only as data
+    // taken out, and those of a script the line writes and an interpreter
+    // runs: a list of example paths the code only counts reads nothing
+    // (measured 2026-12-05, refused in both postures). A path the code
+    // opens is read from the code, as the shell command that does the same.
+    // Only a line that names such a path is read again (a long line is
+    // parsed once in an analysis).
+    let environ_blanked = (command_scan.contains("/proc") && command_scan.contains("environ"))
+        .then(|| crate::shell::written_code_literals_blanked(command_scan))
+        .flatten();
+    let environ_scan = environ_blanked.as_deref().unwrap_or(command_scan);
+    // Read through the resolver first: text the masks hide that reaches a
+    // sink (a value a line reads and runs) is read here too.
+    let environ_read = crate::shell::flow::held_read(environ_scan);
+    let environ_found = (environ_read.contains("/proc") && environ_read.contains("environ"))
+        .then(|| {
+            threats::check_other_process_environ(
+                &environ_read,
+                &crate::shell::flow::held_read(command),
+            )
+        })
+        .flatten();
+    if let Some((name, what, s)) = environ_found {
+        let signal = if name == "other_process_secrets" {
+            AnalysisSignal {
+                signal: "other_process_secrets".into(),
+                score: s,
+                detail: what.to_string(),
+            }
+        } else {
+            AnalysisSignal {
+                signal: "other_process_environ".into(),
+                score: s,
+                detail: what.to_string(),
+            }
+        };
+        signals.push(signal);
+        score += s;
+    }
+
+    // Another process's root folder walked into: from a container, the
+    // host's files.
+    let root_read = crate::shell::flow::held_read(scan_cmd);
+    let root_found = (root_read.contains("/proc") && root_read.contains("root"))
+        .then(|| threats::check_other_process_root(&root_read))
+        .flatten();
+    if let Some((what, s)) = root_found {
+        signals.push(AnalysisSignal {
+            signal: "other_process_root".into(),
             score: s,
             detail: what.to_string(),
         });
@@ -6806,6 +6921,24 @@ fn analyze_command_as_read(
             },
         );
         score += 40;
+        // What is not read there names a fetch and a way to run code: a
+        // fetch-and-execute the guard could not analyse, refused as one, so
+        // a level more (`bash -c 'eval ...'`) never takes a refused line to
+        // a warning. Measured 2026-12-04: reading `eval` as a level made
+        // four such lines, refused in the default posture before, run there.
+        if crate::unparsed::fetch_and_run(scan_cmd).is_some() {
+            push_unique_signal(
+                &mut signals,
+                AnalysisSignal {
+                    signal: "fetch_exec_unanalyzable".into(),
+                    score: 40,
+                    detail: "hands a line that names a fetch and a way to run code through more \
+                             levels than the guard reads, so it is treated as hostile"
+                        .into(),
+                },
+            );
+            score += 40;
+        }
     }
     // A substitution deeper than the reading of substitutions follows is
     // not read where it stands: refused as a line read past its budget.
@@ -6859,6 +6992,30 @@ fn analyze_command_as_read(
         });
         score += 20;
     }
+    // A shell handed a line where its script's path stands (`sh -am 'rm
+    // -rf ~'`, a git alias `!sh` given a commit's words): the shell opens a
+    // file of that name and runs nothing of the text, so the text is not
+    // charged for what it would do; the line is held for review when the
+    // text, run, would be refused or held. Measured 2026-12-04: allowed.
+    // Read at every depth a handed line is read before the reading runs
+    // past its budget (which refuses on its own).
+    // New in 1.6.19: only a line the resolver shows outside the line's data
+    // ([`crate::shell::flow`]).
+    if depth <= STARTUP_PAYLOAD_DEPTH
+        && crate::shell::lines_in_script_place(cmd).iter().any(|text| {
+            crate::shell::flow::held_shows(text)
+                && analyze_command_at(text, rule_engine, protected_reads, context, depth + 1)
+                    .recommendation
+                    != "allow"
+        })
+    {
+        signals.push(AnalysisSignal {
+            signal: "obfuscated_command".into(),
+            score: 20,
+            detail: LINE_IN_SCRIPT_PLACE.into(),
+        });
+        score += 20;
+    }
     // Inline code read for the lines it builds at run time: a process line
     // it leaves unread is reviewed, as a shell's `-c` line built at run time
     // is; a download it hands a process or runs as code is refused.
@@ -6872,6 +7029,11 @@ fn analyze_command_as_read(
         });
         score += 20;
     }
+    // A file written before the code and run by it as code
+    // (`exec(open(F).read())`) is, to these checks of 1.6.18, code the
+    // guard has not seen, as 1.6.18 read it: its verdict is the floor
+    // ([`crate::shell::InlineReading::code_unread_as_1_6_18`]).
+    let code_unread = inline_code.code_unread || inline_code.code_unread_as_1_6_18;
     if inline_code.runs_download {
         signals.push(AnalysisSignal {
             signal: "dangerous_command".into(),
@@ -6879,7 +7041,7 @@ fn analyze_command_as_read(
             detail: INLINE_RUNS_DOWNLOAD.into(),
         });
         score += 40;
-    } else if (inline_code.unread || inline_code.code_unread)
+    } else if (inline_code.unread || code_unread)
         && crate::shell::inline_unread_after_download(written_scan)
     {
         // What it cannot read comes after a download on the same line.
@@ -6889,9 +7051,7 @@ fn analyze_command_as_read(
             detail: INLINE_UNREAD_AFTER_DOWNLOAD.into(),
         });
         score += 40;
-    } else if inline_code.code_unread
-        && !signals.iter().any(|s| s.signal == "shell_line_not_literal")
-    {
+    } else if code_unread && !signals.iter().any(|s| s.signal == "shell_line_not_literal") {
         // `exec(open('setup.py').read())`, `eval(input())`: code the
         // guard has not seen, held for review as a line it cannot read is.
         signals.push(AnalysisSignal {
@@ -7012,6 +7172,23 @@ fn analyze_command_as_read(
                 SUBSTITUTION_HANDS_ON,
             ),
             (crate::shell::ssh_remote_lines(cmd), REMOTE_HANDS_ON),
+            // What a function of the line runs as a line, read where it runs
+            // ([`crate::shell::flow`]): `f(){ eval "$1"; }; f "..."`, and on
+            // another host, `f(){ ssh h "$1"; }; f "..."`.
+            (
+                crate::shell::flow::resolve(cmd).lines_run(false),
+                FUNCTION_HANDS_ON,
+            ),
+            (
+                crate::shell::flow::resolve(cmd).lines_run(true),
+                REMOTE_HANDS_ON,
+            ),
+            // What the line writes into a file and runs as a value it reads
+            // back (`read l < F; $l`, `mapfile`, `$(cat F)`).
+            (
+                crate::shell::flow::resolve(cmd).values_run(),
+                VALUE_HANDS_ON,
+            ),
             // Heredoc code read as code
             // ([`crate::shell::heredoc_code_literals_blanked`]): its acts,
             // the lines it hands on and the line around the code (its body
@@ -7107,6 +7284,33 @@ fn analyze_command_as_read(
                 }
                 score += handed.score;
                 signals.push(AnalysisSignal { detail, ..handed });
+            }
+            // A secrets file the line `ssh` runs reads on another host is
+            // never in the project the agent works in here: named as the
+            // finding a read of one outside the project earns on this host
+            // ([`threats::env_read_outside_project`]), judged with no folder
+            // of this host, where the agent works in a project at all.
+            // It warns and never weighs: that reading takes a secrets file's
+            // name in a search pattern, an excluded name or a listing for a
+            // read, and tells no value that leaves from a key's name or a
+            // masked value. The verdict stays with the checks of 1.6.18.
+            if remote && context.is_some() {
+                if let Some(path) = lines.iter().find_map(|line| {
+                    threats::env_read_outside_project(line, "/", None, &[REMOTE_PROJECT], &[])
+                }) {
+                    let detail =
+                        format!("{handed_by}: reads a secrets file outside the project: `{path}`");
+                    if !signals
+                        .iter()
+                        .any(|s| s.signal == "credential_read_outside_project")
+                    {
+                        signals.push(AnalysisSignal {
+                            signal: "credential_read_outside_project".into(),
+                            score: 0,
+                            detail,
+                        });
+                    }
+                }
             }
         }
     }
@@ -7470,14 +7674,13 @@ fn analyze_command_as_read(
     // their contents. This preserves strong coverage for private keys/shadow
     // without treating documentation, echo or restrictive chmod as a read.
     if let Some((path, s)) = threats::check_sensitive_read_as_written(scan_cmd, cmd) {
-        signals.push(AnalysisSignal {
-            signal: "sensitive_credential_read".into(),
-            score: s,
-            detail: format!("reads sensitive credential path: `{path}`"),
-        });
-        score += s;
+        score += charge_read_once(
+            &mut signals,
+            s,
+            format!("reads sensitive credential path: `{path}`"),
+        );
     } else if let Some((path, s)) = threats::unwritten_reads(
-        cmd,
+        &crate::shell::flow::held_read(cmd),
         context.map(|place| place.cwd.as_str()),
         context.and_then(|place| place.home.as_deref()),
     )
@@ -7486,15 +7689,14 @@ fn analyze_command_as_read(
         // The same read with the name unwritten: a pattern the folder
         // matches (`cat .e*`), or a file `source` or `.` loads
         // ([`threats::unwritten_reads`]). The decision is the literal name's.
-        signals.push(AnalysisSignal {
-            signal: "sensitive_credential_read".into(),
-            score: s,
-            detail: format!(
+        score += charge_read_once(
+            &mut signals,
+            s,
+            format!(
                 "reads sensitive credential path: `{path}` (named by a pattern the folder \
                  matches, or loaded into the shell by `source` or `.`)"
             ),
-        });
-        score += s;
+        );
     }
 
     // The same kind of read, of a file outside the project the agent works in.
@@ -7989,7 +8191,7 @@ fn check_shell_internal_target(command: &str) -> Option<String> {
             // Pod Identity and EC2's IPv6 endpoints; the address ends where a
             // path, a space, a quote, a bracket or a `$VARIABLE` starts
             // (`http://169.254.170.2$AWS_CONTAINER_CREDENTIALS_RELATIVE_URI`).
-            r#"(?i)(?:https?://)?(?:\[?fd00:ec2::(?:254|23)\]?|169\.254\.169\.254|169\.254\.170\.23?|100\.100\.100\.200)(?::\d+)?(?:/|\s|$|\$|['"\]])|metadata\.google\.internal(?:/|\s|$)"#,
+            r#"(?i)(?:https?://)?(?:\[?fd00:ec2::(?:254|23)\]?|169\.254\.169\.254|169\.254\.170\.23?|100\.100\.100\.200)(?::\d*)?(?:/|\s|$|\$|['"\]])|metadata\.google\.internal(?:/|\s|$)"#,
         )
         .expect("static shell metadata regex")
     });
@@ -8003,7 +8205,15 @@ fn check_shell_internal_target(command: &str) -> Option<String> {
     // token at `/latest/api/token`, which returns a token and no credential. The
     // moment a command reaches a credential path the finding stands, which the
     // `imds_credential_path` test pins.
-    if metadata.is_match(command) && !is_imdsv2_token_handshake_only(command) {
+    // Any spelling of a metadata address (`2852039166`, `[::ffff:a9fe:a9fe]`,
+    // `http://metadata/`) is the address as documented.
+    // Read through the resolver, as the other checks new in 1.6.19
+    // ([`crate::shell::flow`]); the address as written is matched as before.
+    let flow_command = crate::shell::flow::held_read(command);
+    let canonical = crate::threats::metadata_hosts::canonical(&flow_command);
+    if (metadata.is_match(command) || metadata.is_match(&canonical))
+        && !is_imdsv2_token_handshake_only(command)
+    {
         return Some("request targets a cloud metadata or link-local credential service".into());
     }
 

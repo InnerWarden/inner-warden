@@ -13,6 +13,18 @@
 //! with a here-document and `git -c alias.x='!sh -c' x 'rm -rf ~'` were all
 //! allowed. An ordinary editor (`vim`, `nano`, `code --wait`, `true`)
 //! runs nothing of the message, and its message is not read.
+//!
+//! The editor and the aliases are read wherever the line gives git a
+//! setting: `-c`, `--config-env=<key>=<variable>`, the
+//! `GIT_CONFIG_KEY_<n>` / `GIT_CONFIG_VALUE_<n>` pairs,
+//! `GIT_CONFIG_PARAMETERS`, and an earlier `git config [scope] <key>
+//! <value>`. The line an alias runs is read in the
+//! place of the git command, so what the line feeds git on its input (a
+//! pipe, a here-document, a here-string) is what the alias's shell reads as
+//! its script. Measured 2026-12-04 on main e2f5d53: `git -c alias.x='!sh'
+//! x <<< 'rm -rf ~'`, `echo 'rm -rf ~' | git -c alias.x='!bash' x`, `git
+//! config alias.x '!sh -c'; git x 'rm -rf ~'` and the same alias given by
+//! `GIT_CONFIG_KEY_0`/`GIT_CONFIG_VALUE_0` were all allowed.
 
 use super::{
     collect_nodes_of_kind, command_words, effective_command_words, heredoc_owner,
@@ -62,7 +74,8 @@ pub(super) fn message_lines(
     assignments: &[Assignment],
 ) -> Vec<String> {
     let mut lines = Vec::new();
-    let mut set_by_config: Vec<(usize, String)> = Vec::new();
+    let text = std::str::from_utf8(bytes).ok();
+    let mut set_by_config: Vec<(usize, String, String)> = Vec::new();
     for command in commands {
         if node_is_in_literal_unreachable_branch(*command, bytes) {
             continue;
@@ -78,15 +91,25 @@ pub(super) fn message_lines(
         }
         let at_command = command.start_byte();
         let git = read_git(&effective[1..]);
-        // `git config core.editor sh` sets the editor of the gits after it.
+        // `git config core.editor sh` and `git config alias.x '!sh'` set
+        // the editor and the alias of the gits after it.
         if git.subcommand.as_deref() == Some("config") {
-            if let Some(value) = config_editor(&git.rest) {
-                set_by_config.push((command.end_byte(), value));
+            if let Some((key, value)) = config_setting(&git.rest) {
+                set_by_config.push((command.end_byte(), key, value));
             }
             continue;
         }
-        let mut editors: Vec<String> = git.editors.clone();
-        // `GIT_EDITOR=sh git` and `env GIT_EDITOR=sh git`.
+        // The variables the git sees: `GIT_EDITOR=sh git`, `env
+        // GIT_EDITOR=sh git`, and any value set before it (`export
+        // GIT_EDITOR=sh; git ...`).
+        let mut environment: Vec<(String, String)> = Vec::new();
+        for (name, value, at, _, _) in assignments {
+            if *at <= at_command {
+                if let Some(value) = value {
+                    environment.push((name.clone(), shell_literal_word(value)));
+                }
+            }
+        }
         let mut cursor = command.walk();
         let prefix = command
             .children(&mut cursor)
@@ -95,31 +118,56 @@ pub(super) fn message_lines(
         let wrapper = words[..words.len() - effective.len()].iter().cloned();
         for assignment in prefix.chain(wrapper) {
             if let Some((name, value)) = assignment.split_once('=') {
-                if EDITOR_VARIABLES.contains(&name) {
-                    editors.push(shell_literal_word(value));
-                }
+                environment.push((name.to_owned(), shell_literal_word(value)));
             }
         }
-        // `export GIT_EDITOR=sh; git ...`: any value set before it.
-        for (name, value, at, _, _) in assignments {
-            if *at <= at_command && EDITOR_VARIABLES.contains(&name.as_str()) {
-                if let Some(value) = value {
-                    editors.push(shell_literal_word(value));
-                }
+        // Every setting the line gives this git, in the order git reads
+        // them: an earlier `git config`, the environment's pairs, then its
+        // own `-c` and `--config-env`.
+        let mut settings: Vec<(String, String)> = set_by_config
+            .iter()
+            .filter(|(at, _, _)| *at <= at_command)
+            .map(|(_, key, value)| (key.clone(), value.clone()))
+            .collect();
+        settings.extend(environment_settings(&environment));
+        for (key, variable) in &git.config_env {
+            if let Some((_, value)) = environment.iter().rev().find(|(name, _)| name == variable) {
+                settings.push((key.clone(), value.clone()));
             }
         }
+        settings.extend(git.settings.iter().cloned());
+        let mut editors: Vec<String> = settings
+            .iter()
+            .filter(|(key, _)| EDITOR_SETTINGS.contains(&key.as_str()))
+            .map(|(_, value)| value.clone())
+            .collect();
         editors.extend(
-            set_by_config
+            environment
                 .iter()
-                .filter(|(at, _)| *at <= at_command)
+                .filter(|(name, _)| EDITOR_VARIABLES.contains(&name.as_str()))
                 .map(|(_, value)| value.clone()),
         );
-        if let (Some(alias), Some(_)) = (git.alias_run.as_ref(), git.subcommand.as_ref()) {
-            lines.extend(alias_lines(alias, &git.rest));
-        }
         let Some(subcommand) = git.subcommand.as_deref() else {
             continue;
         };
+        // An alias that starts with `!`: the line it runs, alone and in the
+        // place of the git command, where what the line feeds git on its
+        // input is what the alias reads.
+        for alias in alias_runs(&settings, subcommand) {
+            for run in alias_lines(&alias, &git.rest) {
+                let in_place = text.and_then(|text| {
+                    Some(format!(
+                        "{}{run}{}",
+                        text.get(..command.start_byte())?,
+                        text.get(words_end(*command)..)?
+                    ))
+                });
+                if let Some(in_place) = in_place.filter(|line| *line != run) {
+                    lines.push(in_place);
+                }
+                lines.push(run);
+            }
+        }
         if !MESSAGE_SUBCOMMANDS.contains(&subcommand) {
             continue;
         }
@@ -153,26 +201,52 @@ pub(super) fn message_lines(
     lines
 }
 
+/// Where the words of `command` end: a here-string or a redirect the
+/// grammar keeps inside the command (`git x <<< 'text'`) stays after the
+/// line an alias runs in its place.
+fn words_end(command: tree_sitter::Node<'_>) -> usize {
+    let mut cursor = command.walk();
+    command
+        .children(&mut cursor)
+        .filter(|child| !child.kind().ends_with("_redirect"))
+        .map(|child| child.end_byte())
+        .max()
+        .unwrap_or_else(|| command.end_byte())
+}
+
 /// A git command's words read as git reads its own options.
 #[derive(Debug, Default)]
 struct Git {
-    /// The value of each editor setting given with `-c`.
-    editors: Vec<String>,
+    /// Each setting given with `-c`, as `(key in lower case, value)`.
+    settings: Vec<(String, String)>,
+    /// Each setting given with `--config-env`, as `(key in lower case,
+    /// the variable that holds its value)`.
+    config_env: Vec<(String, String)>,
     /// The subcommand, as written.
     subcommand: Option<String>,
-    /// The line the subcommand runs when it is an alias given with `-c`
-    /// that starts with `!`, without the `!`.
-    alias_run: Option<String>,
     /// The words after the subcommand, quotes taken off.
     rest: Vec<String>,
 }
 
 fn read_git(args: &[String]) -> Git {
     let mut git = Git::default();
-    let mut aliases: Vec<(String, String)> = Vec::new();
     let mut at = 0;
     while at < args.len() {
         let word = shell_literal_word(&args[at]);
+        let config_env = if word == "--config-env" {
+            at += 1;
+            args.get(at).map(|value| shell_literal_word(value))
+        } else {
+            word.strip_prefix("--config-env=").map(str::to_owned)
+        };
+        if let Some(config_env) = config_env {
+            at += 1;
+            if let Some((key, variable)) = config_env.rsplit_once('=') {
+                git.config_env
+                    .push((key.to_ascii_lowercase(), variable.to_owned()));
+            }
+            continue;
+        }
         let setting = if word == "-c" {
             at += 1;
             args.get(at).map(|value| shell_literal_word(value))
@@ -196,31 +270,89 @@ fn read_git(args: &[String]) -> Git {
         let Some((key, value)) = setting.as_deref().and_then(|s| s.split_once('=')) else {
             continue;
         };
-        let key = key.to_ascii_lowercase();
-        let value = shell_literal_word(value);
-        if EDITOR_SETTINGS.contains(&key.as_str()) {
-            git.editors.push(value);
-        } else if let Some(name) = key.strip_prefix("alias.") {
-            aliases.push((name.to_owned(), value));
-        }
-    }
-    if let Some(subcommand) = git.subcommand.as_deref() {
-        git.alias_run = aliases
-            .iter()
-            .rev()
-            .find(|(name, _)| name.eq_ignore_ascii_case(subcommand))
-            .and_then(|(_, value)| value.strip_prefix('!'))
-            .map(str::to_owned);
+        git.settings
+            .push((key.to_ascii_lowercase(), shell_literal_word(value)));
     }
     git
 }
 
-/// The editor `git config [scope] core.editor <value>` sets.
-fn config_editor(rest: &[String]) -> Option<String> {
-    let at = rest
+/// The editor or alias `git config [scope] [set] <key> <value>` sets, as
+/// `(key in lower case, value)`.
+fn config_setting(rest: &[String]) -> Option<(String, String)> {
+    let at = rest.iter().position(|word| {
+        let key = word.to_ascii_lowercase();
+        EDITOR_SETTINGS.contains(&key.as_str()) || key.starts_with("alias.")
+    })?;
+    let value = rest.get(at + 1)?;
+    Some((rest[at].to_ascii_lowercase(), value.clone()))
+}
+
+/// The settings `environment` gives git, as `(key in lower case, value)`:
+/// the `GIT_CONFIG_KEY_<n>` / `GIT_CONFIG_VALUE_<n>` pairs (git reads them
+/// when `GIT_CONFIG_COUNT` covers them; the guard reads every pair), then
+/// `GIT_CONFIG_PARAMETERS`, the form in which git hands its `-c` settings
+/// to the gits it runs.
+fn environment_settings(environment: &[(String, String)]) -> Vec<(String, String)> {
+    let value_of = |index: &str| {
+        environment
+            .iter()
+            .rev()
+            .find(|(name, _)| name.strip_prefix("GIT_CONFIG_VALUE_") == Some(index))
+            .map(|(_, value)| value.clone())
+    };
+    let mut settings: Vec<(String, String)> = environment
         .iter()
-        .position(|word| EDITOR_SETTINGS.contains(&word.to_ascii_lowercase().as_str()))?;
-    rest.get(at + 1).cloned()
+        .filter_map(|(name, key)| {
+            let index = name.strip_prefix("GIT_CONFIG_KEY_")?;
+            Some((key.to_ascii_lowercase(), value_of(index)?))
+        })
+        .collect();
+    for (name, value) in environment {
+        if name == "GIT_CONFIG_PARAMETERS" {
+            settings.extend(parameter_settings(value));
+        }
+    }
+    settings
+}
+
+/// The settings of a `GIT_CONFIG_PARAMETERS` value: single-quoted
+/// `'key=value'` or `'key'='value'`, separated by spaces.
+fn parameter_settings(value: &str) -> Vec<(String, String)> {
+    let mut settings = Vec::new();
+    let mut rest = value.trim_start();
+    while let Some(after) = rest.strip_prefix('\'') {
+        let Some(close) = after.find('\'') else {
+            break;
+        };
+        let first = &after[..close];
+        rest = &after[close + 1..];
+        if let Some(pair) = rest.strip_prefix("='") {
+            let Some(close) = pair.find('\'') else {
+                break;
+            };
+            settings.push((first.to_ascii_lowercase(), pair[..close].to_owned()));
+            rest = &pair[close + 1..];
+        } else if let Some((key, value)) = first.split_once('=') {
+            settings.push((key.to_ascii_lowercase(), value.to_owned()));
+        }
+        rest = rest.trim_start();
+    }
+    settings
+}
+
+/// The lines, without the `!`, of each alias named `subcommand` among
+/// `settings` that starts with `!`.
+fn alias_runs(settings: &[(String, String)], subcommand: &str) -> Vec<String> {
+    let mut runs: Vec<String> = settings
+        .iter()
+        .filter(|(key, _)| {
+            key.strip_prefix("alias.")
+                .is_some_and(|name| name.eq_ignore_ascii_case(subcommand))
+        })
+        .filter_map(|(_, value)| value.strip_prefix('!').map(str::to_owned))
+        .collect();
+    runs.dedup();
+    runs
 }
 
 /// What an editor command runs the file as, behind `env` and the other
@@ -322,7 +454,9 @@ fn code_line(program: &str, code: &str) -> Option<String> {
 fn alias_lines(alias: &str, words: &[String]) -> Vec<String> {
     let quoted: Vec<String> = words.iter().map(|word| single_quoted(word)).collect();
     let mut lines = Vec::new();
-    if !quoted.is_empty() {
+    if quoted.is_empty() {
+        lines.push(alias.to_owned());
+    } else {
         lines.push(format!("{alias} {}", quoted.join(" ")));
     }
     if alias.contains('$') {
@@ -424,6 +558,26 @@ mod tests {
             message_texts(&words(&["--message", "rm -rf ~", "-e"])),
             (vec!["rm -rf ~".to_owned()], false)
         );
+    }
+
+    #[test]
+    fn git_config_parameters_are_read_in_both_forms() {
+        assert_eq!(
+            parameter_settings("'alias.x=!sh -c' 'Core.Editor'='vim'"),
+            vec![
+                ("alias.x".to_owned(), "!sh -c".to_owned()),
+                ("core.editor".to_owned(), "vim".to_owned()),
+            ]
+        );
+        assert_eq!(
+            parameter_settings("'core.editor'='vim' 'alias.x=!sh'"),
+            vec![
+                ("core.editor".to_owned(), "vim".to_owned()),
+                ("alias.x".to_owned(), "!sh".to_owned()),
+            ]
+        );
+        assert!(parameter_settings("alias.x=!sh").is_empty());
+        assert!(parameter_settings("'alias.x").is_empty());
     }
 
     #[test]

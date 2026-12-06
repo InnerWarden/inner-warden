@@ -270,26 +270,35 @@ fn openclaw_plugin_words(mode: &str, proxy: bool) -> String {
     } else {
         ""
     };
+    let refuses = crate::openclaw_guard::Mode::parse(Some(mode)).refuses();
     format!(
         "its own shell commands and file changes, through the innerwarden-guard \
-         plugin ({mode}){also}."
+         plugin ({mode}){also}; the plugin {refuses}."
     )
 }
 
-/// The mode OpenClaw's own tools are screened in by the innerwarden-guard
-/// plugin; `None` when the plugin screens nothing (not installed, no entry
-/// in OpenClaw's config, or turned off there).
-pub fn openclaw_plugin_mode(
-    home: &std::path::Path,
-) -> Option<innerwarden_agent_guard::agents::GuardMode> {
-    use innerwarden_agent_guard::agents::GuardMode;
+/// The plugin's own mode for OpenClaw's own tools (`default`, `strict`,
+/// `enforce` or `monitor`); `None` when the plugin screens nothing (not
+/// installed, no entry in OpenClaw's config, or turned off there).
+pub fn openclaw_plugin_own_mode(home: &std::path::Path) -> Option<crate::openclaw_guard::Mode> {
     let state = crate::openclaw_guard_io::state(home);
     if !state.files || state.turned_off {
         return None;
     }
-    Some(match state.mode? {
-        crate::openclaw_guard::Mode::Monitor => GuardMode::Monitor,
-        crate::openclaw_guard::Mode::Enforce => GuardMode::Enforce,
+    state.mode
+}
+
+/// The mode OpenClaw's own tools are screened in by the innerwarden-guard
+/// plugin, as the agents' modes are counted: every mode that refuses is
+/// enforce. `None` as [`openclaw_plugin_own_mode`].
+pub fn openclaw_plugin_mode(
+    home: &std::path::Path,
+) -> Option<innerwarden_agent_guard::agents::GuardMode> {
+    use crate::openclaw_guard::Mode;
+    use innerwarden_agent_guard::agents::GuardMode;
+    Some(match openclaw_plugin_own_mode(home)? {
+        Mode::Monitor => GuardMode::Monitor,
+        Mode::Default | Mode::Strict | Mode::Enforce => GuardMode::Enforce,
     })
 }
 
@@ -506,10 +515,10 @@ pub fn tool_classes_for<'a>(
                 );
             }
             if r.name == crate::openclaw_guard::AGENT {
-                if let Some(mode) = openclaw_plugin_mode(home) {
+                if let Some(mode) = openclaw_plugin_own_mode(home) {
                     return Some(ToolClasses::OpenClawPlugin {
                         agent: r.name.clone(),
-                        mode: mode_word(mode),
+                        mode: mode.as_str(),
                         proxy: r.guarded,
                     });
                 }
@@ -560,15 +569,6 @@ fn hermes_classes(
                 _ => NotOn::Unjudged,
             },
         }),
-    }
-}
-
-/// The word for a mode the plugin can be in.
-fn mode_word(mode: innerwarden_agent_guard::agents::GuardMode) -> &'static str {
-    match mode {
-        innerwarden_agent_guard::agents::GuardMode::Enforce => "enforce",
-        innerwarden_agent_guard::agents::GuardMode::Monitor => "monitor",
-        innerwarden_agent_guard::agents::GuardMode::Mixed => "mixed",
     }
 }
 
