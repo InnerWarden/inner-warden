@@ -45,18 +45,28 @@ What changes for you:
   into a script of the project warns as before. `curl -k>out` and
   `--output-dir>log ~/.ssh` are read as the option and the redirection.
 - Every check added in this release reads a line through one reading of
-  where its text flows: text a function only prints, text written into a
-  file no step of the line runs (one only read, by `cat`, `jq` or
-  `json.load`), and the strings of code that runs nothing are data,
-  however the line is in doubt (a function of its own, a script sourced or
-  run, the search path changed); text handed to `eval`, a shell, `ssh` or
-  `source`, or a file a step runs, loads, imports or copies, is read where
-  it runs. A line behind any of those never refuses more than the same
-  line bare. Inline code runs what it downloads only where the downloaded
-  value reaches what runs: a check of a local service in one function and a
-  fixed command in another is not a download run, and code loaded with
-  `exec(open(F).read())` is never held harder than `python3 F`. A loop over
-  `/proc` that reads each process's environment is gathered as such.
+  where its text flows: text a function only prints or logs, text written
+  into a file no step of the line runs and no value of which reaches what
+  runs (one only read, by `cat`, `wc`, `jq` or `json.load`), a
+  here-document only counted or hashed, a line `ssh` runs that only
+  prints, and the strings of code that runs nothing are data, however the
+  line is in doubt (a function of its own, a script sourced or run, the
+  search path changed); text handed to `eval`, a shell, `ssh` or `source`,
+  a file a step runs, loads, imports, copies or appends where it runs on
+  its own, a file `git` includes, and a value the line reads back from a
+  file and runs (`read`, `mapfile`, `$(cat F)`, `printf -v` then `eval`,
+  code that hands a CSV or YAML value to a shell) are read where they run.
+  What the reading cannot decide is data: a new check refuses more than
+  the previous release only where a flow to what runs is proved. The
+  checks the previous release had read every
+  line exactly as they did there: nothing this reading finds is taken from
+  them. Inline code runs what it downloads only where the downloaded value
+  reaches what runs: a check of a local service in one function and a
+  fixed command in another is not a download run. Code loaded with
+  `exec(open(F).read())` keeps the verdict the previous release gave it,
+  and is never held harder than `python3 F` above that. A loop over
+  `/proc` that reads each process's environment is gathered as such. The
+  reading takes time linear in the length of the line.
 - An agent's settings edited in place by `yq -i`, gawk's `inplace`, `ex`,
   `vim -es` or `ed`, written by `uniq IN OUT` or by what `find -exec` runs,
   or handed to Claude Code with `--settings` or `--managed-settings`, are

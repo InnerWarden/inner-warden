@@ -4502,9 +4502,9 @@ fn code_runner_of_written(source: &str, target: &str, text: &str) -> Option<inli
 }
 
 /// Programs a function defined on the line may hand an argument to and
-/// keep it data: they print it, or serialize it ([`data_code`]), and run
-/// none of it.
-const PRINTS_ITS_ARGUMENTS: &[&str] = &["printf", "echo", "jq"];
+/// keep it data: they print it, log it, or serialize it ([`data_code`]),
+/// and run none of it.
+const PRINTS_ITS_ARGUMENTS: &[&str] = &["printf", "echo", "jq", "logger"];
 
 /// What code calls to run, load, open or send anything: code handed an
 /// argument and calling none of these only prints or serializes it.
@@ -4567,7 +4567,8 @@ fn names_a_positional(word: &str) -> bool {
 /// Whether each use of a positional parameter in a function's `body` is an
 /// argument of a command that only prints or serializes it, or of a
 /// function of the line that does (`printers`), and what it prints reaches
-/// no program that runs text ([`flow`]).
+/// no program that runs text ([`flow`]). A name `printf -v` sets from one
+/// carries it: each use of that name is read as a use of the argument.
 fn body_hands_arguments_to_printers_only(
     body: tree_sitter::Node<'_>,
     bytes: &[u8],
@@ -4575,6 +4576,35 @@ fn body_hands_arguments_to_printers_only(
 ) -> bool {
     let mut commands = Vec::new();
     collect_all_commands(body, &mut commands, 0);
+    let mut carried: Vec<String> = Vec::new();
+    for command in &commands {
+        if command_name(*command, bytes).map(|name| normalized_command_name(&name))
+            != Some("printf".to_string())
+        {
+            continue;
+        }
+        let mut cursor = command.walk();
+        let arguments: Vec<String> = command
+            .children_by_field_name("argument", &mut cursor)
+            .map(|argument| node_text(argument, bytes))
+            .collect();
+        if let Some(at) = arguments.iter().position(|argument| argument == "-v") {
+            if arguments[at + 1..]
+                .iter()
+                .any(|argument| names_a_positional(argument))
+            {
+                if let Some(name) = arguments.get(at + 1) {
+                    carried.push(shell_word(name));
+                }
+            }
+        }
+    }
+    let names_a_positional = |word: &str| {
+        names_a_positional(word)
+            || carried.iter().any(|name| {
+                word.contains(&format!("${name}")) || word.contains(&format!("${{{name}"))
+            })
+    };
     let mut assignments = Vec::new();
     collect_nodes_of_kind(body, "variable_assignment", &mut assignments, 0);
     if assignments

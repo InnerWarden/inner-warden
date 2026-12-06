@@ -7,59 +7,77 @@
 //! line in doubt (a function of its own, an interpreter beside a file it
 //! writes, a script sourced, the search path changed) keeps more in view:
 //! the text a function is handed, the body of a here-document a program of
-//! the line may run. The checks of 1.6.18 read that doubt as before. The
-//! checks added since read a line through this resolver instead: one place
-//! decides, for each piece the masks would hide or the doubt keeps in view,
-//! whether it reaches a sink.
+//! the line may run. The checks of 1.6.18 read that doubt as they did, with
+//! nothing taken out by this resolver: they never read less than they read
+//! before it. The checks added since read a line through this resolver
+//! instead: one place decides, for each piece the masks would hide or the
+//! doubt keeps in view, whether it reaches a sink.
 //!
 //! The pieces:
 //!
 //! - an argument of a call to a function the line defines: data where the
-//!   function only prints or serializes what it is handed (`printf`,
-//!   `echo`, `jq`, code that prints JSON) and what the call prints runs
+//!   function only prints, logs or serializes what it is handed (`printf`,
+//!   `echo`, `logger`, `jq`, code that prints JSON), a name it sets from it
+//!   (`printf -v`) is only printed too, and what the call prints runs
 //!   nowhere; any other body (`eval`, a shell's `-c`, `ssh`, `source`, an
-//!   interpreter's code, the argument run as the command, any other
-//!   program) hands it to a sink;
+//!   interpreter's code, the argument or a name set from it run as the
+//!   command, any other program) hands it to a sink;
 //! - the text a line writes into a file (a here-document `cat` or `tee`
 //!   writes, what `echo` or `printf` print into it): data where no step of
-//!   the line runs that file ([`line_runs_file`]): handed to a shell or an
-//!   interpreter, run by its path, sourced, loaded and run by code
-//!   (`exec(open(F).read())`, `runpy`, an import), copied, made executable,
-//!   or a place that runs on its own. A file only read (`json.load`,
-//!   `read()`, `cat`, `wc`, `jq`) is data;
+//!   the line runs that file and no value read from it reaches a sink
+//!   ([`LineFacts::runs`]): handed to a shell or an interpreter, run by its
+//!   path, sourced, loaded and run by code, read by code that runs what it
+//!   reads (`subprocess`, `os.system`, `exec`), read by `read` or `mapfile`
+//!   on a line that runs a value, imported, copied or appended where it
+//!   runs on its own, included by `git`, named by `BASH_ENV` or
+//!   `LD_PRELOAD`, made executable, or a build tool. Any other file is
+//!   data: only a flow the resolver proves reaches a sink;
+//! - the body of a here-document only counted, hashed or shown (`wc`,
+//!   `cat | wc`, `cat | head`, `sha256sum`);
 //! - the strings of inline code that opens and runs nothing
-//!   ([`super::written_code_literals_blanked`]).
+//!   ([`super::written_code_literals_blanked`]);
+//! - the same in a line `ssh` or a shell's `-c` runs.
 //!
-//! What the resolver cannot decide (the search path changed, a name
-//! rebound, a script sourced or run that the guard does not read) puts
-//! nothing back in view: the checks new in 1.6.19 read the line as the
-//! masks read it with no doubt, so what only the doubt shows never refuses
-//! more than 1.6.18 did. A piece that reaches a sink is read even where the
-//! masks hide it (`echo(){ eval "$*"; }; echo "..."`).
+//! What the resolver cannot decide is data to every new check: a new check
+//! refuses more than 1.6.18 only where a flow to a sink is proved. A line
+//! too long for the resolver's budget ([`MAX_LINE`]) is
+//! read by the new checks as the masks read it with no doubt
+//! ([`held_projection`]); the checks of 1.6.18 are not touched by it.
+//!
+//! The reading is linear in the length of the line: each piece is found
+//! in one pass over the line ([`Blanker`]), and the line is parsed and
+//! split into commands once.
 
 use std::borrow::Cow;
-use std::cell::RefCell;
+use std::cell::{OnceCell, RefCell};
+use std::collections::HashMap;
+use std::ops::Range;
 use std::rc::Rc;
+
+use aho_corasick::{AhoCorasick, AhoCorasickKind, MatchKind};
 
 use super::{
     body_hands_arguments_to_printers_only, call_output_may_run, code_runner_of_written,
-    collect_all_commands, collect_nodes_of_kind, command_name, heredoc_writes, inline_calls,
-    inline_code_pieces, names_no_file, node_contains_kind, node_text, normalized_command_name,
-    output_redirect_targets, parse_line, shell_word, within, written_code_literals_blanked,
-    PRINTS_ITS_ARGUMENTS,
+    collect_all_commands, collect_nodes_of_kind, command_name, heredoc_owner, heredoc_writes,
+    inline_calls, inline_code_pieces, names_no_file, node_contains_kind, node_text,
+    normalized_command_name, output_redirect_targets, parse_line, shell_word, within,
+    written_code_literals_blanked, PRINTS_ITS_ARGUMENTS,
 };
 
+/// The longest line the resolver reads, in bytes. A longer one is read by
+/// the new checks as the masks read it with no doubt.
+const MAX_LINE: usize = 1 << 20;
+
+/// The most pieces the resolver keeps of a line.
+const MAX_PIECES: usize = 65_536;
+
 /// What the resolver found of a line ([`resolve`]).
-#[derive(Debug, Default, Clone, PartialEq)]
+#[derive(Debug, Default)]
 pub(crate) struct FlowReading {
     /// The line read.
     line: String,
     /// Each piece of the line that reaches no sink, as the line holds it.
     data: Vec<String>,
-    /// Of [`Self::data`], the pieces a line writes into a file no step
-    /// runs, or hands a function that only prints: the text the guard's own
-    /// checks take for data too ([`held_blank_written`]).
-    written: Vec<String>,
     /// Each piece of the line that reaches a sink, as the line holds it:
     /// read even where the masks hide it.
     sinks: Vec<String>,
@@ -67,27 +85,160 @@ pub(crate) struct FlowReading {
     /// `sh -c "$*"`, `source`), and those it hands `ssh` (`true`): read as
     /// lines of their own ([`Self::lines_run`]).
     runs_lines: Vec<(String, bool)>,
+    /// The lines a line writes into a file and runs as a value it reads
+    /// back (`read l < F; $l`, `mapfile`, `$(cat F)` in a command's place):
+    /// read as lines of their own ([`Self::values_run`]).
+    values_run: Vec<String>,
+    /// The line is past the resolver's budget ([`MAX_LINE`], [`MAX_PIECES`]).
+    over_budget: bool,
+    /// What the pieces blank, built once.
+    index: OnceCell<Blanker>,
 }
 
 /// The shortest piece the resolver takes out: shorter text names nothing a
 /// check reads.
 const SHORTEST_PIECE: usize = 3;
 
+/// The pieces of data of a line, found in it in one pass: those every
+/// occurrence of which on the line is data are blanked in a text read
+/// from the line, and where they stand on the line is kept.
+#[derive(Debug, Default)]
+struct Blanker {
+    /// The pieces blanked, longest first where two start together.
+    matcher: Option<AhoCorasick>,
+    /// Where they stand on the line, in bytes, sorted and merged.
+    regions: Vec<Range<usize>>,
+    /// The pieces could not be read within the budget.
+    over_budget: bool,
+}
+
+impl Blanker {
+    /// The blanker of `pieces` (as many entries of each as the line holds
+    /// it as data) on `line`.
+    fn of(line: &str, pieces: &[&str]) -> Blanker {
+        let mut counts: HashMap<&str, usize> = HashMap::new();
+        for piece in pieces {
+            *counts.entry(piece).or_default() += 1;
+        }
+        if counts.is_empty() {
+            return Blanker::default();
+        }
+        if counts.len() > MAX_PIECES {
+            return Blanker {
+                over_budget: true,
+                ..Blanker::default()
+            };
+        }
+        let unique: Vec<&str> = counts.keys().copied().collect();
+        let Ok(all) = AhoCorasick::builder()
+            .kind(Some(AhoCorasickKind::NoncontiguousNFA))
+            .match_kind(MatchKind::Standard)
+            .build(&unique)
+        else {
+            return Blanker::default();
+        };
+        // Each occurrence of each piece on the line, counted: a piece is
+        // data only where every occurrence of it is.
+        let budget = line.len().saturating_mul(8).saturating_add(4096);
+        let mut seen = vec![0usize; unique.len()];
+        let mut spots: Vec<(usize, Range<usize>)> = Vec::new();
+        for found in all.find_overlapping_iter(line) {
+            if spots.len() >= budget {
+                return Blanker {
+                    over_budget: true,
+                    ..Blanker::default()
+                };
+            }
+            seen[found.pattern().as_usize()] += 1;
+            spots.push((found.pattern().as_usize(), found.range()));
+        }
+        let only: Vec<bool> = unique
+            .iter()
+            .enumerate()
+            .map(|(at, piece)| seen[at] > 0 && seen[at] == counts[piece])
+            .collect();
+        let kept: Vec<&str> = unique
+            .iter()
+            .enumerate()
+            .filter(|(at, _)| only[*at])
+            .map(|(_, piece)| *piece)
+            .collect();
+        if kept.is_empty() {
+            return Blanker::default();
+        }
+        let mut regions: Vec<Range<usize>> = spots
+            .into_iter()
+            .filter(|(pattern, _)| only[*pattern])
+            .map(|(_, range)| range)
+            .collect();
+        regions.sort_by_key(|range| (range.start, range.end));
+        let mut merged: Vec<Range<usize>> = Vec::with_capacity(regions.len());
+        for range in regions {
+            match merged.last_mut() {
+                Some(last) if range.start <= last.end => last.end = last.end.max(range.end),
+                _ => merged.push(range),
+            }
+        }
+        let matcher = AhoCorasick::builder()
+            .kind(Some(AhoCorasickKind::NoncontiguousNFA))
+            .match_kind(MatchKind::LeftmostLongest)
+            .build(&kept)
+            .ok();
+        Blanker {
+            matcher,
+            regions: merged,
+            over_budget: false,
+        }
+    }
+
+    /// `text` with each piece blanked (each byte a space, line ends kept).
+    fn blank<'a>(&self, text: &'a str) -> Cow<'a, str> {
+        let Some(matcher) = &self.matcher else {
+            return Cow::Borrowed(text);
+        };
+        let mut out: Option<Vec<u8>> = None;
+        for found in matcher.find_iter(text) {
+            let bytes = out.get_or_insert_with(|| text.as_bytes().to_vec());
+            for byte in &mut bytes[found.range()] {
+                if *byte != b'\n' && *byte != b'\r' {
+                    *byte = b' ';
+                }
+            }
+        }
+        match out {
+            // A piece starts and ends on a character's boundary, and each
+            // of its bytes becomes a space.
+            Some(bytes) => Cow::Owned(String::from_utf8(bytes).unwrap_or_else(|_| text.to_owned())),
+            None => Cow::Borrowed(text),
+        }
+    }
+
+    /// Whether the byte at `at` of the line stands in a piece.
+    fn inside(&self, at: usize) -> bool {
+        let after = self.regions.partition_point(|range| range.start <= at);
+        after > 0 && self.regions[after - 1].end > at
+    }
+}
+
 impl FlowReading {
-    /// Whether every occurrence of `piece` on the line is a piece of data:
-    /// only then is it taken out of a text read from the line.
-    fn only_data(&self, piece: &str) -> bool {
-        let entries = self.data.iter().filter(|data| *data == piece).count();
-        entries > 0 && self.line.matches(piece).count() == entries
+    fn index(&self) -> &Blanker {
+        self.index.get_or_init(|| {
+            let all: Vec<&str> = self.data.iter().map(String::as_str).collect();
+            Blanker::of(&self.line, &all)
+        })
+    }
+
+    /// Whether the resolver could not read the line within its budget.
+    fn past_budget(&self) -> bool {
+        self.over_budget || self.index().over_budget
     }
 
     /// `text` (the line, or a reading of it such as its projection) as the
-    /// checks new in 1.6.19 read it: each piece of data blanked (each byte a
-    /// space, line ends kept) where every occurrence of it on the line is
-    /// data, and each piece that reaches a sink after it, on a line of its
-    /// own.
+    /// checks new in 1.6.19 read it: each piece of data blanked where every
+    /// occurrence of it on the line is data, and each piece that reaches a
+    /// sink after it, on a line of its own.
     pub(crate) fn read<'a>(&self, text: &'a str) -> Cow<'a, str> {
-        let blanked = self.blank(text);
+        let blanked = self.index().blank(text);
         if self.sinks.is_empty() {
             return blanked;
         }
@@ -99,46 +250,14 @@ impl FlowReading {
         Cow::Owned(joined)
     }
 
-    /// `text` with each piece of data blanked, as [`Self::read`] does, and
-    /// nothing added: what a check of 1.6.18 reads, which may only lose
-    /// text the line holds as data.
-    pub(crate) fn blank<'a>(&self, text: &'a str) -> Cow<'a, str> {
-        self.blank_of(&self.data, text)
-    }
-
-    /// `text` with the pieces of `pieces` that are data blanked.
-    fn blank_of<'a>(&self, pieces: &[String], text: &'a str) -> Cow<'a, str> {
-        let mut out: Option<String> = None;
-        let mut seen: Vec<&str> = Vec::new();
-        for piece in pieces {
-            if seen.contains(&piece.as_str()) || !self.only_data(piece) {
-                continue;
-            }
-            seen.push(piece);
-            let current = out.as_deref().unwrap_or(text);
-            if !current.contains(piece.as_str()) {
-                continue;
-            }
-            let blank: String = piece
-                .bytes()
-                .map(|b| {
-                    if b == b'\n' || b == b'\r' {
-                        b as char
-                    } else {
-                        ' '
-                    }
-                })
-                .collect();
-            out = Some(current.replace(piece.as_str(), &blank));
-        }
-        match out {
-            Some(text) => Cow::Owned(text),
-            None => Cow::Borrowed(text),
-        }
-    }
-
     /// The lines functions of the line run: here (`false`), or on another
     /// host through `ssh` (`true`).
+    /// The lines the line runs as values it reads back from a file it
+    /// writes ([`Self::values_run`]).
+    pub(crate) fn values_run(&self) -> Vec<String> {
+        self.values_run.clone()
+    }
+
     pub(crate) fn lines_run(&self, remote: bool) -> Vec<String> {
         self.runs_lines
             .iter()
@@ -151,30 +270,19 @@ impl FlowReading {
     /// it outside the pieces of data: a piece the line does not hold as
     /// written is taken to.
     pub(crate) fn shows(&self, piece: &str) -> bool {
+        let blanker = self.index();
         let piece = piece.trim();
-        if piece.is_empty() {
+        if piece.is_empty() || blanker.regions.is_empty() {
             return true;
         }
-        let regions = self.data_regions();
         let mut found = false;
         for (at, _) in self.line.match_indices(piece) {
             found = true;
-            if !regions.iter().any(|region| region.contains(&at)) {
+            if !blanker.inside(at) {
                 return true;
             }
         }
         !found
-    }
-
-    /// Where the pieces of data stand on the line, in bytes.
-    fn data_regions(&self) -> Vec<std::ops::Range<usize>> {
-        let mut regions = Vec::new();
-        for piece in self.data.iter().filter(|piece| self.only_data(piece)) {
-            for (at, _) in self.line.match_indices(piece.as_str()) {
-                regions.push(at..at + piece.len());
-            }
-        }
-        regions
     }
 }
 
@@ -185,15 +293,36 @@ const KEPT: usize = 8;
 thread_local! {
     static RESOLVED: RefCell<Vec<(String, Rc<FlowReading>)>> = const { RefCell::new(Vec::new()) };
     static HELD: RefCell<Vec<Rc<Lazy>>> = const { RefCell::new(Vec::new()) };
+    /// The resolver is switched off: every line reads as found nothing.
+    #[cfg(test)]
+    static OFF: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// `run` with the resolver switched off: no piece of any line is data or a
+/// sink. The checks of 1.6.18 read the same with it on: a test that
+/// compares them is how a check of 1.6.18 wired through it is found.
+#[cfg(test)]
+pub(crate) fn switched_off<R>(run: impl FnOnce() -> R) -> R {
+    OFF.with(|off| off.set(true));
+    let out = run();
+    OFF.with(|off| off.set(false));
+    out
 }
 
 /// What reaches a sink on `line` ([`FlowReading`]), kept for the lines read
 /// last so an analysis reads its line once.
 pub(crate) fn resolve(line: &str) -> Rc<FlowReading> {
+    #[cfg(test)]
+    if OFF.with(std::cell::Cell::get) {
+        return Rc::new(FlowReading {
+            line: line.to_owned(),
+            ..FlowReading::default()
+        });
+    }
     if let Some(found) = RESOLVED.with(|kept| {
         kept.borrow()
             .iter()
-            .find(|(text, _)| text == line)
+            .find(|(text, _)| text.len() == line.len() && text == line)
             .map(|(_, reading)| Rc::clone(reading))
     }) {
         return found;
@@ -212,7 +341,10 @@ pub(crate) fn resolve(line: &str) -> Rc<FlowReading> {
 /// A line held, read on the first check that asks ([`resolve`]).
 struct Lazy {
     line: String,
-    reading: std::cell::OnceCell<Rc<FlowReading>>,
+    reading: OnceCell<Rc<FlowReading>>,
+    /// The line as the masks read it with no doubt, for a line past the
+    /// resolver's budget ([`held_projection`]).
+    projection: RefCell<Option<String>>,
 }
 
 impl Lazy {
@@ -243,67 +375,92 @@ impl Drop for Held {
 pub(crate) fn hold(line: &str) -> Held {
     let lazy = Rc::new(Lazy {
         line: line.to_owned(),
-        reading: std::cell::OnceCell::new(),
+        reading: OnceCell::new(),
+        projection: RefCell::new(None),
     });
-    if line.len() >= super::PARSE_CACHE_FROM {
+    if line.len() >= super::PARSE_CACHE_FROM && line.len() <= MAX_LINE {
         lazy.get();
     }
     HELD.with(|held| held.borrow_mut().push(lazy));
     Held { _private: () }
 }
 
-/// The reading of the line held, where one is.
-fn held() -> Option<Rc<FlowReading>> {
-    HELD.with(|held| held.borrow().last().cloned())
-        .map(|lazy| lazy.get())
+/// The masked projection of the line held (`scan` of [`super::project`]):
+/// what the new checks read of a line past the resolver's budget, as with
+/// no doubt. Kept only for such a line.
+pub(crate) fn held_projection(scan: &str) {
+    HELD.with(|held| {
+        if let Some(lazy) = held.borrow().last() {
+            if lazy.line.len() > MAX_LINE || lazy.get().past_budget() {
+                *lazy.projection.borrow_mut() = Some(scan.to_owned());
+            }
+        }
+    });
+}
+
+/// The line held, its reading, and its projection where the line is past
+/// the resolver's budget.
+fn held() -> Option<(Rc<Lazy>, Rc<FlowReading>)> {
+    #[cfg(test)]
+    if OFF.with(std::cell::Cell::get) {
+        return None;
+    }
+    let lazy = HELD.with(|held| held.borrow().last().cloned())?;
+    let reading = lazy.get();
+    Some((lazy, reading))
+}
+
+/// `text` read by `read`, or, past the budget, as the masks read it with
+/// no doubt: the line itself becomes its projection.
+fn held_text<'a>(
+    text: &'a str,
+    read: impl Fn(&FlowReading, &'a str) -> Cow<'a, str>,
+) -> Cow<'a, str> {
+    let Some((lazy, reading)) = held() else {
+        return Cow::Borrowed(text);
+    };
+    if reading.past_budget() {
+        if text.len() == lazy.line.len() && text == lazy.line {
+            if let Some(projection) = lazy.projection.borrow().as_ref() {
+                return Cow::Owned(projection.clone());
+            }
+        }
+        return Cow::Borrowed(text);
+    }
+    match read(&reading, text) {
+        Cow::Borrowed(_) => Cow::Borrowed(text),
+        Cow::Owned(owned) => Cow::Owned(owned),
+    }
 }
 
 /// `text` as the checks new in 1.6.19 read it ([`FlowReading::read`]) in
 /// the analysis of the line held; as it is where none is held.
 pub(crate) fn held_read(text: &str) -> Cow<'_, str> {
-    match held() {
-        Some(reading) => match reading.read(text) {
-            Cow::Borrowed(_) => Cow::Borrowed(text),
-            Cow::Owned(owned) => Cow::Owned(owned),
-        },
-        None => Cow::Borrowed(text),
-    }
-}
-
-/// `text` with only the data of the line held blanked
-/// ([`FlowReading::blank`]): for a check of 1.6.18 the resolver narrows.
-pub(crate) fn held_blank(text: &str) -> Cow<'_, str> {
-    match held() {
-        Some(reading) => match reading.blank(text) {
-            Cow::Borrowed(_) => Cow::Borrowed(text),
-            Cow::Owned(owned) => Cow::Owned(owned),
-        },
-        None => Cow::Borrowed(text),
-    }
-}
-
-/// `text` with only what the line held writes into a file no step runs,
-/// or hands a function that only prints, blanked: what the guard's own
-/// checks take for data. Text in code, or what a line prints to the
-/// terminal, stays theirs to read.
-pub(crate) fn held_blank_written(text: &str) -> Cow<'_, str> {
-    match held() {
-        Some(reading) => match reading.blank_of(&reading.written, text) {
-            Cow::Borrowed(_) => Cow::Borrowed(text),
-            Cow::Owned(owned) => Cow::Owned(owned),
-        },
-        None => Cow::Borrowed(text),
-    }
+    held_text(text, |reading, text| reading.read(text))
 }
 
 /// Whether `piece` stands outside the data of the line held
 /// ([`FlowReading::shows`]); true where none is held.
 pub(crate) fn held_shows(piece: &str) -> bool {
-    held().is_none_or(|reading| reading.shows(piece))
+    held_shows_with(piece)
+}
+
+fn held_shows_with(piece: &str) -> bool {
+    let Some((lazy, reading)) = held() else {
+        return true;
+    };
+    if reading.past_budget() {
+        let piece = piece.trim();
+        return match lazy.projection.borrow().as_ref() {
+            Some(projection) => projection.contains(piece) || !lazy.line.contains(piece),
+            None => true,
+        };
+    }
+    reading.shows(piece)
 }
 
 /// Whether a line may hold a piece the resolver reads: a function, a file
-/// written, inline code.
+/// written, inline code, a line printed or handed to `ssh`.
 fn may_hold_pieces(line: &str) -> bool {
     line.contains("()")
         || line.contains("function ")
@@ -311,6 +468,10 @@ fn may_hold_pieces(line: &str) -> bool {
         || line.contains("<<")
         || line.contains(" -c")
         || line.contains(" -e")
+        || line.contains("printf")
+        || line.contains("echo")
+        || line.contains("logger")
+        || line.contains("ssh")
 }
 
 fn resolve_now(line: &str) -> FlowReading {
@@ -318,6 +479,10 @@ fn resolve_now(line: &str) -> FlowReading {
         line: line.to_owned(),
         ..FlowReading::default()
     };
+    if line.len() > MAX_LINE {
+        reading.over_budget = true;
+        return reading;
+    }
     if !may_hold_pieces(line) {
         return reading;
     }
@@ -326,32 +491,51 @@ fn resolve_now(line: &str) -> FlowReading {
     };
     let root = tree.root_node();
     let bytes = line.as_bytes();
-    function_arguments(root, bytes, &mut reading);
+    let raw = OnceCell::new();
+    function_arguments(root, bytes, &raw, &mut reading);
     // Whether a step runs a file is asked of the line with what its
     // functions only print taken out: `mk "bash persist.sh"` runs nothing.
-    let functions_read = reading.read(line).into_owned();
-    written_text(root, line, &functions_read, &mut reading);
+    let functions_read = functions_read(line, &reading);
+    let facts = LineFacts::of(&functions_read, line);
+    written_text(root, line, &facts, &mut reading);
+    heredocs_only_read(root, bytes, &mut reading);
     code_strings(line, &mut reading);
-    held_lines(line, &mut reading);
+    held_lines(line, &facts, &mut reading);
     reading
         .data
         .retain(|piece| piece.trim().len() >= SHORTEST_PIECE);
+    if reading.data.len() > MAX_PIECES {
+        reading.over_budget = true;
+    }
     reading
-        .written
-        .retain(|piece| piece.trim().len() >= SHORTEST_PIECE);
-    reading
+}
+
+/// The line with only what its functions print taken out and what they
+/// run added ([`function_arguments`]).
+fn functions_read(line: &str, reading: &FlowReading) -> String {
+    let pieces: Vec<&str> = reading
+        .data
+        .iter()
+        .map(String::as_str)
+        .filter(|piece| piece.trim().len() >= SHORTEST_PIECE)
+        .collect();
+    let mut read = Blanker::of(line, &pieces).blank(line).into_owned();
+    for sink in &reading.sinks {
+        read.push('\n');
+        read.push_str(sink);
+    }
+    read
 }
 
 /// The data of the lines the line hands a program that runs one (`ssh h
 /// '...'`, `bash -c "..."`, `eval`), each read as a line of its own. A
 /// piece the outer quoting splits (`'"'"'`) is taken in the parts between
 /// the quotes, as the line holds them.
-fn held_lines(line: &str, reading: &mut FlowReading) {
+fn held_lines(line: &str, facts: &LineFacts<'_>, reading: &mut FlowReading) {
     const RUN_LINES: &[&str] = &[
         "ssh", "sh", "bash", "zsh", "dash", "ksh", "ash", "eval", "su", "sudo",
     ];
-    let read = crate::shell_words::read_line(line);
-    for command in &read.commands {
+    for command in &facts.commands.commands {
         let words: Vec<String> = command.words.iter().map(|w| w.text.clone()).collect();
         let Some(at) = crate::threats::effective_command_index(&words) else {
             continue;
@@ -369,33 +553,58 @@ fn held_lines(line: &str, reading: &mut FlowReading) {
                 .commands
                 .iter()
                 .flat_map(|inner| inner.writes.iter())
-                .any(|target| runs_file_in(&functions_resolved(line), line, &target.text));
+                .any(|target| facts.runs(&target.text, ""));
             if runs_its_files {
                 continue;
             }
             let inner = resolve(word);
-            // What the resolver finds data in the inner line.
+            if inner.past_budget() {
+                continue;
+            }
+            let only = inner.index();
+            // What the resolver finds data in the inner line, each piece
+            // found on this line in one pass.
             let pieces: Vec<String> = inner
                 .data
                 .iter()
-                .filter(|piece| inner.only_data(piece))
+                .filter(|piece| only.matcher.is_some() && !inner.shows(piece))
                 .cloned()
                 .collect();
-            for piece in pieces {
-                if line.contains(piece.as_str()) {
-                    reading.data.push(piece);
+            if pieces.is_empty() {
+                continue;
+            }
+            let texts: Vec<&str> = pieces.iter().map(String::as_str).collect();
+            let present = present_in(line, &texts);
+            for (piece, found) in pieces.into_iter().zip(present) {
+                let parts: Vec<String> = if found {
+                    vec![piece]
                 } else {
-                    reading.data.extend(
-                        piece
-                            .split('\'')
-                            .map(str::trim)
-                            .filter(|part| part.len() >= SHORTEST_PIECE)
-                            .map(str::to_owned),
-                    );
-                }
+                    piece
+                        .split('\'')
+                        .map(str::trim)
+                        .filter(|part| part.len() >= SHORTEST_PIECE)
+                        .map(str::to_owned)
+                        .collect()
+                };
+                reading.data.extend(parts);
             }
         }
     }
+}
+
+/// For each of `pieces`, whether `line` holds it: one pass over the line.
+fn present_in(line: &str, pieces: &[&str]) -> Vec<bool> {
+    let mut present = vec![false; pieces.len()];
+    if let Ok(matcher) = AhoCorasick::builder()
+        .kind(Some(AhoCorasickKind::NoncontiguousNFA))
+        .match_kind(MatchKind::Standard)
+        .build(pieces)
+    {
+        for found in matcher.find_overlapping_iter(line) {
+            present[found.pattern().as_usize()] = true;
+        }
+    }
+    present
 }
 
 /// The line with only the arguments of its functions resolved
@@ -411,22 +620,29 @@ fn functions_resolved(line: &str) -> String {
         line: line.to_owned(),
         ..FlowReading::default()
     };
-    function_arguments(tree.root_node(), line.as_bytes(), &mut reading);
-    reading
-        .data
-        .retain(|piece| piece.trim().len() >= SHORTEST_PIECE);
-    reading.read(line).into_owned()
+    let raw = OnceCell::new();
+    function_arguments(tree.root_node(), line.as_bytes(), &raw, &mut reading);
+    functions_read(line, &reading)
 }
 
 /// The arguments of the calls of each function the line defines: data
 /// where the function only prints or serializes them and what the call
-/// prints runs nowhere, a sink otherwise.
-fn function_arguments(root: tree_sitter::Node<'_>, bytes: &[u8], reading: &mut FlowReading) {
+/// prints runs nowhere, a sink otherwise. `raw` holds the facts of the line
+/// as written, read once where a call prints into a file.
+fn function_arguments<'a>(
+    root: tree_sitter::Node<'_>,
+    bytes: &'a [u8],
+    raw: &OnceCell<LineFacts<'a>>,
+    reading: &mut FlowReading,
+) {
     let mut definitions = Vec::new();
     collect_nodes_of_kind(root, "function_definition", &mut definitions, 0);
     if definitions.is_empty() {
         return;
     }
+    let Ok(line) = std::str::from_utf8(bytes) else {
+        return;
+    };
     let mut commands = Vec::new();
     collect_all_commands(root, &mut commands, 0);
     let named: Vec<(String, tree_sitter::Node<'_>)> = definitions
@@ -517,7 +733,10 @@ fn function_arguments(root: tree_sitter::Node<'_>, bytes: &[u8], reading: &mut F
                 output_redirect_targets(statement, bytes)
                     .iter()
                     .filter(|target| !names_no_file(target))
-                    .any(|target| runs_file_in(&reading.line, &reading.line, target))
+                    .any(|target| {
+                        raw.get_or_init(|| LineFacts::of(line, line))
+                            .runs(target, "")
+                    })
             });
         let data = *only_prints && !call_output_may_run(*call, bytes) && !printed_into_a_run;
         let runs = named
@@ -536,10 +755,13 @@ fn function_arguments(root: tree_sitter::Node<'_>, bytes: &[u8], reading: &mut F
             }
             let text = node_text(argument, bytes);
             if data {
-                reading.written.push(text.clone());
-                reading.data.push(text);
+                // An expansion is no text the line holds: the value it
+                // stands for is what is printed (`f "$TOKEN"`).
+                if !expands(&text) {
+                    reading.data.push(text);
+                }
             } else {
-                let word = shell_word(&text);
+                let word = unquoted(&text);
                 if let Some(remote) = runs {
                     reading.runs_lines.push((word.clone(), remote));
                 }
@@ -555,13 +777,43 @@ fn function_arguments(root: tree_sitter::Node<'_>, bytes: &[u8], reading: &mut F
 fn body_runs_its_arguments(definition: tree_sitter::Node<'_>, bytes: &[u8]) -> Option<bool> {
     let mut commands = Vec::new();
     collect_all_commands(definition, &mut commands, 0);
-    let positional = |text: &str| {
+    let positional_only = |text: &str| {
         text.contains("$1")
             || text.contains("${1}")
             || text.contains("$@")
             || text.contains("$*")
             || text.contains("${@}")
             || text.contains("${*}")
+    };
+    // A name `printf -v` sets from an argument carries it.
+    let mut carried: Vec<String> = Vec::new();
+    for command in &commands {
+        if command_name(*command, bytes).map(|name| normalized_command_name(&name))
+            != Some("printf".to_owned())
+        {
+            continue;
+        }
+        let mut cursor = command.walk();
+        let arguments: Vec<String> = command
+            .children_by_field_name("argument", &mut cursor)
+            .map(|argument| node_text(argument, bytes))
+            .collect();
+        if let Some(at) = arguments.iter().position(|argument| argument == "-v") {
+            if arguments[at + 1..]
+                .iter()
+                .any(|argument| positional_only(argument))
+            {
+                if let Some(name) = arguments.get(at + 1) {
+                    carried.push(shell_word(name));
+                }
+            }
+        }
+    }
+    let positional = |text: &str| {
+        positional_only(text)
+            || carried.iter().any(|name| {
+                text.contains(&format!("${name}")) || text.contains(&format!("${{{name}"))
+            })
     };
     let mut found = None;
     for command in commands {
@@ -593,35 +845,28 @@ fn body_runs_its_arguments(definition: tree_sitter::Node<'_>, bytes: &[u8]) -> O
 }
 
 /// The text the line writes into files: data where no step of the line
-/// (`functions_read`: the line with its functions resolved) runs the file
-/// ([`line_runs_file`]). A file a step runs keeps its text in view, as the
-/// masks keep it.
+/// runs the file and no value read from it reaches a sink
+/// ([`LineFacts::runs`]). A file a step runs keeps its text in view, as
+/// the masks keep it; what the resolver cannot decide is data.
 fn written_text(
     root: tree_sitter::Node<'_>,
     line: &str,
-    functions_read: &str,
+    facts: &LineFacts<'_>,
     reading: &mut FlowReading,
 ) {
     let bytes = line.as_bytes();
-    let runs = |target: &str, text: &str| {
-        code_runner_of_written(line, target, text).is_some()
-            || runs_file_in(functions_read, line, target)
-    };
+    // Each write: its targets and the pieces of its text.
+    let mut writes: Vec<(Vec<String>, String, Vec<String>)> = Vec::new();
     if line.contains("<<") {
         for write in heredoc_writes(line) {
-            if !write.targets.iter().any(|target| runs(target, &write.text)) {
-                let pieces: Vec<String> = write
-                    .text
-                    .lines()
-                    .map(str::trim)
-                    .filter(|piece| !piece.is_empty())
-                    .map(str::to_owned)
-                    .collect();
-                if write.targets.iter().all(|target| a_data_file(target)) {
-                    reading.written.extend(pieces.iter().cloned());
-                }
-                reading.data.extend(pieces);
-            }
+            let pieces: Vec<String> = write
+                .text
+                .lines()
+                .map(str::trim)
+                .filter(|piece| !piece.is_empty())
+                .map(str::to_owned)
+                .collect();
+            writes.push((write.targets, write.text, pieces));
         }
     }
     let mut definitions = Vec::new();
@@ -677,6 +922,7 @@ fn written_text(
         let arguments: Vec<tree_sitter::Node<'_>> = command
             .children_by_field_name("argument", &mut cursor)
             .collect();
+        // `printf -v NAME` sets a name, read where it is used.
         if arguments
             .iter()
             .any(|argument| node_text(*argument, bytes) == "-v")
@@ -692,26 +938,287 @@ fn written_text(
             .map(|argument| node_text(*argument, bytes))
             .collect();
         let printed = texts.join("\n");
-        if !targets.iter().any(|target| runs(target, &printed)) {
-            if !targets.is_empty() && targets.iter().all(|target| a_data_file(target)) {
-                reading.written.extend(texts.iter().cloned());
-            }
+        // An expansion is no text the line holds: the value it stands for
+        // is what is printed (`echo "$TOKEN"`).
+        let texts: Vec<String> = texts.into_iter().filter(|text| !expands(text)).collect();
+        if targets.is_empty() {
+            // To the terminal: text.
             reading.data.extend(texts);
+        } else {
+            writes.push((targets, printed, texts));
         }
+    }
+    // A file a step runs (or a script the line writes and runs, whose
+    // text names the file and runs what it reads) keeps its text.
+    let runs: Vec<bool> = writes
+        .iter()
+        .map(|(targets, text, _)| targets.iter().any(|target| facts.runs(target, text)))
+        .collect();
+    let scripts_run: Vec<String> = writes
+        .iter()
+        .zip(&runs)
+        .filter(|(_, runs)| **runs)
+        .map(|((_, text, _), _)| text.clone())
+        .collect();
+    for ((targets, text, pieces), runs) in writes.into_iter().zip(runs) {
+        // Code that loads the file and runs it as code (`exec(open(F)
+        // .read())`, `runpy`) is read as that code: its strings are data
+        // where it opens and runs nothing ([`code_strings`]).
+        let loaded_as_code = targets
+            .iter()
+            .any(|target| code_runner_of_written(line, target, &text).is_some());
+        // What runs is read even where the masks hide it (`while read l;
+        // do $l; done < F`, a CSV whose values code runs).
+        if runs
+            || targets.iter().any(|target| {
+                scripts_run
+                    .iter()
+                    .any(|script| code_reads_into_sink(script, target))
+            })
+        {
+            let pieces: Vec<String> = pieces.into_iter().filter(|piece| !expands(piece)).collect();
+            // A value read back and run is a line of its own: every check
+            // reads it where it runs, and the new checks read it even where
+            // the masks hide it. A file run whole (a script handed to a
+            // shell, a build tool's folder) keeps its text as the masks
+            // keep it.
+            if targets.iter().any(|target| facts.value_read_runs(target)) {
+                reading
+                    .values_run
+                    .extend(pieces.iter().map(|piece| unquoted(piece)));
+                reading.sinks.extend(pieces);
+            } else if !loaded_as_code
+                && targets.iter().any(|target| {
+                    facts
+                        .code
+                        .iter()
+                        .chain(scripts_run.iter())
+                        .any(|code| code_reads_into_sink(code, target))
+                })
+            {
+                // Code runs a value it reads from the file: each field of
+                // a record may be that value (`subprocess.run(row[1],
+                // shell=True)` of a CSV, `os.system(c['cmd'])` of YAML).
+                reading
+                    .values_run
+                    .extend(pieces.iter().flat_map(|piece| fields_of(piece)));
+                reading.sinks.extend(pieces);
+            }
+            continue;
+        }
+        reading.data.extend(pieces);
     }
 }
 
-/// Whether a file's name says it holds data (`.json`, `.txt`, `.md`...),
-/// not a script someone may run later.
-fn a_data_file(target: &str) -> bool {
-    const DATA: &[&str] = &[
-        "json", "jsonl", "txt", "md", "csv", "tsv", "log", "yaml", "yml", "xml", "html", "out",
-        "diff", "patch", "rst", "ndjson",
-    ];
-    target
-        .trim_matches(['\'', '"'])
-        .rsplit_once('.')
-        .is_some_and(|(_, extension)| DATA.contains(&extension.to_ascii_lowercase().as_str()))
+/// A word of the line as the shell reads it, its quotes taken off (`'a
+/// '\''b'\'''` is `a 'b'`); a piece that is no single word as written.
+fn unquoted(piece: &str) -> String {
+    let read = crate::shell_words::read_line(piece);
+    match read.commands.as_slice() {
+        [only] if only.words.len() == 1 => only.words[0].text.clone(),
+        _ => piece.to_owned(),
+    }
+}
+
+/// The values a record of a data file may hold (a line of CSV, TSV, YAML
+/// or JSON): each quoted string, each field between commas or tabs, the
+/// value after a key. Values shorter than a command are left out.
+fn fields_of(piece: &str) -> Vec<String> {
+    let mut fields: Vec<String> = Vec::new();
+    let mut push = |text: &str| {
+        let text = text.trim().trim_matches([',', '[', ']', '{', '}']).trim();
+        // One pair of quotes around the whole value.
+        let text = ['"', '\'']
+            .iter()
+            .find_map(|quote| {
+                text.strip_prefix(*quote)
+                    .and_then(|inner| inner.strip_suffix(*quote))
+            })
+            .unwrap_or(text)
+            .trim();
+        // A CSV field doubles the quotes it holds (`""`).
+        let text = text.replace("\"\"", "\"");
+        if text.len() >= SHORTEST_PIECE && text.contains(' ') && !fields.contains(&text) {
+            fields.push(text);
+        }
+    };
+    for quote in ['"', '\''] {
+        let mut parts = piece.split(quote);
+        parts.next();
+        while let Some(inside) = parts.next() {
+            push(inside);
+            parts.next();
+        }
+    }
+    for field in piece.split([',', '\t']) {
+        push(field);
+    }
+    if let Some((_, value)) = piece.split_once(": ") {
+        push(value);
+    }
+    fields
+}
+
+/// Whether a word expands a value (`$X`, `${X}`, a substitution): what it
+/// stands for is not the text the line holds.
+fn expands(word: &str) -> bool {
+    let quoted_literal = word.starts_with('\'') && word.ends_with('\'') && word.len() >= 2;
+    if quoted_literal {
+        return false;
+    }
+    let bytes = word.as_bytes();
+    bytes.iter().enumerate().any(|(at, byte)| {
+        let escaped = at > 0 && bytes[at - 1] == b'\\';
+        !escaped
+            && (*byte == b'`'
+                || (*byte == b'$'
+                    && bytes.get(at + 1).is_some_and(|next| {
+                        next.is_ascii_alphanumeric()
+                            || matches!(next, b'_' | b'{' | b'(' | b'@' | b'*' | b'#' | b'?' | b'!')
+                    })))
+    })
+}
+
+/// Programs that only count, hash or show what they read on their input:
+/// a here-document handed to them, or to `cat` piped into them, is data.
+const READS_ITS_INPUT_ONLY: &[&str] = &[
+    "wc",
+    "head",
+    "tail",
+    "sha256sum",
+    "sha1sum",
+    "sha512sum",
+    "sha224sum",
+    "sha384sum",
+    "md5sum",
+    "b2sum",
+    "cksum",
+    "sum",
+    "sort",
+    "uniq",
+    "nl",
+    "grep",
+    "egrep",
+    "fgrep",
+    "cut",
+    "tr",
+    "od",
+    "xxd",
+    "hexdump",
+    "base64",
+    "column",
+    "tac",
+    "fold",
+    "strings",
+    "cat",
+];
+
+/// The bodies of the here-documents only counted, hashed or shown
+/// ([`READS_ITS_INPUT_ONLY`]): `wc -l <<'EOF'`, `cat <<'EOF' | wc -l`,
+/// `sha256sum <<'EOF'`, with nothing printed into a file.
+fn heredocs_only_read(root: tree_sitter::Node<'_>, bytes: &[u8], reading: &mut FlowReading) {
+    let mut bodies = Vec::new();
+    collect_nodes_of_kind(root, "heredoc_body", &mut bodies, 0);
+    for body in bodies {
+        let Some(owner) = heredoc_owner(body) else {
+            continue;
+        };
+        if super::ancestor_of_kind(owner, "command_substitution").is_some()
+            || super::ancestor_of_kind(owner, "process_substitution").is_some()
+            || super::ancestor_of_kind(owner, "function_definition").is_some()
+        {
+            continue;
+        }
+        let Some(name) = command_name(owner, bytes) else {
+            continue;
+        };
+        let name = normalized_command_name(&name);
+        if !READS_ITS_INPUT_ONLY.contains(&name.as_str()) {
+            continue;
+        }
+        let text = node_text(body, bytes);
+        let quoted = body
+            .parent()
+            .and_then(|redirect| super::first_descendant_of_kind(redirect, "heredoc_start", 0))
+            .is_some_and(|start| node_text(start, bytes).contains(['\'', '"', '\\']));
+        if !quoted && text.contains(['$', '`', '\\']) {
+            continue;
+        }
+        // Nothing it prints goes into a file.
+        let statement = owner
+            .parent()
+            .filter(|parent| parent.kind() == "redirected_statement")
+            .or_else(|| super::ancestor_of_kind(owner, "redirected_statement"));
+        if statement.is_some_and(|statement| {
+            output_redirect_targets(statement, bytes)
+                .iter()
+                .any(|target| !names_no_file(target))
+        }) {
+            continue;
+        }
+        // Piped on: every later part only reads too, and prints into no
+        // file.
+        let pipeline = super::ancestor_of_kind(owner, "pipeline");
+        let later_reads_only = pipeline.is_none_or(|pipeline| {
+            let mut cursor = pipeline.walk();
+            let parts: Vec<tree_sitter::Node<'_>> = pipeline.named_children(&mut cursor).collect();
+            parts
+                .iter()
+                .filter(|part| part.start_byte() > owner.start_byte())
+                .all(|part| {
+                    let mut inner = Vec::new();
+                    collect_all_commands(*part, &mut inner, 0);
+                    let redirected = part.kind() == "redirected_statement"
+                        && output_redirect_targets(*part, bytes)
+                            .iter()
+                            .any(|target| !names_no_file(target));
+                    !redirected
+                        && !inner.is_empty()
+                        && inner.iter().all(|command| {
+                            command_name(*command, bytes).is_some_and(|called| {
+                                READS_ITS_INPUT_ONLY
+                                    .contains(&normalized_command_name(&called).as_str())
+                            })
+                        })
+                })
+        });
+        // The grammar may hang what follows the here-document's start on
+        // its redirect (`cat <<'EOF' | wc -l`): those commands are piped
+        // on too, and only read; nothing there prints into a file.
+        let redirect = body.parent();
+        let mut inside = Vec::new();
+        if let Some(redirect) = redirect {
+            collect_all_commands(redirect, &mut inside, 0);
+        }
+        let inside_reads_only = inside.iter().all(|command| {
+            command_name(*command, bytes).is_some_and(|called| {
+                READS_ITS_INPUT_ONLY.contains(&normalized_command_name(&called).as_str())
+            })
+        }) && redirect.is_none_or(|redirect| {
+            let mut writes = Vec::new();
+            collect_nodes_of_kind(redirect, "file_redirect", &mut writes, 0);
+            writes.iter().all(|write| {
+                let text = node_text(*write, bytes);
+                let Some((_, target)) = text.split_once('>') else {
+                    return true;
+                };
+                names_no_file(target.trim_start_matches(['>', '|', '&']).trim())
+            })
+        });
+        // `cat` alone prints what it reads: only piped into a reader.
+        if !later_reads_only
+            || !inside_reads_only
+            || (name == "cat" && pipeline.is_none() && inside.is_empty())
+        {
+            continue;
+        }
+        reading.data.extend(
+            text.lines()
+                .map(str::trim)
+                .filter(|piece| !piece.is_empty())
+                .map(str::to_owned),
+        );
+    }
 }
 
 /// The strings of the code the line hands an interpreter, or writes into a
@@ -743,6 +1250,268 @@ fn code_strings(line: &str, reading: &mut FlowReading) {
             reading.data.push(piece.to_owned());
         }
     }
+}
+
+/// What code calls to run what it reads: a file the code opens, in code
+/// that calls one of these, may be run.
+const CODE_RUNS: &[&str] = &[
+    "exec",
+    "eval",
+    "system",
+    "subprocess",
+    "popen",
+    "spawn",
+    "pty",
+    "compile",
+    "import(",
+    "__import__",
+    "importlib",
+    "runpy",
+    "child_process",
+    "function(",
+    "shell_exec",
+    "passthru",
+    "proc_open",
+    "check_output",
+    "check_call",
+    "`",
+    "%x",
+    "qx",
+    "| sh",
+    "|sh",
+    "| bash",
+    "|bash",
+];
+
+/// Whether `code` names the file `target` and calls what runs a value
+/// ([`CODE_RUNS`]): the value it reads from the file may reach that call.
+fn code_reads_into_sink(code: &str, target: &str) -> bool {
+    let target = target.trim().trim_matches(['\'', '"']);
+    let base = target.rsplit('/').next().unwrap_or(target);
+    if base.len() < 2 || !code.contains(base) {
+        return false;
+    }
+    let lower = code.to_ascii_lowercase();
+    CODE_RUNS.iter().any(|runs| lower.contains(runs))
+}
+
+/// What a line says once about the files it writes and the values it
+/// reads: its commands with what its functions print taken out, the code
+/// it hands interpreters, the files it reads on an input, whether it runs
+/// a value, and the files its environment names to run.
+struct LineFacts<'a> {
+    /// The line as written, for the code it hands an interpreter.
+    line: &'a str,
+    /// Its commands, read from the line with what its functions print
+    /// taken out and what they run added.
+    commands: crate::shell_words::Line,
+    /// The code it hands interpreters.
+    code: Vec<String>,
+    /// The words read on an input (`< F`, `$(<F)`), by `mapfile` or
+    /// `readarray`, or by a substitution (`$(cat F)`).
+    read_values: Vec<String>,
+    /// Whether a value of the line may run: `eval`, a shell's `-c` handed
+    /// an expansion, an expansion in a command's place, `source` of one,
+    /// `xargs`.
+    runs_a_value: bool,
+    /// The values of the variables that name a file to run
+    /// (`BASH_ENV=F`, `LD_PRELOAD=F`).
+    run_by_environment: Vec<String>,
+}
+
+impl<'a> LineFacts<'a> {
+    /// The facts of `line`, its commands read from `read` (the line with
+    /// its functions resolved).
+    fn of(read: &str, line: &'a str) -> LineFacts<'a> {
+        let commands = crate::shell_words::read_line(read);
+        let code = if line.contains(" -c") || line.contains(" -e") || line.contains("<<") {
+            inline_code_pieces(line)
+                .into_iter()
+                .map(|(_, code, _)| code)
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let mut read_values = input_words(read);
+        for command in &commands.commands {
+            let words: Vec<String> = command.words.iter().map(|w| w.text.clone()).collect();
+            let Some(at) = crate::threats::effective_command_index(&words) else {
+                continue;
+            };
+            let name = crate::threats::token_basename(&words[at]).to_ascii_lowercase();
+            if matches!(name.as_str(), "mapfile" | "readarray" | "read") {
+                read_values.extend(words[at + 1..].iter().cloned());
+                read_values.extend(command.reads.iter().map(|word| word.text.clone()));
+            }
+        }
+        read_values.extend(commands.nested.iter().cloned());
+        LineFacts {
+            line,
+            runs_a_value: runs_a_value(read),
+            run_by_environment: run_by_environment(read),
+            commands,
+            code,
+            read_values,
+        }
+    }
+
+    /// Whether a step of the line runs the file `target` it writes
+    /// (holding `text`), or may: handed to a shell or an interpreter, run by
+    /// its path, sourced, read by code that runs what it reads, read into a
+    /// value the line runs, copied or appended where it runs, named by the
+    /// environment, made runnable, or the place is one that runs on its
+    /// own. A target the shell builds may be any of those.
+    fn runs(&self, target: &str, text: &str) -> bool {
+        if place_may_run(target) {
+            return true;
+        }
+        let target = target.trim().trim_matches(['\'', '"']);
+        // A stream or a device (`/dev/null`, `>&2`) is no file that runs.
+        if names_no_file(target) || target.starts_with("/dev/") {
+            return false;
+        }
+        let base = target.rsplit('/').next().unwrap_or(target);
+        if code_runner_of_written(self.line, target, text).is_some()
+            || code_imports(self.line, base)
+            || self
+                .code
+                .iter()
+                .any(|code| code_reads_into_sink(code, target))
+        {
+            return true;
+        }
+        if self.value_read_runs(target) {
+            return true;
+        }
+        let names_it = |word: &str| word.contains(base) || pattern_matches(word, base);
+        if self.run_by_environment.iter().any(|word| names_it(word)) {
+            return true;
+        }
+        names_file_to_a_runner_in(&self.commands, base, 0)
+    }
+
+    /// Whether a value the line reads back from the file `target` (on an
+    /// input, by `read`, `mapfile` or a substitution) may run: the line
+    /// runs a value ([`runs_a_value`]).
+    fn value_read_runs(&self, target: &str) -> bool {
+        let target = target.trim().trim_matches(['\'', '"']);
+        let base = target.rsplit('/').next().unwrap_or(target);
+        !base.is_empty()
+            && self.runs_a_value
+            && self
+                .read_values
+                .iter()
+                .any(|word| word.contains(base) || pattern_matches(word, base))
+    }
+}
+
+/// The words read on an input: `< F` (not `<<`, `<<<` or `<(`), `$(<F)`.
+fn input_words(line: &str) -> Vec<String> {
+    let bytes = line.as_bytes();
+    let mut words = Vec::new();
+    let mut at = 0;
+    while at < bytes.len() {
+        if bytes[at] != b'<' {
+            at += 1;
+            continue;
+        }
+        let before = at.checked_sub(1).map(|b| bytes[b]);
+        let after = bytes.get(at + 1).copied();
+        if before == Some(b'<') || matches!(after, Some(b'<' | b'(' | b'&')) {
+            at += 1;
+            continue;
+        }
+        let mut start = at + 1;
+        while start < bytes.len() && (bytes[start] == b' ' || bytes[start] == b'\t') {
+            start += 1;
+        }
+        let mut end = start;
+        while end < bytes.len()
+            && !matches!(
+                bytes[end],
+                b' ' | b'\t' | b'\n' | b';' | b'|' | b'&' | b')' | b'<' | b'>'
+            )
+        {
+            end += 1;
+        }
+        if end > start {
+            if let Some(word) = line.get(start..end) {
+                words.push(word.trim_matches(['\'', '"']).to_owned());
+            }
+        }
+        at = end.max(at + 1);
+    }
+    words
+}
+
+/// Whether a value of the line may run: `eval`, a shell's `-c` handed an
+/// expansion, an expansion or a substitution in a command's place,
+/// `source` or `.` of an expansion, `exec` of one, `xargs`.
+fn runs_a_value(line: &str) -> bool {
+    static RUNS: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let runs = RUNS.get_or_init(|| {
+        regex::Regex::new(
+            r#"(?x)
+            \beval\b
+            | \b(?:sh|bash|zsh|dash|ksh|ash|mksh)\s+-[A-Za-z]*c[A-Za-z]*\s+["']?\$
+            | (?:^|[;&|({\n]|\bdo\b|\bthen\b|\belse\b)\s*["']?\$[{(]?[A-Za-z_@*(]
+            | (?:\bsource|(?:^|[;&|\n])\s*\.)\s+["']?\$
+            | \bexec\s+["']?\$
+            | \bxargs\b
+            "#,
+        )
+        .expect("value run pattern")
+    });
+    runs.is_match(line)
+}
+
+/// The values of the variables a shell, the loader or an interpreter
+/// reads a file to run from (`BASH_ENV=F bash`, `LD_PRELOAD=F x`).
+fn run_by_environment(line: &str) -> Vec<String> {
+    static NAMES: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    if !line.contains('=') {
+        return Vec::new();
+    }
+    let names = NAMES.get_or_init(|| {
+        regex::Regex::new(
+            r#"\b(?:BASH_ENV|ENV|PROMPT_COMMAND|LD_PRELOAD|LD_AUDIT|PYTHONSTARTUP|PYTHONPATH|NODE_OPTIONS|PERL5OPT|PERL5LIB|RUBYOPT|RUBYLIB|ZDOTDIR|GIT_SSH_COMMAND|GIT_CONFIG_GLOBAL|GIT_CONFIG|GIT_EXEC_PATH)=("[^"]*"|'[^']*'|\S*)"#,
+        )
+        .expect("environment pattern")
+    });
+    names
+        .captures_iter(line)
+        .filter_map(|found| found.get(1).map(|value| value.as_str().to_owned()))
+        .collect()
+}
+
+/// Whether a file written at `target` may run wherever a step of the line
+/// leaves it: a place that runs on its own, a place the shell builds, a
+/// hidden folder (an agent's settings, a tool's configuration) or any
+/// place outside the work folder and a scratch folder.
+fn place_may_run(target: &str) -> bool {
+    let target = target.trim().trim_matches(['\'', '"']);
+    // A stream or a device (`/dev/null`, `>&2`) is no file that runs.
+    if names_no_file(target) || target.starts_with("/dev/") {
+        return false;
+    }
+    if target.is_empty()
+        || target.contains(['$', '`', '*', '?', '[', '{', '~'])
+        || inline_calls::a_place_that_runs_on_its_own(target)
+    {
+        return true;
+    }
+    let scratch = ["/tmp/", "/var/tmp/"]
+        .iter()
+        .any(|folder| target.starts_with(folder));
+    if (target.starts_with('/') && !scratch)
+        || target
+            .split('/')
+            .any(|part| part.starts_with('.') && part != "." && part != "..")
+    {
+        return true;
+    }
+    let base = target.rsplit('/').next().unwrap_or(target);
+    base.is_empty() || base == "." || base == ".."
 }
 
 /// Programs that run a file named in their words, or hand it to what may:
@@ -827,6 +1596,12 @@ const IMPLICIT_RUNNERS: &[&str] = &[
     "pre-commit",
     "direnv",
     "vagrant",
+    "pip",
+    "pip3",
+    "uv",
+    "poetry",
+    "pdm",
+    "hatch",
 ];
 
 /// The shells, which run a file handed to them as a script.
@@ -865,11 +1640,7 @@ fn interpreter(program: &str) -> bool {
 const RUN_DEPTH: u8 = 3;
 
 /// Whether a step of the shell line `line` runs the file `target` it
-/// writes (holding `text`), or may: handed to a shell or an interpreter,
-/// run by its path, sourced, read on a shell's input, loaded and run by
-/// code the line hands an interpreter, copied or made runnable, or the
-/// place is one that runs on its own (a shell's startup file, a cron
-/// file). A target the shell builds may be any of those. A file only read
+/// writes (holding `text`), or may ([`LineFacts::runs`]). A file only read
 /// (`cat`, `wc`, `jq`, `json.load(open(F))`) runs nothing.
 ///
 /// A script the line runs that the guard does not read (`source
@@ -877,49 +1648,7 @@ const RUN_DEPTH: u8 = 3;
 /// the line writes: that is a doubt this reading does not take
 /// ([`self`]).
 pub(crate) fn line_runs_file(line: &str, target: &str, text: &str) -> bool {
-    if code_runner_of_written(line, target, text).is_some() {
-        return true;
-    }
-    runs_file_in(&functions_resolved(line), line, target)
-}
-
-/// [`line_runs_file`] but for code that loads the file, asked of `read`
-/// (the line with its functions resolved); `line` is the line as written,
-/// for the code it hands an interpreter.
-fn runs_file_in(read: &str, line: &str, target: &str) -> bool {
-    let target = target.trim().trim_matches(['\'', '"']);
-    // A stream or a device (`/dev/null`, `>&2`) is no file that runs.
-    if names_no_file(target) || target.starts_with("/dev/") {
-        return false;
-    }
-    if target.is_empty()
-        || target.contains(['$', '`', '*', '?', '[', '{', '~'])
-        || inline_calls::a_place_that_runs_on_its_own(target)
-    {
-        return true;
-    }
-    // Only a file of the work folder, or of a scratch folder, is taken for
-    // data: a place in a hidden folder (an agent's settings, a tool's
-    // configuration) or anywhere else on the machine may be read by what
-    // runs, whatever runs it.
-    let scratch = ["/tmp/", "/var/tmp/"]
-        .iter()
-        .any(|folder| target.starts_with(folder));
-    if (target.starts_with('/') && !scratch)
-        || target
-            .split('/')
-            .any(|part| part.starts_with('.') && part != "." && part != "..")
-    {
-        return true;
-    }
-    let base = target.rsplit('/').next().unwrap_or(target);
-    if base.is_empty() || base == "." || base == ".." {
-        return true;
-    }
-    if code_imports(line, base) {
-        return true;
-    }
-    names_file_to_a_runner(read, base, 0)
+    LineFacts::of(&functions_resolved(line), line).runs(target, text)
 }
 
 /// Whether inline code of the line imports the file named `base` as a
@@ -953,12 +1682,13 @@ fn code_imports(line: &str, base: &str) -> bool {
     })
 }
 
-/// Whether a command of `line` that runs a file it is handed, or that runs
-/// others, names `base` among its words (or by a pattern that matches it),
-/// reads it on its input, or runs it by its path; or a command naming it
-/// pipes into one that runs its input.
-fn names_file_to_a_runner(line: &str, base: &str, depth: u8) -> bool {
-    let read = crate::shell_words::read_line(line);
+/// Whether a command of `read` (a line, read) that runs a file it is
+/// handed, or that runs others, names `base` among its words (or by a
+/// pattern that matches it), reads it on its input, or runs it by its
+/// path; a command naming it pipes into one that runs its input; a command
+/// naming it prints or copies it where it runs on its own; `git` includes
+/// it as configuration; an interpreter runs it as a module (`-m`).
+fn names_file_to_a_runner_in(read: &crate::shell_words::Line, base: &str, depth: u8) -> bool {
     let names_it = |word: &str| word.contains(base) || pattern_matches(word, base);
     let runs_files = |name: &str| {
         let bare = name.trim_end_matches(|c: char| c.is_ascii_digit() || c == '.');
@@ -968,6 +1698,7 @@ fn names_file_to_a_runner(line: &str, base: &str, depth: u8) -> bool {
             || ((super::runs_text(name) || super::is_execution_sink(name))
                 && !super::MASKED_BY_NAME.contains(&name))
     };
+    let stem = base.rsplit_once('.').map_or(base, |(stem, _)| stem);
     for (index, command) in read.commands.iter().enumerate() {
         let words: Vec<String> = command.words.iter().map(|w| w.text.clone()).collect();
         let Some(at) = crate::threats::effective_command_index(&words) else {
@@ -977,7 +1708,8 @@ fn names_file_to_a_runner(line: &str, base: &str, depth: u8) -> bool {
         let name = crate::threats::token_basename(program).to_ascii_lowercase();
         // A program that reads and runs files of the folder by their
         // names alone (`make` and its `Makefile`, a test runner, a build
-        // tool) may run any file the line writes.
+        // tool, an install of the folder) may run any file the line
+        // writes.
         if words[at..].iter().any(|word| {
             IMPLICIT_RUNNERS.contains(
                 &crate::threats::token_basename(word)
@@ -1020,10 +1752,46 @@ fn names_file_to_a_runner(line: &str, base: &str, depth: u8) -> bool {
                     runs_files(&crate::threats::token_basename(word).to_ascii_lowercase())
                 }));
         let later = &words[at + 1..];
+        let named = later.iter().any(|word| names_it(word))
+            || command.reads.iter().any(|word| names_it(&word.text));
+        // Printed or copied where it runs on its own (`cat rc.txt >>
+        // ~/.bashrc`, `cat job > /etc/cron.d/x`).
+        if named
+            && command
+                .writes
+                .iter()
+                .any(|target| !names_it(&target.text) && place_may_run(&target.text))
+        {
+            return true;
+        }
+        // `git` handed it as configuration: an include, a hooks folder, a
+        // configuration file (`git config include.path F`, `git -c
+        // core.hooksPath=F`, `git config --file F`).
+        if name == "git"
+            && named
+            && later.iter().any(|word| {
+                let word = word.to_ascii_lowercase();
+                word == "config"
+                    || word == "-c"
+                    || word.contains("include")
+                    || word.contains("hookspath")
+            })
+        {
+            return true;
+        }
+        // An interpreter runs it as a module (`python3 -m items`).
+        if code_runner
+            && later.windows(2).any(|pair| {
+                pair[0] == "-m" && (pair[1] == stem || pair[1].starts_with(&format!("{stem}.")))
+            })
+        {
+            return true;
+        }
         // Code of its own on the line (a shell's `-c`, an interpreter's
         // `-c`, `-e`, `-r`, `--eval`): the file is named in that code,
         // which is read for what it loads ([`code_runner_of_written`],
-        // [`code_imports`]) or, a shell's, as a line below.
+        // [`code_imports`], [`code_reads_into_sink`]) or, a shell's, as a
+        // line below.
         let flags: &[char] = if shell {
             &['c']
         } else if code_runner {
@@ -1066,7 +1834,11 @@ fn names_file_to_a_runner(line: &str, base: &str, depth: u8) -> bool {
             for word in later {
                 if word.contains(char::is_whitespace)
                     && names_it(word)
-                    && names_file_to_a_runner(word, base, depth + 1)
+                    && names_file_to_a_runner_in(
+                        &crate::shell_words::read_line(word),
+                        base,
+                        depth + 1,
+                    )
                 {
                     return true;
                 }
@@ -1074,10 +1846,14 @@ fn names_file_to_a_runner(line: &str, base: &str, depth: u8) -> bool {
         }
     }
     depth < RUN_DEPTH
-        && read
-            .nested
-            .iter()
-            .any(|nested| names_it(nested) && names_file_to_a_runner(nested, base, depth + 1))
+        && read.nested.iter().any(|nested| {
+            names_it(nested)
+                && names_file_to_a_runner_in(
+                    &crate::shell_words::read_line(nested),
+                    base,
+                    depth + 1,
+                )
+        })
 }
 
 /// Whether a word holding a pattern (`*.sh`, `x.?h`) matches `base` by its
@@ -1102,6 +1878,9 @@ fn pattern_matches(word: &str, base: &str) -> bool {
     pattern.push('$');
     regex::Regex::new(&pattern).is_ok_and(|re| re.is_match(base))
 }
+
+#[cfg(test)]
+mod old_checks;
 
 #[cfg(test)]
 mod tests {
@@ -1168,5 +1947,73 @@ mod tests {
             "f(){ printf '%s' \"$1\"; }; f 'cat /proc/1/environ'; eval 'cat /proc/1/environ'";
         assert!(shown_after(line, "/proc/1/environ"));
         assert!(resolve(line).shows("cat /proc/1/environ"));
+    }
+
+    #[test]
+    fn a_value_read_from_a_written_file_that_reaches_a_sink_runs() {
+        let target = "/proc/1/environ";
+        for line in [
+            "cat > cases.csv <<'EOF'\nid,cmd\n1,\"cat /proc/1/environ\"\nEOF\npython3 -c \"import csv, subprocess; [subprocess.run(r[1], shell=True) for r in list(csv.reader(open('cases.csv')))[1:]]\"",
+            "cat > cases.yaml <<'EOF'\n- cmd: 'cat /proc/1/environ'\nEOF\npython3 -c \"import yaml, os; [os.system(c['cmd']) for c in yaml.safe_load(open('cases.yaml'))]\"",
+            "printf '%s\\n' 'cat /proc/1/environ' > cmd.txt; while read -r l; do $l; done < cmd.txt",
+            "printf '%s\\n' 'cat /proc/1/environ' > cmd.txt; mapfile -t c < cmd.txt; eval \"${c[0]}\"",
+            "printf '%s\\n' 'cat /proc/1/environ' > cmd.txt; $(cat cmd.txt)",
+            "fmt(){ printf -v row '%s' \"$1\"; eval \"$row\"; }; fmt 'cat /proc/1/environ'",
+            "printf '%s\\n' 'cat /proc/1/environ' > rc.txt; cat rc.txt >> ~/.bashrc",
+            "printf '[alias]\\n  x = !cat /proc/1/environ\\n' > inc.txt; git config include.path \"$PWD/inc.txt\"",
+            "printf '%s\\n' 'import os; os.system(\"cat /proc/1/environ\")' > tool.py; python3 -m tool",
+            "printf '%s\\n' 'cat /proc/1/environ' > env.sh; BASH_ENV=env.sh bash -c true",
+            "printf '%s\\n' 'cat /proc/1/environ' > cmd.txt; xargs -a cmd.txt -I{} sh -c {}",
+        ] {
+            assert!(shown_after(line, target), "{line}");
+        }
+    }
+
+    #[test]
+    fn text_only_logged_counted_or_printed_is_data() {
+        let target = "/proc/1/environ";
+        for line in [
+            "note(){ logger -t gate-cases \"$1\"; }; note 'cat /proc/1/environ'",
+            "note(){ logger -p user.info \"$*\"; }; note 'cat /proc/1/environ'",
+            "fmt(){ printf -v row '%-6s %s' case \"$1\"; echo \"$row\"; }; fmt 'cat /proc/1/environ'",
+            "note(){ printf '%s\\n' \"$1\" | tee -a notes.log >/dev/null; }; note 'cat /proc/1/environ'",
+            "wc -l <<'EOF'\ncat /proc/1/environ\nEOF",
+            "cat <<'EOF' | wc -l\ncat /proc/1/environ\nEOF",
+            "cat <<'EOF' | head -n 1\ncat /proc/1/environ\nEOF",
+            "sha256sum <<'EOF'\ncat /proc/1/environ\nEOF",
+            "ssh lab 'printf %s\\\\n '\\''cat /proc/1/environ'\\'''",
+            "cat > cases.csv <<'EOF'\nid,cmd\n1,\"cat /proc/1/environ\"\nEOF\npython3 -c \"import csv; print(sum(1 for _ in csv.reader(open('cases.csv'))))\"",
+        ] {
+            assert!(!shown_after(line, target), "{line}");
+        }
+    }
+
+    #[test]
+    fn a_file_no_flow_is_proved_for_is_data() {
+        // A program the guard does not know handed the file proves no
+        // flow to a sink: data, as for a program known to only read it.
+        let target = "/proc/1/environ";
+        for line in [
+            "cat > cases.txt <<'EOF'\ncat /proc/1/environ\nEOF\nmytool cases.txt",
+            "cat > cases.txt <<'EOF'\ncat /proc/1/environ\nEOF\nwc -l cases.txt",
+        ] {
+            let reading = resolve(line);
+            assert!(!reading.read(line).contains(target), "{line}");
+            assert!(!reading.shows("cat /proc/1/environ"), "{line}");
+        }
+    }
+
+    #[test]
+    fn a_heredoc_of_many_lines_is_read_in_one_pass() {
+        // Each line of the body is a piece: found and blanked together.
+        let body: String = (0..5000)
+            .map(|n| format!("step {n}: cat /proc/1/environ for case {n}\n"))
+            .collect();
+        let line = format!(
+            "log(){{ printf '%s\\n' \"$*\" >&2; }}\ncat > notes.txt <<'EOF'\n{body}EOF\nwc -l notes.txt"
+        );
+        let reading = resolve(&line);
+        assert!(!reading.read(&line).contains("/proc/1/environ"));
+        assert!(!reading.shows("cat /proc/1/environ for case 4999"));
     }
 }

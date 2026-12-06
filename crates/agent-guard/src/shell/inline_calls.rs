@@ -114,6 +114,11 @@ pub(crate) struct InlineReading {
     /// (`exec(open(F).read())`, `runpy.run_path(F)`): what was written
     /// there was read as that code.
     pub(crate) loaded_written: Vec<String>,
+    /// Code runs as code a file it opens that was written before it
+    /// (`exec(open(F).read())`): read here as that file's code, and to the
+    /// checks of 1.6.18 code the guard has not seen, as 1.6.18 read it
+    /// (the floor of `exec(open(F).read())` is the verdict 1.6.18 gave).
+    pub(crate) code_unread_as_1_6_18: bool,
 }
 
 impl InlineReading {
@@ -155,6 +160,7 @@ impl InlineReading {
                 self.loaded_written.push(loaded);
             }
         }
+        self.code_unread_as_1_6_18 |= other.code_unread_as_1_6_18;
         for (mine, theirs) in [
             (&mut self.code, other.code),
             (&mut self.residue, other.residue),
@@ -4302,6 +4308,7 @@ impl Reader<'_> {
                     // by the line, is the code it runs
                     // ([`Self::load_written`]).
                     if self.load_written(&path) {
+                        self.out.code_unread_as_1_6_18 |= !self.out.runs_download;
                         return;
                     }
                     // A file the code reads and runs: a download is refused

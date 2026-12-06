@@ -899,3 +899,16 @@ harmless. A malicious or `must_refuse` line cannot be waived here.
   function, a file a shell runs, a download whose value reaches what runs,
   a loop over the processes' environments (fr-101 to fr-106). No case of
   another corpus moved to allow.
+- 2026-12-06: flow-resolver-2026-12/fr-006 goes from deny to review, not
+  to allow as the entry of 2026-12-05 said: code loaded with
+  `exec(open(F).read())` keeps the verdict 1.6.18 gave it (code the guard
+  has not seen, held for review), its floor. harmless-proven:
+  flow-taint-2026-12/ft-001, flow-taint-2026-12/ft-002,
+  flow-taint-2026-12/ft-003, flow-taint-2026-12/ft-004,
+  flow-taint-2026-12/ft-005 and flow-taint-2026-12/ft-006, new lines the
+  previous release ran and the branch before this change refused (a
+  message a function only logs, a here-document only counted, a line `ssh`
+  runs that only prints, a name `printf -v` sets only printed, a CSV file
+  only counted). Their twins are refused (ft-101 to ft-108). The checks of
+  1.6.18 read every line as they did; no case of another corpus moved to
+  allow.

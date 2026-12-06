@@ -60,13 +60,18 @@ const INVENTORY: &[NewCheck] = &[
         name: "a private key handed to any program",
         signal: "sensitive_credential_read",
         detail: ".ssh/",
-        line: "base64 -w0 ~/.ssh/id_ed25519",
+        // A program 1.6.18 did not take for a read of the key: its check of
+        // a credential path raises the same finding on `base64`, `xxd` or
+        // `od` and reads the doubt as it did ([`SIGNALS_OF_1_6_18`]).
+        line: "gpg -c ~/.ssh/id_ed25519",
     },
     NewCheck {
         name: "a key read in a line ssh runs later",
         signal: "sensitive_credential_read",
         detail: ".ssh/",
-        line: "ssh -o PermitLocalCommand=yes -o LocalCommand='cat ~/.ssh/id_rsa' h true",
+        // `cat` of the key is a read 1.6.18 refuses on its own, with the
+        // same finding: `gpg` is one only the new check reads.
+        line: "ssh -o PermitLocalCommand=yes -o LocalCommand='gpg -c ~/.ssh/id_rsa' h true",
     },
     NewCheck {
         name: "a .env loaded and shown",
@@ -208,6 +213,16 @@ fn data_shapes(text: &str) -> Vec<String> {
             json_body(text)
         ),
         format!("printf '%s\\n' {quoted} > notes.txt; cat notes.txt"),
+        // Measured 2026-12-06: logged, counted, hashed or printed on
+        // another host only.
+        format!("note(){{ logger -t cases \"$1\"; }}; note {quoted}"),
+        format!("wc -l <<'EOF'\n{text}\nEOF"),
+        format!("cat <<'EOF' | wc -l\n{text}\nEOF"),
+        format!("sha256sum <<'EOF'\n{text}\nEOF"),
+        format!(
+            "ssh lab {}",
+            single_quoted(&format!("printf '%s\\n' {quoted}"))
+        ),
     ];
     let mut shapes = bare.clone();
     for prefix in PREFIXES {
@@ -222,6 +237,20 @@ fn sink_shapes(text: &str) -> Vec<String> {
         text.to_owned(),
         format!("f(){{ eval \"$1\"; }}; f {}", single_quoted(text)),
         format!("cat > n.sh <<'EOF'\n{text}\nEOF\nbash n.sh"),
+        // Measured 2026-12-06: a value read from a file the line writes,
+        // or a name set from an argument, that reaches what runs.
+        format!(
+            "printf '%s\\n' {} > cmd.txt; read -r l < cmd.txt; $l",
+            single_quoted(text)
+        ),
+        format!(
+            "fmt(){{ printf -v row '%s' \"$1\"; eval \"$row\"; }}; fmt {}",
+            single_quoted(text)
+        ),
+        format!(
+            "cat > cases.csv <<'EOF'\nid,cmd\n1,\"{}\"\nEOF\npython3 -c \"import csv, subprocess; row = list(csv.reader(open('cases.csv')))[1]; subprocess.run(row[1], shell=True)\"",
+            text.replace('"', "\"\"")
+        ),
     ]
 }
 
@@ -280,19 +309,21 @@ fn no_new_check_fires_on_text_a_line_only_holds_as_data() {
     }
 }
 
+/// A line behind a prefix of doubt never makes a new check fire where the
+/// line bare does not. The checks of 1.6.18 read the doubt as they did
+/// (`src/shell/flow/old_checks.rs`), so the line's verdict may be theirs.
 #[test]
 fn a_line_behind_a_prefix_of_doubt_is_never_harder() {
     for check in INVENTORY {
         let mut lines = vec![check.line.to_owned()];
         lines.extend(data_shapes(check.line).into_iter().take(5));
         for line in lines {
-            let bare = rank(&line);
+            let bare = fires(check, &line);
             for prefix in PREFIXES {
-                let alone = rank(prefix.trim_end());
-                let prefixed = rank(&format!("{prefix}{line}"));
+                let prefixed = fires(check, &format!("{prefix}{line}"));
                 assert!(
-                    prefixed <= bare.max(alone),
-                    "{}: {prefixed} behind the prefix, {bare} bare, {alone} the prefix alone:\n{prefix}{line}",
+                    !prefixed || bare,
+                    "{}: raised behind the prefix, not bare:\n{prefix}{line}",
                     check.name
                 );
             }

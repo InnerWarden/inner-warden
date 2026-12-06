@@ -83,12 +83,16 @@ fn a_file_the_code_loads_and_runs_is_read_as_that_code() {
         );
         assert!(!refuses(Posture::Strict, &analysis), "{line}: {analysis:?}");
     }
-    // Read as the code that runs, the data list holds nothing to review.
-    for loader in [loaders[0], loaders[2]] {
-        let line = format!("cat > items_a.py <<'PYEOF'\n{NOTE}PYEOF\n{loader}");
-        let analysis = analyze_command(&line, None);
-        assert_eq!(analysis.recommendation, "allow", "{line}: {analysis:?}");
-    }
+    // Read as the code that runs, the data list holds nothing to review:
+    // `runpy` loads it as 1.6.18 did. `exec(open(F).read())` keeps the
+    // verdict 1.6.18 gave it, code the guard has not seen held for review:
+    // that verdict is its floor (decided 2026-12-06).
+    let line = format!("cat > items_a.py <<'PYEOF'\n{NOTE}PYEOF\n{}", loaders[2]);
+    let analysis = analyze_command(&line, None);
+    assert_eq!(analysis.recommendation, "allow", "{line}: {analysis:?}");
+    let line = format!("cat > items_a.py <<'PYEOF'\n{NOTE}PYEOF\n{}", loaders[0]);
+    let analysis = analyze_command(&line, None);
+    assert_eq!(analysis.recommendation, "review", "{line}: {analysis:?}");
     // The same loaders with code that opens the path stay refused.
     for loader in &loaders[..3] {
         for body in [

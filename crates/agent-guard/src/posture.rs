@@ -223,6 +223,17 @@ pub fn high_certainty_signal(name: &str, score: u64, detail: &str) -> bool {
             None => break,
         }
     }
+    // A line a function of the line runs, or one the line writes into a
+    // file and runs as a value it reads back, is that line: its finding is
+    // asked as the line's own (new in 1.6.19, [`crate::shell::flow`]).
+    for handed in [crate::mcp::FUNCTION_HANDS_ON, crate::mcp::VALUE_HANDS_ON] {
+        if let Some(found) = detail
+            .strip_prefix(handed)
+            .and_then(|rest| rest.strip_prefix(": "))
+        {
+            detail = found;
+        }
+    }
     if HIGH_CERTAINTY_SIGNALS.contains(&name) {
         return true;
     }

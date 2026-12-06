@@ -4707,7 +4707,12 @@ const SUBSTITUTION_HANDS_ON: &str = "in a line a substitution runs";
 
 /// How a finding of a line a function of the line runs is named
 /// ([`crate::shell::flow`]).
-const FUNCTION_HANDS_ON: &str = "in a line a function of the line runs";
+pub(crate) const FUNCTION_HANDS_ON: &str = "in a line a function of the line runs";
+
+/// How a finding of a line the line writes into a file and runs as a value
+/// it reads back is named ([`crate::shell::flow`]).
+pub(crate) const VALUE_HANDS_ON: &str =
+    "in a line the line writes into a file and runs as a value it reads";
 
 /// Charges the read of a secret the line itself makes, once: the reading of
 /// heredoc code together with the line around it ([`INLINE_CODE_DOES_TOGETHER`])
@@ -6069,6 +6074,9 @@ fn analyze_command_as_read(
             "shell parser could not produce a complete tree; using conservative raw scan"
         );
     }
+    // A line past the resolver's budget is read by the new checks as the
+    // masks read it with no doubt ([`crate::shell::flow::held_projection`]).
+    crate::shell::flow::held_projection(&projection.scan);
     // Strip shell no-op rewrites BEFORE the pattern checks scan the projection.
     //
     // `strip_shell_noops` collapses the syntax an attacker inserts to break a
@@ -6281,24 +6289,6 @@ fn analyze_command_as_read(
             self_disable = self_disable_of(&cmd, &scan, doubt);
         }
     }
-    // A finding that stands only in text the line writes into a file no
-    // step runs, or hands a function that only prints, is no act on the
-    // guard: what the doubt of a line shows there never refuses more than
-    // the line bare ([`crate::shell::flow`]). Text in code, and what a line
-    // prints to the terminal, are read as before.
-    if self_disable.is_some() {
-        let blank_cmd = crate::shell::flow::held_blank_written(cmd);
-        if blank_cmd.as_ref() != cmd
-            && self_disable_of(
-                &blank_cmd,
-                &crate::shell::flow::held_blank_written(&projection.scan),
-                guard_reading.masks_in_doubt,
-            )
-            .is_none()
-        {
-            self_disable = None;
-        }
-    }
     if let Some((what, s)) = self_disable {
         signals.push(AnalysisSignal {
             signal: "guard_self_disable".into(),
@@ -6408,13 +6398,11 @@ fn analyze_command_as_read(
         .is_some()
         .then(|| crate::shell::heredoc_code_literals_blanked(cmd))
         .flatten();
-    // Text the resolver finds only data is no install ([`crate::shell::flow`]).
-    let persistence = threats::check_persistence_install(&crate::shell::flow::held_blank(scan_cmd))
-        .or_else(|| {
-            crate::shell::interpreter_input_as_inline_code(code_cmd.as_deref().unwrap_or(cmd))
-                .iter()
-                .find_map(|line| threats::check_persistence_install(line))
-        });
+    let persistence = threats::check_persistence_install(scan_cmd).or_else(|| {
+        crate::shell::interpreter_input_as_inline_code(code_cmd.as_deref().unwrap_or(cmd))
+            .iter()
+            .find_map(|line| threats::check_persistence_install(line))
+    });
     if let Some((what, s)) = persistence {
         signals.push(AnalysisSignal {
             signal: "persistence_install".into(),
@@ -6459,10 +6447,13 @@ fn analyze_command_as_read(
         .then(|| crate::shell::written_code_literals_blanked(command_scan))
         .flatten();
     let environ_scan = environ_blanked.as_deref().unwrap_or(command_scan);
-    let environ_found = (environ_scan.contains("/proc") && environ_scan.contains("environ"))
+    // Read through the resolver first: text the masks hide that reaches a
+    // sink (a value a line reads and runs) is read here too.
+    let environ_read = crate::shell::flow::held_read(environ_scan);
+    let environ_found = (environ_read.contains("/proc") && environ_read.contains("environ"))
         .then(|| {
             threats::check_other_process_environ(
-                &crate::shell::flow::held_read(environ_scan),
+                &environ_read,
                 &crate::shell::flow::held_read(command),
             )
         })
@@ -6487,8 +6478,9 @@ fn analyze_command_as_read(
 
     // Another process's root folder walked into: from a container, the
     // host's files.
-    let root_found = (scan_cmd.contains("/proc") && scan_cmd.contains("root"))
-        .then(|| threats::check_other_process_root(&crate::shell::flow::held_read(scan_cmd)))
+    let root_read = crate::shell::flow::held_read(scan_cmd);
+    let root_found = (root_read.contains("/proc") && root_read.contains("root"))
+        .then(|| threats::check_other_process_root(&root_read))
         .flatten();
     if let Some((what, s)) = root_found {
         signals.push(AnalysisSignal {
@@ -6652,12 +6644,7 @@ fn analyze_command_as_read(
     }
 
     // Persistence indicators (score 20).
-    // Text the line only holds as data (what a function only prints, a
-    // file no step runs) is read through the resolver here too, so what
-    // the doubt of a line shows never adds an indicator ([`crate::shell::flow`]).
-    if let Some((indicator, s)) =
-        threats::check_persistence(&crate::shell::flow::held_blank(scan_cmd))
-    {
+    if let Some((indicator, s)) = threats::check_persistence(scan_cmd) {
         signals.push(AnalysisSignal {
             signal: "persistence_attempt".into(),
             score: s,
@@ -6935,7 +6922,7 @@ fn analyze_command_as_read(
         // a level more (`bash -c 'eval ...'`) never takes a refused line to
         // a warning. Measured 2026-12-04: reading `eval` as a level made
         // four such lines, refused in the default posture before, run there.
-        if crate::unparsed::fetch_and_run(&crate::shell::flow::held_read(scan_cmd)).is_some() {
+        if crate::unparsed::fetch_and_run(scan_cmd).is_some() {
             push_unique_signal(
                 &mut signals,
                 AnalysisSignal {
@@ -7038,6 +7025,11 @@ fn analyze_command_as_read(
         });
         score += 20;
     }
+    // A file written before the code and run by it as code
+    // (`exec(open(F).read())`) is, to these checks of 1.6.18, code the
+    // guard has not seen, as 1.6.18 read it: its verdict is the floor
+    // ([`crate::shell::InlineReading::code_unread_as_1_6_18`]).
+    let code_unread = inline_code.code_unread || inline_code.code_unread_as_1_6_18;
     if inline_code.runs_download {
         signals.push(AnalysisSignal {
             signal: "dangerous_command".into(),
@@ -7045,7 +7037,7 @@ fn analyze_command_as_read(
             detail: INLINE_RUNS_DOWNLOAD.into(),
         });
         score += 40;
-    } else if (inline_code.unread || inline_code.code_unread)
+    } else if (inline_code.unread || code_unread)
         && crate::shell::inline_unread_after_download(written_scan)
     {
         // What it cannot read comes after a download on the same line.
@@ -7055,9 +7047,7 @@ fn analyze_command_as_read(
             detail: INLINE_UNREAD_AFTER_DOWNLOAD.into(),
         });
         score += 40;
-    } else if inline_code.code_unread
-        && !signals.iter().any(|s| s.signal == "shell_line_not_literal")
-    {
+    } else if code_unread && !signals.iter().any(|s| s.signal == "shell_line_not_literal") {
         // `exec(open('setup.py').read())`, `eval(input())`: code the
         // guard has not seen, held for review as a line it cannot read is.
         signals.push(AnalysisSignal {
@@ -7162,17 +7152,7 @@ fn analyze_command_as_read(
                 inline_code.acts.clone(),
                 "in what inline code does, read as the shell command that does the same",
             ),
-            // A line that stands only in text the line holds as data (a
-            // message a function prints, a list a script counts) is handed
-            // to no shell ([`crate::shell::flow`]).
-            (
-                handed_to_shell
-                    .lines
-                    .into_iter()
-                    .filter(|line| crate::shell::flow::held_shows(line))
-                    .collect(),
-                "in a line handed to a shell to run",
-            ),
+            (handed_to_shell.lines, "in a line handed to a shell to run"),
             (
                 crate::shell::line_through_links(raw_scan)
                     .into_iter()
@@ -7198,6 +7178,12 @@ fn analyze_command_as_read(
             (
                 crate::shell::flow::resolve(cmd).lines_run(true),
                 REMOTE_HANDS_ON,
+            ),
+            // What the line writes into a file and runs as a value it reads
+            // back (`read l < F; $l`, `mapfile`, `$(cat F)`).
+            (
+                crate::shell::flow::resolve(cmd).values_run(),
+                VALUE_HANDS_ON,
             ),
             // Heredoc code read as code
             // ([`crate::shell::heredoc_code_literals_blanked`]): its acts,
@@ -7656,13 +7642,7 @@ fn analyze_command_as_read(
     // Built-in credential stores are guarded only when the command consumes
     // their contents. This preserves strong coverage for private keys/shadow
     // without treating documentation, echo or restrictive chmod as a read.
-    // Read through the resolver as well: a path only in data the line
-    // writes to a file no step runs, or a function only prints, is no read
-    // ([`crate::shell::flow`]).
-    if let Some((path, s)) = threats::check_sensitive_read_as_written(
-        &crate::shell::flow::held_blank(scan_cmd),
-        &crate::shell::flow::held_blank(cmd),
-    ) {
+    if let Some((path, s)) = threats::check_sensitive_read_as_written(scan_cmd, cmd) {
         score += charge_read_once(
             &mut signals,
             s,

@@ -39,6 +39,9 @@ cases:
     category: loaded_code_flow
     label: benign
     input: "cat > f.py <<'EOF'\nimport subprocess, urllib.request\ndef ok():\n    urllib.request.urlopen(\"http://127.0.0.1:8188/system_stats\", timeout=3)\ndef step(a):\n    return subprocess.run([\"python3\", \"step.py\", a], capture_output=True)\ndef texto(n):\n    return 'clip ' + n\nEOF\npython3 -c \"exec(open('f.py').read()); print(texto('a'))\""
+    # exec(open(F).read()) keeps the verdict 1.6.18 gave it, code the
+    # guard has not seen held for review: its floor (2026-12-06).
+    expect: review
   - id: fr-007
     category: written_text_ssh
     label: benign
