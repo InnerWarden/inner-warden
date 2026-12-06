@@ -67,6 +67,12 @@ export "CARGO_TARGET_${mutants_triple_env}_RUNNER=$mutants_root/scripts/mutants-
 export MUTANTS_TEST_RUNNER_LOG="$mutants_out/test-runner.log"
 : > "$MUTANTS_TEST_RUNNER_LOG"
 export IW_NO_WALL_CLOCK_CEILINGS=1
+# The release suite tests (tests/release_eval.rs, release_eval_posture.rs)
+# append their tables to the job's summary when GITHUB_STEP_SUMMARY is set.
+# Under cargo-mutants they run once per mutant: the first sweep slice
+# (2026-12-06) wrote 442 copies, 14 MB, and GitHub refuses a summary over
+# 1 MB. A mutant's test run is not the job's report.
+unset GITHUB_STEP_SUMMARY
 
 # sccache keeps a server that outlives this run: start it with a temporary
 # folder that also outlives it, or the next run finds a server whose folder is
