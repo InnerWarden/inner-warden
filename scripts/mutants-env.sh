@@ -1,13 +1,25 @@
 # shellcheck shell=bash
 # Environment of every cargo-mutants run of the screening engine: the nightly
-# run on the day's changes, the Sunday sweep (nightly-deep.yml) and the run
-# before a pull request (scripts/mutants-pre-pr.sh). One file, so the three
-# test the same mutants the same way and a survivor in one is a survivor in
-# the others.
+# run on the day's changes, the Sunday sweep (nightly-deep.yml,
+# scripts/mutants-full.sh) and the run before a pull request
+# (scripts/mutants-pre-pr.sh). One file, so the three test the same mutants
+# the same way and a survivor in one is a survivor in the others.
 #
 # usage: . scripts/mutants-env.sh <report folder>
 #
-# Sets:
+# First it takes the lock that keeps one mutation run per machine, and holds
+# it until the caller exits. Two runs side by side overload the machine: on 32
+# cores, two runs of -j 8 drove the load past 260, and -j 16 alone, measured on
+# the same 33 mutants, turned a survivor into a timeout and changed a verdict.
+# A second run (another branch's, the nightly or a slice of the Sunday sweep)
+# waits for the first. It is taken where the mutants run: a pre-PR run started
+# elsewhere with MUTANTS_HOST takes it on that host. It is one file for the
+# whole machine, not per account, so a run under another login waits too; it
+# is opened read-only (flock needs no more), so whoever created it, every
+# account can take it. MUTANTS_LOCK names it (default
+# /tmp/iw-mutants-run.lock).
+#
+# Then it sets:
 #   - the memory cap on every test binary (scripts/mutants-test-runner.sh as
 #     cargo's target runner), and its log in <report folder>/test-runner.log,
 #     which the callers read to prove the cap was on;
@@ -21,7 +33,7 @@
 #   - MUTANTS_JOBS: one job per four processors unless set; each job builds and
 #     tests one mutant in its own copy of the tree;
 #   - the speed tools this machine has. They change how fast a mutant is
-#     built, never which mutants live: mold links the 135 test binaries each
+#     built, never which mutants live: mold links the test binaries each
 #     mutant needs, and sccache keeps the dependencies every job's copy of the
 #     tree builds once. Each is used only when it is installed and the caller
 #     did not set RUSTC_WRAPPER or RUSTFLAGS. cargo-nextest is NOT used unless
@@ -32,6 +44,16 @@
 
 mutants_out=${1:?usage: . scripts/mutants-env.sh <report folder>}
 mkdir -p "$mutants_out"
+
+if command -v flock >/dev/null 2>&1; then
+  mutants_lock=${MUTANTS_LOCK:-/tmp/iw-mutants-run.lock}
+  [ -e "$mutants_lock" ] || (umask 0 && : > "$mutants_lock") 2>/dev/null || true
+  exec 9<"$mutants_lock"
+  if ! flock -n 9; then
+    echo "mutants: another mutation run is using this machine; waiting for it to end."
+    flock 9
+  fi
+fi
 mutants_root=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 
 if ! command -v cargo >/dev/null 2>&1 && [ -f "$HOME/.cargo/env" ]; then
