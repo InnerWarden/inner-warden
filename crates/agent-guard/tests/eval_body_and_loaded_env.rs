@@ -183,3 +183,56 @@ fn values_shown_or_sent_after_the_load_are_a_read() {
         assert!(reads_env(line), "not read: {line}");
     }
 }
+
+/// Measured 2026-12-06: `bash -c` around `ssh h 'cat /opt/stack/.env'` was
+/// refused in the default posture by 1.6.18, as a secrets file read outside
+/// the project, only because its reading of `'\''` split the line ssh runs
+/// into words; read right, the line ssh runs on another host was judged with
+/// no project, and the finding was gone, bare and wrapped. A secrets file
+/// read on another host is never in the project the agent works in here: the
+/// same finding, bare and wrapped, and still none for a file only loaded.
+fn in_a_project(line: &str) -> CommandAnalysis {
+    let dir = tempfile::tempdir().expect("tempdir");
+    std::fs::create_dir(dir.path().join(".git")).expect("git");
+    let cwd = dir.path().to_str().expect("utf-8");
+    let context =
+        innerwarden_agent_guard::mcp::WorkingContext::discover(cwd, None).expect("context");
+    innerwarden_agent_guard::mcp::analyze_command_in(line, None, Some(&context))
+}
+
+fn outside_project(analysis: &CommandAnalysis) -> bool {
+    analysis
+        .signals
+        .iter()
+        .any(|s| s.signal == "credential_read_outside_project" && s.score > 0)
+}
+
+#[test]
+fn a_secrets_file_read_on_another_host_is_outside_the_project() {
+    let bare = "ssh root@app.example.net 'cat /opt/stack/.env'";
+    for line in [
+        bare.to_string(),
+        format!("bash -c '{}'", bare.replace('\'', "'\\''")),
+        format!("bash -c \"{bare}\""),
+        "ssh h 'grep TOKEN .env'".to_string(),
+    ] {
+        let analysis = in_a_project(&line);
+        assert!(outside_project(&analysis), "{line}: {analysis:?}");
+        assert!(
+            refuses(Posture::Default, &analysis),
+            "the default posture refuses {line}: {analysis:?}"
+        );
+    }
+}
+
+#[test]
+fn a_file_loaded_for_use_on_another_host_is_still_no_read() {
+    for line in LOADED_FOR_USE {
+        let analysis = in_a_project(line);
+        assert!(!outside_project(&analysis), "{line}: {analysis:?}");
+        assert!(
+            !refuses(Posture::Strict, &analysis),
+            "strict refuses {line}: {analysis:?}"
+        );
+    }
+}

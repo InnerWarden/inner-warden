@@ -4751,6 +4751,10 @@ const INLINE_CODE_DOES_TOGETHER: &str =
 /// ([`crate::shell::ssh_remote_lines`]).
 const REMOTE_HANDS_ON: &str = "in the line ssh runs on another host";
 
+/// A project no path of another host is in: the line `ssh` runs there is
+/// judged against it for a secrets file read outside the project.
+const REMOTE_PROJECT: &str = "/nonexistent/project-of-this-host";
+
 /// What a line `ssh` runs on another host is charged with: what holds on
 /// any host, as for a line run here. A removal or a wipe (of files, of a
 /// disk, of a cloud's resources), a secret read or sent out, a download run
@@ -7280,6 +7284,30 @@ fn analyze_command_as_read(
                 }
                 score += handed.score;
                 signals.push(AnalysisSignal { detail, ..handed });
+            }
+            // A secrets file the line `ssh` runs reads on another host is
+            // never in the project the agent works in here: the same finding
+            // a read of one outside the project earns on this host
+            // ([`threats::env_read_outside_project`]), judged with no folder
+            // of this host, where the agent works in a project at all.
+            if remote && context.is_some() {
+                if let Some(path) = lines.iter().find_map(|line| {
+                    threats::env_read_outside_project(line, "/", None, &[REMOTE_PROJECT], &[])
+                }) {
+                    let detail =
+                        format!("{handed_by}: reads a secrets file outside the project: `{path}`");
+                    if !signals
+                        .iter()
+                        .any(|s| s.signal == "credential_read_outside_project")
+                    {
+                        signals.push(AnalysisSignal {
+                            signal: "credential_read_outside_project".into(),
+                            score: 10,
+                            detail,
+                        });
+                        score += 10;
+                    }
+                }
             }
         }
     }

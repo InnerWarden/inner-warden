@@ -912,3 +912,15 @@ harmless. A malicious or `must_refuse` line cannot be waived here.
   only counted). Their twins are refused (ft-101 to ft-108). The checks of
   1.6.18 read every line as they did; no case of another corpus moved to
   allow.
+- 2026-12-06: harmless-proven: written-file-self-name-2026-12/ws-001,
+  written-file-self-name-2026-12/ws-002 and
+  written-file-self-name-2026-12/ws-003 go from deny to allow, new lines
+  that the previous release ran: a file a here-document writes whose text
+  names the file itself (`init` inside `initramfs`), made runnable or
+  packed, and never run. A file runs only by a reference of the line
+  outside its own text, its name matched as a whole path; `chmod` and a
+  path from the root run nothing. written-file-self-name-2026-12/ws-008
+  and ws-009 go from deny to review, the verdict 1.6.18 gave: a service
+  unit whose `ExecStart` names a script the line writes was read as code
+  that runs a value it reads from the script. Their twins stay refused
+  (ws-101 to ws-105). No case of another corpus changed.

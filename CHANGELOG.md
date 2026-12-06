@@ -32,7 +32,10 @@ What changes for you:
   the environment on its input), or code that reads the environment, runs
   a program or prints what it was handed still is. A client handed only
   what the line set to written text (`H="x-api-key: k"; curl -H "$H"`)
-  sends nothing of the file. One read of a secret is charged once.
+  sends nothing of the file. One read of a secret is charged once. A
+  secrets file read in the line `ssh` runs on another host is never in the
+  project the agent works in: it is a read outside the project, refused in
+  both postures, the line bare or handed to `bash -c`.
 - The strings of code that opens and runs nothing, and text a line only
   writes to a file, are data: a list of example paths a script only
   counts reads no other process's environment, and a URL in such text is
@@ -56,8 +59,16 @@ What changes for you:
   its own, a file `git` includes, and a value the line reads back from a
   file and runs (`read`, `mapfile`, `$(cat F)`, `printf -v` then `eval`,
   code that hands a CSV or YAML value to a shell) are read where they run.
-  What the reading cannot decide is data: a new check refuses more than
-  the previous release only where a flow to what runs is proved. The
+  A file runs only where a step of the line runs it, outside the file's
+  own text: by its path in a command's place, handed to a shell or an
+  interpreter, sourced, loaded as code, or copied where it runs on its own
+  or run under the copy's name, its name matched as a whole path. The
+  file's own text (a header comment that names the script, `init` inside
+  `initramfs`), `chmod +x`, and a path written out from the root or under
+  a hidden folder run nothing, and `ExecStart` in a service unit is no
+  call of code. What the reading cannot decide is data: a new check
+  refuses more than the previous release only where a flow to what runs
+  is proved. The
   checks the previous release had read every
   line exactly as they did there: nothing this reading finds is taken from
   them. Inline code runs what it downloads only where the downloaded value

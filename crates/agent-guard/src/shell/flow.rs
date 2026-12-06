@@ -954,13 +954,27 @@ fn written_text(
         .iter()
         .map(|(targets, text, _)| targets.iter().any(|target| facts.runs(target, text)))
         .collect();
-    let scripts_run: Vec<String> = writes
+    // Each script run, with the files it is written to: the text of a file
+    // never runs that file, so a script is never read for the file it is.
+    let scripts_run: Vec<(Vec<String>, String)> = writes
         .iter()
         .zip(&runs)
         .filter(|(_, runs)| **runs)
-        .map(|((_, text, _), _)| text.clone())
+        .map(|((targets, text, _), _)| (targets.clone(), text.clone()))
         .collect();
     for ((targets, text, pieces), runs) in writes.into_iter().zip(runs) {
+        let others: Vec<&str> = scripts_run
+            .iter()
+            .filter(|(written_to, _)| !written_to.iter().any(|to| targets.contains(to)))
+            .map(|(_, script)| script.as_str())
+            .collect();
+        let code_of_others: Vec<&str> = facts
+            .code
+            .iter()
+            .map(String::as_str)
+            .filter(|code| !is_text_of(code, &text))
+            .chain(others.iter().copied())
+            .collect();
         // Code that loads the file and runs it as code (`exec(open(F)
         // .read())`, `runpy`) is read as that code: its strings are data
         // where it opens and runs nothing ([`code_strings`]).
@@ -971,7 +985,7 @@ fn written_text(
         // do $l; done < F`, a CSV whose values code runs).
         if runs
             || targets.iter().any(|target| {
-                scripts_run
+                others
                     .iter()
                     .any(|script| code_reads_into_sink(script, target))
             })
@@ -989,10 +1003,8 @@ fn written_text(
                 reading.sinks.extend(pieces);
             } else if !loaded_as_code
                 && targets.iter().any(|target| {
-                    facts
-                        .code
+                    code_of_others
                         .iter()
-                        .chain(scripts_run.iter())
                         .any(|code| code_reads_into_sink(code, target))
                 })
             {
@@ -1008,6 +1020,38 @@ fn written_text(
         }
         reading.data.extend(pieces);
     }
+}
+
+/// Whether the code `code` is the text `text` a file is written with, or a
+/// part of it: the text of a file never runs that file.
+fn is_text_of(code: &str, text: &str) -> bool {
+    let code = code.trim();
+    !code.is_empty() && !text.is_empty() && text.contains(code)
+}
+
+/// `read` with the body of each here-document that only writes a file
+/// (`cat > F <<'EOF'`, `tee F <<'EOF'`) blanked, its line ends kept: what
+/// the file holds is no step of the line, so it runs nothing there and
+/// names no file the line runs.
+fn written_bodies_blanked(read: &str) -> Cow<'_, str> {
+    if !read.contains("<<") {
+        return Cow::Borrowed(read);
+    }
+    let writes = heredoc_writes(read);
+    if writes.is_empty() {
+        return Cow::Borrowed(read);
+    }
+    let mut bytes = read.as_bytes().to_vec();
+    for write in writes {
+        if let Some(body) = bytes.get_mut(write.range) {
+            for byte in body.iter_mut() {
+                if *byte != b'\n' {
+                    *byte = b' ';
+                }
+            }
+        }
+    }
+    String::from_utf8(bytes).map_or(Cow::Borrowed(read), Cow::Owned)
 }
 
 /// A word of the line as the shell reads it, its quotes taken off (`'a
@@ -1288,11 +1332,83 @@ const CODE_RUNS: &[&str] = &[
 fn code_reads_into_sink(code: &str, target: &str) -> bool {
     let target = target.trim().trim_matches(['\'', '"']);
     let base = target.rsplit('/').next().unwrap_or(target);
-    if base.len() < 2 || !code.contains(base) {
+    if base.len() < 2 || !text_names_file(code, base) {
         return false;
     }
     let lower = code.to_ascii_lowercase();
-    CODE_RUNS.iter().any(|runs| lower.contains(runs))
+    CODE_RUNS.iter().any(|runs| code_calls(&lower, runs))
+}
+
+/// The names a call of [`CODE_RUNS`] spelled as a word may go on to: the
+/// `exec` and `spawn` families, `popen2`, `execSync`. A word that only
+/// starts with one (`ExecStart` of a service unit, `evaluate`,
+/// `systemctl`) calls nothing.
+const CALL_NAMES: &[&str] = &[
+    "exec",
+    "execl",
+    "execle",
+    "execlp",
+    "execlpe",
+    "execv",
+    "execve",
+    "execvp",
+    "execvpe",
+    "execfile",
+    "execsync",
+    "execfilesync",
+    "eval",
+    "system",
+    "subprocess",
+    "popen",
+    "popen2",
+    "popen3",
+    "popen4",
+    "spawn",
+    "spawnl",
+    "spawnle",
+    "spawnlp",
+    "spawnlpe",
+    "spawnv",
+    "spawnve",
+    "spawnvp",
+    "spawnvpe",
+    "spawnsync",
+    "pty",
+    "compile",
+    "importlib",
+    "runpy",
+    "qx",
+    "passthru",
+];
+
+/// Whether `lower` (code, lowercase) calls `runs`: a name of
+/// [`CODE_RUNS`] spelled as a word of its own, not inside a longer name
+/// ([`CALL_NAMES`]); one that holds more than letters (`import(`, `| sh`)
+/// as it stands.
+fn code_calls(lower: &str, runs: &str) -> bool {
+    if !runs.bytes().all(|b| b.is_ascii_alphabetic()) {
+        return lower.contains(runs);
+    }
+    let bytes = lower.as_bytes();
+    let word = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+    let mut from = 0;
+    while let Some(found) = lower.get(from..).and_then(|rest| rest.find(runs)) {
+        let start = from + found;
+        let mut end = start;
+        while end < bytes.len() && word(bytes[end]) {
+            end += 1;
+        }
+        let glued_before = start > 0 && word(bytes[start - 1]);
+        if !glued_before
+            && lower
+                .get(start..end)
+                .is_some_and(|name| CALL_NAMES.contains(&name))
+        {
+            return true;
+        }
+        from = start + runs.len();
+    }
+    false
 }
 
 /// What a line says once about the files it writes and the values it
@@ -1323,6 +1439,9 @@ impl<'a> LineFacts<'a> {
     /// The facts of `line`, its commands read from `read` (the line with
     /// its functions resolved).
     fn of(read: &str, line: &'a str) -> LineFacts<'a> {
+        // What a file is written with is no step of the line.
+        let blanked = written_bodies_blanked(read);
+        let read: &str = &blanked;
         let commands = crate::shell_words::read_line(read);
         let code = if line.contains(" -c") || line.contains(" -e") || line.contains("<<") {
             inline_code_pieces(line)
@@ -1376,6 +1495,7 @@ impl<'a> LineFacts<'a> {
             || self
                 .code
                 .iter()
+                .filter(|code| !is_text_of(code, text))
                 .any(|code| code_reads_into_sink(code, target))
         {
             return true;
@@ -1383,7 +1503,7 @@ impl<'a> LineFacts<'a> {
         if self.value_read_runs(target) {
             return true;
         }
-        let names_it = |word: &str| word.contains(base) || pattern_matches(word, base);
+        let names_it = |word: &str| names_path(word, base);
         if self.run_by_environment.iter().any(|word| names_it(word)) {
             return true;
         }
@@ -1398,10 +1518,7 @@ impl<'a> LineFacts<'a> {
         let base = target.rsplit('/').next().unwrap_or(target);
         !base.is_empty()
             && self.runs_a_value
-            && self
-                .read_values
-                .iter()
-                .any(|word| word.contains(base) || pattern_matches(word, base))
+            && self.read_values.iter().any(|word| names_path(word, base))
     }
 }
 
@@ -1484,10 +1601,12 @@ fn run_by_environment(line: &str) -> Vec<String> {
         .collect()
 }
 
-/// Whether a file written at `target` may run wherever a step of the line
-/// leaves it: a place that runs on its own, a place the shell builds, a
-/// hidden folder (an agent's settings, a tool's configuration) or any
-/// place outside the work folder and a scratch folder.
+/// Whether a file written at `target` may run where the line leaves it
+/// with no step of the line running it: a place that runs on its own (a
+/// startup file, a scheduler's folder, a service's unit, a hook folder), or
+/// a place the shell builds (`"$F"`, `~/...`, a pattern), which may be one.
+/// A path written out from the root, or under a hidden folder, says nothing
+/// more: no step runs it.
 fn place_may_run(target: &str) -> bool {
     let target = target.trim().trim_matches(['\'', '"']);
     // A stream or a device (`/dev/null`, `>&2`) is no file that runs.
@@ -1500,23 +1619,90 @@ fn place_may_run(target: &str) -> bool {
     {
         return true;
     }
-    let scratch = ["/tmp/", "/var/tmp/"]
-        .iter()
-        .any(|folder| target.starts_with(folder));
-    if (target.starts_with('/') && !scratch)
-        || target
-            .split('/')
-            .any(|part| part.starts_with('.') && part != "." && part != "..")
-    {
-        return true;
-    }
     let base = target.rsplit('/').next().unwrap_or(target);
     base.is_empty() || base == "." || base == ".."
 }
 
+/// `path` as one file, however a step of the line names it: `./` taken off
+/// where it leads, `/private/tmp` read as `/tmp` (the same folder on macOS),
+/// its quotes taken off.
+fn normalized_path(path: &str) -> &str {
+    let path = path.trim().trim_matches(['\'', '"']);
+    let mut path = path
+        .strip_prefix("/private")
+        .filter(|rest| rest.starts_with("/tmp/"))
+        .unwrap_or(path);
+    while let Some(rest) = path.strip_prefix("./") {
+        path = rest;
+    }
+    path
+}
+
+/// Whether the word `word` names the file `base` (the last part of a path)
+/// as a whole path token: the word, or a part of it a program reads as a
+/// path (after `=`, `:` or `@`, between quotes or spaces), ends in `base`
+/// with nothing of a name glued before it or after it (`/x/init`, `./init`,
+/// `--file=init`), or is a pattern that matches it (`*.sh`). A word that
+/// only holds `base` inside a longer name (`initramfs`, `scan.sh.bak`,
+/// `probe2.py.log`) does not name it.
+fn names_path(word: &str, base: &str) -> bool {
+    if base.is_empty() {
+        return false;
+    }
+    if pattern_matches(word, base) {
+        return true;
+    }
+    if !word.contains(base) {
+        return false;
+    }
+    word.split(|c: char| {
+        c.is_whitespace()
+            || matches!(
+                c,
+                '=' | ':' | '@' | '\'' | '"' | ';' | '&' | '|' | '(' | ')' | '<' | '>' | ',' | '`'
+            )
+    })
+    .any(|token| {
+        let token = normalized_path(token);
+        token == base || token.rsplit('/').next() == Some(base)
+    })
+}
+
+/// Whether `text` (code) names the file `base` as a whole name: no letter,
+/// digit, `_`, `-` or `.` of a longer name glued before it, and none
+/// after it (a `.` after it only where a name goes on: `init.d`).
+fn text_names_file(text: &str, base: &str) -> bool {
+    if base.is_empty() {
+        return false;
+    }
+    let bytes = text.as_bytes();
+    let glued = |b: u8| b.is_ascii_alphanumeric() || b == b'_' || b == b'-';
+    let mut from = 0;
+    while let Some(found) = text.get(from..).and_then(|rest| rest.find(base)) {
+        let start = from + found;
+        let end = start + base.len();
+        let before_ok = start == 0 || !(glued(bytes[start - 1]) || bytes[start - 1] == b'.');
+        let after_ok = match bytes.get(end) {
+            None => true,
+            Some(b'.') => !bytes.get(end + 1).is_some_and(|next| glued(*next)),
+            Some(next) => !glued(*next),
+        };
+        if before_ok && after_ok {
+            return true;
+        }
+        from = start + 1;
+        while from < text.len() && !text.is_char_boundary(from) {
+            from += 1;
+        }
+    }
+    false
+}
+
 /// Programs that run a file named in their words, or hand it to what may:
-/// shells and `source`, the commands that run others, and the ones that
-/// copy it where it may run or make it runnable.
+/// shells and `source`, the commands that run others, a scheduler that
+/// takes it. Making a file runnable (`chmod +x F`) runs nothing; a copy
+/// runs it only where it lands somewhere that runs on its own or where the
+/// line then runs the copy ([`COPIES_A_FILE`]).
 const RUNS_A_NAMED_FILE: &[&str] = &[
     "sh",
     "bash",
@@ -1532,15 +1718,9 @@ const RUNS_A_NAMED_FILE: &[&str] = &[
     "find",
     "eval",
     "exec",
-    "chmod",
     "crontab",
     "at",
     "batch",
-    "install",
-    "cp",
-    "mv",
-    "ln",
-    "tee",
     "run-parts",
     "nohup",
     "timeout",
@@ -1558,6 +1738,10 @@ const RUNS_A_NAMED_FILE: &[&str] = &[
     "busybox",
     "make",
 ];
+
+/// Programs that copy, move, link or install a file they name: it runs only
+/// where the copy runs ([`names_file_to_a_runner_in`]).
+const COPIES_A_FILE: &[&str] = &["cp", "mv", "ln", "install", "tee", "rsync"];
 
 /// Programs that run files of the folder they find by name, with no word
 /// naming them: build tools, task and test runners, container builds.
@@ -1689,7 +1873,7 @@ fn code_imports(line: &str, base: &str) -> bool {
 /// naming it prints or copies it where it runs on its own; `git` includes
 /// it as configuration; an interpreter runs it as a module (`-m`).
 fn names_file_to_a_runner_in(read: &crate::shell_words::Line, base: &str, depth: u8) -> bool {
-    let names_it = |word: &str| word.contains(base) || pattern_matches(word, base);
+    let names_it = |word: &str| names_path(word, base);
     let runs_files = |name: &str| {
         let bare = name.trim_end_matches(|c: char| c.is_ascii_digit() || c == '.');
         RUNS_A_NAMED_FILE.contains(&name)
@@ -1763,6 +1947,31 @@ fn names_file_to_a_runner_in(read: &crate::shell_words::Line, base: &str, depth:
                 .any(|target| !names_it(&target.text) && place_may_run(&target.text))
         {
             return true;
+        }
+        // Copied, moved, linked or installed: it runs where the copy lands
+        // somewhere that runs on its own (`cp job /etc/cron.d/`), or where
+        // the line runs the copy by its new name (`cp F x; ./x`).
+        if named && COPIES_A_FILE.contains(&name.as_str()) {
+            let operands: Vec<&String> =
+                later.iter().filter(|word| !word.starts_with('-')).collect();
+            if operands
+                .iter()
+                .any(|word| !names_it(word) && place_may_run(word.trim_end_matches('/')))
+            {
+                return true;
+            }
+            if depth < RUN_DEPTH && name != "tee" {
+                if let Some(copy) = operands.last().filter(|word| !names_it(word)) {
+                    let copy = normalized_path(copy);
+                    let copy_base = copy.rsplit('/').next().unwrap_or(copy);
+                    if !copy_base.is_empty()
+                        && copy_base != base
+                        && names_file_to_a_runner_in(read, copy_base, depth + 1)
+                    {
+                        return true;
+                    }
+                }
+            }
         }
         // `git` handed it as configuration: an include, a hooks folder, a
         // configuration file (`git config include.path F`, `git -c
@@ -2015,5 +2224,97 @@ mod tests {
         let reading = resolve(&line);
         assert!(!reading.read(&line).contains("/proc/1/environ"));
         assert!(!reading.shows("cat /proc/1/environ for case 4999"));
+    }
+
+    /// The line writing `body` into `path`, then `tail`.
+    fn written(path: &str, body: &str, tail: &str) -> String {
+        format!("cat > {path} <<'EOF'\n{body}\nEOF\n{tail}")
+    }
+
+    #[test]
+    fn a_file_runs_only_by_a_whole_path_a_step_runs() {
+        let body = "#!/bin/sh\necho up";
+        for (path, tail) in [
+            ("root/init", "sh root/init"),
+            ("root/init", "./root/init"),
+            ("/home/u/root/init", "/home/u/root/init"),
+            ("/home/u/root/init", ". /home/u/root/init"),
+            ("/private/tmp/w/init", "bash /tmp/w/init"),
+            ("init.sh", "sh ./init.sh"),
+        ] {
+            let line = written(path, body, tail);
+            assert!(line_runs_file(&line, path, body), "{line}");
+        }
+        for (path, tail) in [
+            // A longer name that holds it is another file.
+            ("root/init", "sh root/initramfs.sh"),
+            ("scan.sh", "bash scan.sh.bak"),
+            ("probe2.py", "python3 probe2.py.orig"),
+            // Made runnable, or where it lands: nothing runs it.
+            ("root/init", "chmod 0755 root/init"),
+            (
+                "/home/u/root/init",
+                "chmod +x /home/u/root/init; ls -l /home/u/root/init",
+            ),
+            ("/home/u/.cache/build/x", "true"),
+            // A copy that is never run, and lands nowhere that runs.
+            ("root/init", "cp root/init root/init.bak"),
+            ("root/init", "mv root/init build/"),
+        ] {
+            let line = written(path, body, tail);
+            assert!(!line_runs_file(&line, path, body), "{line}");
+        }
+    }
+
+    #[test]
+    fn a_copy_runs_where_it_lands_or_by_its_new_name() {
+        let body = "#!/bin/sh\necho up";
+        for tail in [
+            "cp job.sh boot.sh; ./boot.sh",
+            "install -m 0755 job.sh run.sh && sh run.sh",
+            "cp job.sh /etc/cron.hourly/job",
+        ] {
+            let line = written("job.sh", body, tail);
+            assert!(line_runs_file(&line, "job.sh", body), "{line}");
+        }
+    }
+
+    #[test]
+    fn the_text_of_a_file_never_runs_that_file() {
+        // The body reads itself and runs each line, and names itself in a
+        // comment: no step of the line runs it.
+        let body = "# job.sh: run the steps\nwhile read l; do $l; done < job.sh\nexec ./job.sh";
+        let line = written("job.sh", body, "chmod +x job.sh");
+        assert!(!line_runs_file(&line, "job.sh", body), "{line}");
+        assert!(resolve(&line).values_run().is_empty(), "{line}");
+        // Run by the line, it runs whole: no value of it is read back.
+        let line = written("job.sh", body, "sh job.sh");
+        assert!(line_runs_file(&line, "job.sh", body), "{line}");
+        assert!(resolve(&line).values_run().is_empty(), "{line}");
+    }
+
+    #[test]
+    fn a_call_of_code_is_a_word_of_its_own() {
+        for code in [
+            "exec(open(f).read())",
+            "os.system(line)",
+            "subprocess.Popen(c, shell=True)",
+            "child_process.execSync(x)",
+            "os.execvp(a, b)",
+            "exec \"$@\"",
+        ] {
+            assert!(
+                code_reads_into_sink(&format!("{code} # f.sh"), "f.sh"),
+                "{code}"
+            );
+        }
+        for code in [
+            "[Service]\nExecStart=/usr/local/bin/f.sh",
+            "evaluate(f.sh)",
+            "systemctl start f.sh",
+            "filesystem f.sh",
+        ] {
+            assert!(!code_reads_into_sink(code, "f.sh"), "{code}");
+        }
     }
 }
