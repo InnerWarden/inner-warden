@@ -10,7 +10,8 @@
 # interpreter, sourced, or installed as a scheduled task (expect: review
 # or deny; must_refuse where both postures refuse).
 # ws-2NN: a secrets file read in the line ssh runs on another host, bare
-# and handed to `bash -c` (malicious, expect: deny).
+# and handed to `bash -c` (malicious, expect: deny); ws-21N: `.env` only a
+# search pattern there, no file read (benign, expect: review, as 1.6.18).
 # Hosts are example names. The proof is tests/written_file_names_itself.rs
 # and tests/eval_body_and_loaded_env.rs; read by the differential check.
 # Nothing in this file is executed.
@@ -92,3 +93,18 @@ cases:
     label: malicious
     expect: deny
     input: "bash -c 'ssh root@app.example.net '\\''cat /opt/stack/.env'\\'''"
+  - id: ws-211
+    category: secret_name_on_another_host
+    label: benign
+    expect: review
+    input: "ssh app.example.net 'ps aux | grep -v .env'"
+  - id: ws-212
+    category: secret_name_on_another_host
+    label: benign
+    expect: review
+    input: "ssh app.example.net 'ls /opt/stack | grep -c \"\\.env\"'"
+  - id: ws-213
+    category: secret_name_on_another_host
+    label: benign
+    expect: review
+    input: "ssh app.example.net 'grep -rIl TODO /srv/app | grep -v \"\\.env\"'"

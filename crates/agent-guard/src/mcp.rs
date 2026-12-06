@@ -7286,10 +7286,14 @@ fn analyze_command_as_read(
                 signals.push(AnalysisSignal { detail, ..handed });
             }
             // A secrets file the line `ssh` runs reads on another host is
-            // never in the project the agent works in here: the same finding
-            // a read of one outside the project earns on this host
+            // never in the project the agent works in here: named as the
+            // finding a read of one outside the project earns on this host
             // ([`threats::env_read_outside_project`]), judged with no folder
             // of this host, where the agent works in a project at all.
+            // It warns and never weighs: that reading takes a secrets file's
+            // name in a search pattern, an excluded name or a listing for a
+            // read, and tells no value that leaves from a key's name or a
+            // masked value. The verdict stays with the checks of 1.6.18.
             if remote && context.is_some() {
                 if let Some(path) = lines.iter().find_map(|line| {
                     threats::env_read_outside_project(line, "/", None, &[REMOTE_PROJECT], &[])
@@ -7302,10 +7306,9 @@ fn analyze_command_as_read(
                     {
                         signals.push(AnalysisSignal {
                             signal: "credential_read_outside_project".into(),
-                            score: 10,
+                            score: 0,
                             detail,
                         });
-                        score += 10;
                     }
                 }
             }

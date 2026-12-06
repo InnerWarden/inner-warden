@@ -33,9 +33,10 @@ What changes for you:
   a program or prints what it was handed still is. A client handed only
   what the line set to written text (`H="x-api-key: k"; curl -H "$H"`)
   sends nothing of the file. One read of a secret is charged once. A
-  secrets file read in the line `ssh` runs on another host is never in the
-  project the agent works in: it is a read outside the project, refused in
-  both postures, the line bare or handed to `bash -c`.
+  secrets file named in the line `ssh` runs on another host is named as a
+  read outside the project, as a warning that never weighs: that reading
+  takes `.env` in a search pattern for a read and tells no value that
+  leaves from a key's name, so the verdict stays the one 1.6.18 gave.
 - The strings of code that opens and runs nothing, and text a line only
   writes to a file, are data: a list of example paths a script only
   counts reads no other process's environment, and a URL in such text is

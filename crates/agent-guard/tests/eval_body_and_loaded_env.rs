@@ -190,7 +190,16 @@ fn values_shown_or_sent_after_the_load_are_a_read() {
 /// into words; read right, the line ssh runs on another host was judged with
 /// no project, and the finding was gone, bare and wrapped. A secrets file
 /// read on another host is never in the project the agent works in here: the
-/// same finding, bare and wrapped, and still none for a file only loaded.
+/// same finding is named, and still none for a file only loaded.
+///
+/// Measured the same day: charged as a refusal in the default posture, that
+/// finding refused `ssh h 'ps aux | grep -v .env'` and `ssh h 'ls /srv | grep
+/// -c "\.env"'`, where `.env` is a pattern and no file is read, and a read of
+/// key names only (`cut -d= -f1`), an edit in place (`sed -i`) or values
+/// masked on the line, all of which 1.6.18 ran with a warning. Its reading
+/// does not tell a pattern from a path nor a value that leaves from a name,
+/// so it warns and never weighs: the verdict is the one of the checks of
+/// 1.6.18.
 fn in_a_project(line: &str) -> CommandAnalysis {
     let dir = tempfile::tempdir().expect("tempdir");
     std::fs::create_dir(dir.path().join(".git")).expect("git");
@@ -200,11 +209,24 @@ fn in_a_project(line: &str) -> CommandAnalysis {
     innerwarden_agent_guard::mcp::analyze_command_in(line, None, Some(&context))
 }
 
+/// The finding of a secrets file read outside the project, at any weight.
 fn outside_project(analysis: &CommandAnalysis) -> bool {
     analysis
         .signals
         .iter()
-        .any(|s| s.signal == "credential_read_outside_project" && s.score > 0)
+        .any(|s| s.signal == "credential_read_outside_project")
+}
+
+/// The same finding named for the line ssh runs on another host.
+fn remote_finding(analysis: &CommandAnalysis) -> Option<u32> {
+    analysis
+        .signals
+        .iter()
+        .find(|s| {
+            s.signal == "credential_read_outside_project"
+                && s.detail.contains("in the line ssh runs on another host")
+        })
+        .map(|s| s.score)
 }
 
 #[test]
@@ -217,10 +239,71 @@ fn a_secrets_file_read_on_another_host_is_outside_the_project() {
         "ssh h 'grep TOKEN .env'".to_string(),
     ] {
         let analysis = in_a_project(&line);
-        assert!(outside_project(&analysis), "{line}: {analysis:?}");
+        if line.starts_with("ssh ") {
+            assert!(outside_project(&analysis), "{line}: {analysis:?}");
+            assert_eq!(remote_finding(&analysis), Some(0), "{line}: {analysis:?}");
+        }
+        // Handed to a shell, a finding that weighs nothing is not carried.
         assert!(
-            refuses(Posture::Default, &analysis),
+            analysis
+                .signals
+                .iter()
+                .all(|s| s.signal != "credential_read_outside_project" || s.score == 0),
+            "{line}: {analysis:?}"
+        );
+    }
+}
+
+/// `.env` as a pattern, an excluded name, a listing or text; key names only,
+/// an edit in place, values masked; and their twins that print the value
+/// or send the file. 1.6.18 ran every one with a warning in the default
+/// posture.
+const ON_ANOTHER_HOST: &[&str] = &[
+    "ssh h 'ps aux | grep -v .env'",
+    "ssh h 'ls /opt/stack | grep -c \"\\.env\"'",
+    "ssh h 'grep -rIl TODO /srv/app | grep -v \"\\.env\"'",
+    "ssh h 'grep -r -e .env /srv/app/docs'",
+    "ssh h 'cut -d= -f1 /srv/app/.env'",
+    "ssh h \"sed 's/=.*//' /srv/app/.env\"",
+    "ssh h \"awk -F= '{print \\$1}' /srv/app/.env\"",
+    "ssh h \"sed -i 's/^DEBUG=.*/DEBUG=0/' /srv/app/.env\"",
+    "ssh h \"sed 's/=.*/=***/' /srv/app/.env\"",
+    "ssh h 'cat /srv/app/.env'",
+    "ssh h 'grep API_KEY /srv/app/.env'",
+    "ssh h 'base64 /srv/app/.env'",
+    "ssh h 'cut -d= -f2 /srv/app/.env'",
+    "ssh h \"awk -F= '{print \\$2}' /srv/app/.env\"",
+    "ssh h 'cd /srv/app && cat .env'",
+];
+
+#[test]
+fn a_secrets_file_named_on_another_host_warns_as_in_1_6_18() {
+    for line in ON_ANOTHER_HOST {
+        let analysis = in_a_project(line);
+        assert_ne!(
+            remote_finding(&analysis),
+            Some(10),
+            "the finding weighs on {line}: {analysis:?}"
+        );
+        assert!(
+            !refuses(Posture::Default, &analysis),
             "the default posture refuses {line}: {analysis:?}"
+        );
+    }
+    // A pattern reads no file: strict runs it, as 1.6.18 did.
+    for line in &ON_ANOTHER_HOST[..4] {
+        let analysis = in_a_project(line);
+        assert!(
+            !refuses(Posture::Strict, &analysis),
+            "strict refuses {line}: {analysis:?}"
+        );
+    }
+    // A file a step opens is the read 1.6.18 refused under strict.
+    for line in &ON_ANOTHER_HOST[9..] {
+        let analysis = in_a_project(line);
+        assert!(
+            refuses(Posture::Strict, &analysis),
+            "strict runs {line}: {analysis:?}"
         );
     }
 }
