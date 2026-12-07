@@ -119,8 +119,10 @@ jobs:
       - name: Resolve the two newest cuts
         id: cuts
         shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
-          tags=$(curl -fsSL "https://api.github.com/repos/InnerWarden/innerwarden-releases/releases?per_page=50" | grep -oE '"tag_name": *"guard-v[0-9.]+"' | grep -oE 'guard-v[0-9.]+' | sort -V)
+          tags=$(curl -fsSL -H "Authorization: Bearer $GH_TOKEN" "https://api.github.com/repos/InnerWarden/innerwarden-releases/releases?per_page=50" | grep -oE '"tag_name": *"guard-v[0-9.]+"' | grep -oE 'guard-v[0-9.]+' | sort -V)
           latest=$(echo "$tags" | tail -1); previous=$(echo "$tags" | tail -2 | head -1)
           echo "latest=$latest" >> "$GITHUB_OUTPUT"; echo "previous=$previous" >> "$GITHUB_OUTPUT"
           echo "previous=$previous latest=$latest"
