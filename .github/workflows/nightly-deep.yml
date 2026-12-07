@@ -229,7 +229,12 @@ jobs:
   # been idle for 10 minutes after the last slice. The lock of
   # scripts/mutants-env.sh keeps one mutation run per machine: a run started
   # before a pull request with MUTANTS_HOST on that machine waits for the
-  # slice that is running.
+  # slice that is running. The machine's daily unattended upgrade must not
+  # restart the runner's service: on 2026-12-07 a libicu upgrade made
+  # needrestart do it at 06:21, and the slice running then ended with "The
+  # runner has received a shutdown signal" and no report. The machine keeps
+  # needrestart off that service (/etc/needrestart/conf.d/, override_rc
+  # `^actions\.runner\.` set to 0); the next boot picks up the new libraries.
   #
   # MEMORY CAP. On 2026-11-09 (run 42585938875) thirteen of the forty
   # shards died with "The runner has received a shutdown signal" and
