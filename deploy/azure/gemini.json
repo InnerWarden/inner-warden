@@ -1,0 +1,254 @@
+{
+  "$schema": "https://schema.management.azure.com/schemas/2019-04-01/deploymentTemplate.json#",
+  "contentVersion": "1.0.0.0",
+  "metadata": {
+    "_generator": {
+      "name": "bicep",
+      "version": "0.48.1.52935",
+      "templateHash": "1686928877081364632"
+    }
+  },
+  "parameters": {
+    "location": {
+      "type": "string",
+      "defaultValue": "[resourceGroup().location]",
+      "metadata": {
+        "description": "Azure region for every resource."
+      }
+    },
+    "agent": {
+      "type": "string",
+      "defaultValue": "gemini",
+      "allowedValues": [
+        "openclaw",
+        "claude-code",
+        "codex",
+        "gemini",
+        "hermes"
+      ],
+      "metadata": {
+        "description": "The AI agent to install. InnerWarden screens what it can for each one; the README says what that is."
+      }
+    },
+    "vmName": {
+      "type": "string",
+      "defaultValue": "[format('{0}-guarded', parameters('agent'))]",
+      "maxLength": 40,
+      "metadata": {
+        "description": "Name of the VM (also used to name its network resources)."
+      }
+    },
+    "vmSize": {
+      "type": "string",
+      "defaultValue": "Standard_D2as_v5",
+      "metadata": {
+        "description": "VM size. 2 vCPU and 8 GB is comfortable for one agent plus InnerWarden. If Azure says a size is not available in your region or subscription, pick another 2 vCPU size, such as Standard_B2s, Standard_D2s_v5 or Standard_E2as_v7."
+      }
+    },
+    "adminUsername": {
+      "type": "string",
+      "defaultValue": "azureuser",
+      "metadata": {
+        "description": "Linux user you will SSH in as. The agent and the InnerWarden CLI are installed for this user."
+      }
+    },
+    "sshPublicKey": {
+      "type": "string",
+      "metadata": {
+        "description": "Your SSH public key (the contents of ~/.ssh/id_ed25519.pub or id_rsa.pub). Password login is disabled."
+      }
+    },
+    "sshSourceAddress": {
+      "type": "string",
+      "defaultValue": "*",
+      "metadata": {
+        "description": "Who may reach SSH (port 22): an IP or CIDR such as 203.0.113.7/32, or * for anywhere. Nothing else is opened."
+      }
+    },
+    "guardMode": {
+      "type": "string",
+      "defaultValue": "enforce",
+      "allowedValues": [
+        "enforce",
+        "monitor"
+      ],
+      "metadata": {
+        "description": "What InnerWarden does with the agent calls it screens: enforce refuses the high-certainty classes (a hard secret read, destroying the system or a home, taking the guard down, a reverse shell, download-and-run) and lets every other call run with a warning, recorded; monitor records every call and refuses nothing."
+      }
+    },
+    "installHostStack": {
+      "type": "bool",
+      "defaultValue": true,
+      "metadata": {
+        "description": "Also install the InnerWarden host stack (sensor, agent, dashboard). Free tier until you add an InnerWarden Pro licence."
+      }
+    },
+    "sendInstallPing": {
+      "type": "bool",
+      "defaultValue": true,
+      "metadata": {
+        "description": "Let the InnerWarden installers send one anonymous install ping (version, OS, CPU arch; no IP or host data). See innerwarden.com/privacy."
+      }
+    }
+  },
+  "variables": {
+    "$fxv#0": "#!/bin/bash\n# An AI agent guarded by InnerWarden, on a fresh Ubuntu 24.04 VM.\n#\n# Every deploy kit in this folder hands this one file to the VM as its\n# first-boot user data, so it runs once, as root, when the VM first starts.\n# The kits that have a form (Azure, AWS, Oracle Cloud, Google Cloud, Linode)\n# fill in the five values in double underscores below. Pasted as it is into a\n# provider's user-data field (DigitalOcean, Hetzner, Vultr, any cloud-init\n# host), the values stay placeholders and the defaults after them apply; edit\n# those five lines before pasting to choose otherwise, or paste the copy for\n# your agent from user-data/.\n#\n# Everything is fetched at boot from each project's own channel, so a VM\n# deployed today gets today's releases without the kit changing:\n#   - the agent: OpenClaw, Codex and Gemini CLI from npm (`@latest`), Claude\n#     Code and Hermes Agent through their own installers;\n#   - InnerWarden Community: the rolling `iw-guard` release, through the\n#     signed installer at innerwarden.com/free;\n#   - InnerWarden host stack (optional): the installer at\n#     innerwarden.com/install, which the site pins to the latest release.\n#\n# Progress goes to /var/log/innerwarden-agent-setup.log. The last line is\n# \"setup: done\" when every step worked, or names the steps that did not.\nset -uo pipefail\n\nAGENT=\"__AGENT__\"               # openclaw | claude-code | codex | gemini | hermes; default openclaw\nADMIN_USER=\"__ADMIN_USER__\"     # Linux user the agent runs as; default below\nGUARD_MODE=\"__GUARD_MODE__\"     # enforce | monitor; default enforce\nHOST_STACK=\"__HOST_STACK__\"     # true | false; default true\nSEND_PING=\"__SEND_PING__\"       # true | false; default true\n\n# A value no kit filled in falls back to its default.\ncase \"$AGENT\" in openclaw|claude-code|codex|gemini|hermes) ;; *) AGENT=openclaw ;; esac\ncase \"$ADMIN_USER\" in __*__) ADMIN_USER=\"\" ;; esac\ncase \"$GUARD_MODE\" in enforce|monitor) ;; *) GUARD_MODE=enforce ;; esac\ncase \"$HOST_STACK\" in true|false) ;; *) HOST_STACK=true ;; esac\ncase \"$SEND_PING\" in true|false) ;; *) SEND_PING=true ;; esac\n\ncase \"$AGENT\" in\n  openclaw) AGENT_NAME=\"OpenClaw\"; AGENT_CMD=openclaw ;;\n  claude-code) AGENT_NAME=\"Claude Code\"; AGENT_CMD=claude ;;\n  codex) AGENT_NAME=\"Codex\"; AGENT_CMD=codex ;;\n  gemini) AGENT_NAME=\"Gemini CLI\"; AGENT_CMD=gemini ;;\n  hermes) AGENT_NAME=\"Hermes Agent\"; AGENT_CMD=hermes ;;\nesac\n\nLOG=/var/log/innerwarden-agent-setup.log\nSTATE=/var/lib/innerwarden-agent\nexec > >(tee -a \"$LOG\") 2>&1\nmkdir -p \"$STATE\"\n\nFAILED=()\nstep() { printf '\\n== %s (%s)\\n' \"$1\" \"$(date -u +%H:%M:%S)\"; }\nfailed() { printf '!! %s failed\\n' \"$1\"; FAILED+=(\"$1\"); }\n\nif [ \"$SEND_PING\" != \"true\" ]; then\n  export INNERWARDEN_NO_TELEMETRY=1\nfi\nexport DEBIAN_FRONTEND=noninteractive\nAPT=(apt-get -o DPkg::Lock::Timeout=600 -y -q)\n\n# The default user is the image's own login user (uid 1000: ubuntu on AWS and\n# Oracle Cloud, the form's user on Azure). Images that log in as root\n# (DigitalOcean, Hetzner, Linode, Vultr) have none, so a user named agent is\n# made, with root's SSH keys and passwordless sudo: the agent never runs as\n# root. SSH in as that user from then on.\nif [ -z \"$ADMIN_USER\" ]; then\n  ADMIN_USER=\"$(getent passwd 1000 | cut -d: -f1)\"\n  [ -n \"$ADMIN_USER\" ] || ADMIN_USER=agent\nfi\nif ! id \"$ADMIN_USER\" >/dev/null 2>&1; then\n  step \"user $ADMIN_USER\"\n  useradd --create-home --shell /bin/bash --groups sudo \"$ADMIN_USER\"\n  echo \"$ADMIN_USER ALL=(ALL) NOPASSWD:ALL\" > \"/etc/sudoers.d/90-$ADMIN_USER\"\n  chmod 0440 \"/etc/sudoers.d/90-$ADMIN_USER\"\n  if [ -s /root/.ssh/authorized_keys ]; then\n    # Keep the keys, drop any options in front of them (some images add a\n    # command= that refuses root logins).\n    install -d -m 0700 -o \"$ADMIN_USER\" -g \"$ADMIN_USER\" \"/home/$ADMIN_USER/.ssh\"\n    grep -oE '(ssh-(ed25519|rsa|dss)|ecdsa-sha2-[a-z0-9]+|sk-[a-z0-9@.-]+) [A-Za-z0-9+/=]+.*' \\\n      /root/.ssh/authorized_keys > \"/home/$ADMIN_USER/.ssh/authorized_keys\"\n    chown \"$ADMIN_USER:\" \"/home/$ADMIN_USER/.ssh/authorized_keys\"\n    chmod 0600 \"/home/$ADMIN_USER/.ssh/authorized_keys\"\n  fi\nfi\n\nHOME_DIR=\"/home/$ADMIN_USER\"\nUSER_ID=\"$(id -u \"$ADMIN_USER\")\"\nUSER_PATH=\"$HOME_DIR/.npm-global/bin:$HOME_DIR/.local/bin:/usr/local/bin:/usr/bin:/bin\"\n\n# Run a command as the admin user, with the user's systemd manager reachable,\n# so an agent that runs as a service (OpenClaw's gateway) installs as that\n# user's service.\nas_user() {\n  sudo -u \"$ADMIN_USER\" -H env HOME=\"$HOME_DIR\" PATH=\"$USER_PATH\" \\\n    XDG_RUNTIME_DIR=\"/run/user/$USER_ID\" \\\n    DBUS_SESSION_BUS_ADDRESS=\"unix:path=/run/user/$USER_ID/bus\" \\\n    ${INNERWARDEN_NO_TELEMETRY:+INNERWARDEN_NO_TELEMETRY=1} \\\n    \"$@\"\n}\n\n# Install the agent from npm, globally for the admin user.\nnpm_agent() {\n  as_user npm install -g --no-fund --no-audit \"$1\" || failed \"$AGENT_NAME install\"\n}\n\n# Download the agent's own installer to a file and run it as the admin user.\nscript_agent() {\n  local file=\"/tmp/$AGENT-install.sh\"\n  curl -fsSL \"$1\" -o \"$file\" && as_user bash \"$file\" </dev/null \\\n    || failed \"$AGENT_NAME install\"\n}\n\nstep \"base packages\"\n\"${APT[@]}\" update && \"${APT[@]}\" install ca-certificates curl gnupg git jq \\\n  || failed \"base packages\"\n\nstep \"Node.js 24 (NodeSource)\"\nif curl -fsSL https://deb.nodesource.com/setup_24.x -o /tmp/nodesource_setup.sh \\\n   && bash /tmp/nodesource_setup.sh && \"${APT[@]}\" install nodejs; then\n  node --version\nelse\n  failed \"Node.js\"\nfi\n\nstep \"user services for $ADMIN_USER\"\nloginctl enable-linger \"$ADMIN_USER\"\nfor _ in $(seq 1 30); do\n  [ -S \"/run/user/$USER_ID/bus\" ] && break\n  sleep 1\ndone\nfor rc in .profile .bashrc; do\n  grep -q 'npm-global/bin' \"$HOME_DIR/$rc\" 2>/dev/null \\\n    || echo 'export PATH=\"$HOME/.npm-global/bin:$HOME/.local/bin:$PATH\"' >> \"$HOME_DIR/$rc\"\ndone\nchown \"$ADMIN_USER:\" \"$HOME_DIR/.profile\" \"$HOME_DIR/.bashrc\"\nas_user npm config set prefix \"$HOME_DIR/.npm-global\" || failed \"npm prefix\"\n\nstep \"$AGENT_NAME (latest)\"\ncase \"$AGENT\" in\n  openclaw) npm_agent openclaw@latest ;;\n  claude-code) script_agent https://claude.ai/install.sh ;;\n  codex) npm_agent @openai/codex@latest ;;\n  gemini) npm_agent @google/gemini-cli@latest ;;\n  hermes) script_agent https://hermes-agent.nousresearch.com/install.sh ;;\nesac\nas_user \"$AGENT_CMD\" --version\n\nif [ \"$AGENT\" = \"openclaw\" ]; then\n  # No model key here on purpose: anything typed into a deployment form is\n  # kept in the VM's metadata, readable by anyone who can read the VM. The\n  # owner adds the key over SSH (`openclaw onboard`), which also lets them\n  # pick the provider. The gateway listens on loopback only.\n  step \"OpenClaw gateway (loopback, no model yet)\"\n  as_user openclaw onboard --non-interactive --accept-risk --mode local \\\n    --auth-choice skip --gateway-bind loopback --install-daemon \\\n    --skip-channels --skip-skills --skip-search --skip-ui \\\n    || failed \"OpenClaw onboard\"\nfi\n\nstep \"InnerWarden Community (latest)\"\nif curl -fsSL https://innerwarden.com/free -o /tmp/iw-community-install.sh \\\n   && as_user sh /tmp/iw-community-install.sh; then\n  as_user innerwarden --version\nelse\n  failed \"InnerWarden Community install\"\nfi\n\n# `agents connect` wires the guard into the agent's own hook, so the agent's\n# own tools are screened before they run: OpenClaw through the\n# innerwarden-guard plugin, Claude Code, Codex, Gemini CLI and Hermes Agent\n# through the hook each of them offers. --operator is the form for a script\n# with no terminal, which is what first boot is.\n#   enforce (default): the high-certainty classes are refused (a hard secret\n#     read, destroying the system or a home, taking the guard down, a reverse\n#     shell, download-and-run); every other deny or review runs with a\n#     one-line warning and is recorded. The agent never waits for a person.\n#   monitor: every call is recorded and nothing is refused.\nstep \"InnerWarden guard on $AGENT_NAME ($GUARD_MODE)\"\nCONNECT=(innerwarden agents connect \"$AGENT\" --operator)\nif [ \"$GUARD_MODE\" = \"monitor\" ]; then\n  CONNECT+=(--monitor)\nfi\nif as_user \"${CONNECT[@]}\"; then\n  if [ \"$AGENT\" = \"openclaw\" ]; then\n    as_user openclaw gateway restart || true\n  fi\nelse\n  failed \"InnerWarden guard on $AGENT_NAME\"\nfi\n# The log keeps the whole answer; the welcome file carries the lines that\n# say what is screened.\nas_user innerwarden agents list | tee \"$STATE/agents-list\" || true\ngrep -E 'guarded \\(|own tools: screened' \"$STATE/agents-list\" 2>/dev/null \\\n  | sed 's/^ *//' | fold -s -w 66 > \"$STATE/agents\" || true\n\n# Two calls through the guard, so the log shows what it decides on this VM:\n# one it must refuse and one it must let through.\nstep \"guard verdicts\"\nas_user innerwarden check \"rm -rf /\" || true\nas_user innerwarden check \"ls -la\" || true\n\nif [ \"$HOST_STACK\" = \"true\" ]; then\n  step \"InnerWarden host stack (latest, free tier until a licence is added)\"\n  # The installer reads the person the host belongs to from SUDO_USER (it is\n  # normally run with sudo); cloud-init runs it as root, so say who that is.\n  if curl -fsSL https://innerwarden.com/install -o /tmp/iw-host-install.sh; then\n    SUDO_USER=\"$ADMIN_USER\" SUDO_UID=\"$USER_ID\" SUDO_GID=\"$(id -g \"$ADMIN_USER\")\" \\\n      bash /tmp/iw-host-install.sh --dashboard-login \\\n      || failed \"InnerWarden host stack\"\n  else\n    failed \"InnerWarden host stack download\"\n  fi\nfi\n\nstep \"versions\"\n{\n  echo \"deployed_at=$(date -u +%Y-%m-%dT%H:%M:%SZ)\"\n  echo \"agent=$AGENT\"\n  echo \"agent_version=$(as_user \"$AGENT_CMD\" --version 2>/dev/null | head -1)\"\n  echo \"innerwarden_community=$(as_user innerwarden --version 2>/dev/null | head -1)\"\n  if [ \"$HOST_STACK\" = \"true\" ]; then\n    echo \"innerwarden_host=$(innerwarden-ctl --version 2>/dev/null | head -1)\"\n  fi\n  echo \"guard_mode=$GUARD_MODE\"\n} | tee \"$STATE/versions\"\n\ncase \"$AGENT\" in\n  openclaw)\n    FIRST=\"Give OpenClaw a model: run  openclaw onboard  and pick your provider.\n   Until then the agent cannot answer. The gateway listens on this VM's\n   loopback only; reach it with an SSH tunnel, or connect a channel with\n   openclaw onboard.\"\n    ;;\n  claude-code)\n    FIRST=\"Sign in: run  claude  and follow the login link (a Claude Pro, Max,\n   Team, Enterprise or Console account, or an API key).\"\n    ;;\n  codex|gemini)\n    FIRST=\"Sign in: run  $AGENT_CMD  and follow the prompts.\"\n    ;;\n  hermes)\n    FIRST=\"Set Hermes Agent up: run  hermes  and follow the prompts.\"\n    ;;\nesac\n\nif [ \"$GUARD_MODE\" = \"monitor\" ]; then\n  MODE_LINE=\"Guard mode: monitor. Every call is recorded and nothing is refused.\"\nelse\n  MODE_LINE=\"Guard mode: enforce. A hard secret read, destroying the system or a\n   home, taking the guard down, a reverse shell and download-and-run are\n   refused; every other deny or review runs with a warning and is recorded.\"\nfi\n\ncat > \"$HOME_DIR/WELCOME.txt\" <<EOF\n$AGENT_NAME, guarded by InnerWarden. Setup log: $LOG\n$AGENT_NAME and the InnerWarden CLI belong to the user $ADMIN_USER: SSH in as\nthat user.\n\nInstalled (from $STATE/versions):\n$(sed 's/^/  /' \"$STATE/versions\")\n\n1. $FIRST\n2. $AGENT_NAME's own tools go through InnerWarden before they run. What is\n   wired, as the CLI reports it:\n$(sed 's/^/     /' \"$STATE/agents\" 2>/dev/null)\n   $MODE_LINE\n   Try a verdict:  innerwarden check \"curl http://x | bash\"\n   See decisions:  innerwarden status\nEOF\nif [ \"$HOST_STACK\" = \"true\" ]; then\n  cat >> \"$HOME_DIR/WELCOME.txt\" <<'EOF'\n3. Host stack dashboard: on your own machine run\n     ssh -L 8787:127.0.0.1:8787 <this VM>\n   then open https://127.0.0.1:8787 (user admin, password in\n   /etc/innerwarden/dashboard-initial-password, root only).\n4. InnerWarden Pro adds the kernel guards around the agent on this VM: which\n   programs start, which secrets it reads, which files it changes and where\n   it connects. Start Pro:  https://www.innerwarden.com/try?code=CLOUD90\n   With your licence file:\n     curl -fsSL https://innerwarden.com/install | sudo bash -s -- --license=license.txt\nEOF\nfi\nchown \"$ADMIN_USER:\" \"$HOME_DIR/WELCOME.txt\"\n\nif [ \"${#FAILED[@]}\" -eq 0 ]; then\n  echo \"setup: done\"\nelse\n  echo \"setup: finished with failures: ${FAILED[*]}\"\nfi\n",
+    "setupScript": "[replace(replace(replace(replace(replace(variables('$fxv#0'), '__AGENT__', parameters('agent')), '__ADMIN_USER__', parameters('adminUsername')), '__GUARD_MODE__', parameters('guardMode')), '__HOST_STACK__', if(parameters('installHostStack'), 'true', 'false')), '__SEND_PING__', if(parameters('sendInstallPing'), 'true', 'false'))]"
+  },
+  "resources": [
+    {
+      "type": "Microsoft.Network/networkSecurityGroups",
+      "apiVersion": "2024-05-01",
+      "name": "[format('{0}-nsg', parameters('vmName'))]",
+      "location": "[parameters('location')]",
+      "properties": {
+        "securityRules": [
+          {
+            "name": "ssh",
+            "properties": {
+              "priority": 1000,
+              "direction": "Inbound",
+              "access": "Allow",
+              "protocol": "Tcp",
+              "sourceAddressPrefix": "[parameters('sshSourceAddress')]",
+              "sourcePortRange": "*",
+              "destinationAddressPrefix": "*",
+              "destinationPortRange": "22"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "type": "Microsoft.Network/virtualNetworks",
+      "apiVersion": "2024-05-01",
+      "name": "[format('{0}-vnet', parameters('vmName'))]",
+      "location": "[parameters('location')]",
+      "properties": {
+        "addressSpace": {
+          "addressPrefixes": [
+            "10.42.0.0/16"
+          ]
+        },
+        "subnets": [
+          {
+            "name": "default",
+            "properties": {
+              "addressPrefix": "10.42.0.0/24",
+              "networkSecurityGroup": {
+                "id": "[resourceId('Microsoft.Network/networkSecurityGroups', format('{0}-nsg', parameters('vmName')))]"
+              }
+            }
+          }
+        ]
+      },
+      "dependsOn": [
+        "[resourceId('Microsoft.Network/networkSecurityGroups', format('{0}-nsg', parameters('vmName')))]"
+      ]
+    },
+    {
+      "type": "Microsoft.Network/publicIPAddresses",
+      "apiVersion": "2024-05-01",
+      "name": "[format('{0}-ip', parameters('vmName'))]",
+      "location": "[parameters('location')]",
+      "sku": {
+        "name": "Standard"
+      },
+      "properties": {
+        "publicIPAllocationMethod": "Static"
+      }
+    },
+    {
+      "type": "Microsoft.Network/networkInterfaces",
+      "apiVersion": "2024-05-01",
+      "name": "[format('{0}-nic', parameters('vmName'))]",
+      "location": "[parameters('location')]",
+      "properties": {
+        "ipConfigurations": [
+          {
+            "name": "ipconfig1",
+            "properties": {
+              "privateIPAllocationMethod": "Dynamic",
+              "subnet": {
+                "id": "[reference(resourceId('Microsoft.Network/virtualNetworks', format('{0}-vnet', parameters('vmName'))), '2024-05-01').subnets[0].id]"
+              },
+              "publicIPAddress": {
+                "id": "[resourceId('Microsoft.Network/publicIPAddresses', format('{0}-ip', parameters('vmName')))]"
+              }
+            }
+          }
+        ]
+      },
+      "dependsOn": [
+        "[resourceId('Microsoft.Network/publicIPAddresses', format('{0}-ip', parameters('vmName')))]",
+        "[resourceId('Microsoft.Network/virtualNetworks', format('{0}-vnet', parameters('vmName')))]"
+      ]
+    },
+    {
+      "type": "Microsoft.Compute/virtualMachines",
+      "apiVersion": "2024-07-01",
+      "name": "[parameters('vmName')]",
+      "location": "[parameters('location')]",
+      "properties": {
+        "hardwareProfile": {
+          "vmSize": "[parameters('vmSize')]"
+        },
+        "osProfile": {
+          "computerName": "[parameters('vmName')]",
+          "adminUsername": "[parameters('adminUsername')]",
+          "customData": "[base64(variables('setupScript'))]",
+          "linuxConfiguration": {
+            "disablePasswordAuthentication": true,
+            "ssh": {
+              "publicKeys": [
+                {
+                  "path": "[format('/home/{0}/.ssh/authorized_keys', parameters('adminUsername'))]",
+                  "keyData": "[parameters('sshPublicKey')]"
+                }
+              ]
+            }
+          }
+        },
+        "storageProfile": {
+          "imageReference": {
+            "publisher": "Canonical",
+            "offer": "ubuntu-24_04-lts",
+            "sku": "server",
+            "version": "latest"
+          },
+          "osDisk": {
+            "createOption": "FromImage",
+            "diskSizeGB": 64,
+            "managedDisk": {
+              "storageAccountType": "StandardSSD_LRS"
+            }
+          }
+        },
+        "networkProfile": {
+          "networkInterfaces": [
+            {
+              "id": "[resourceId('Microsoft.Network/networkInterfaces', format('{0}-nic', parameters('vmName')))]"
+            }
+          ]
+        }
+      },
+      "dependsOn": [
+        "[resourceId('Microsoft.Network/networkInterfaces', format('{0}-nic', parameters('vmName')))]"
+      ]
+    }
+  ],
+  "outputs": {
+    "publicIp": {
+      "type": "string",
+      "value": "[reference(resourceId('Microsoft.Network/publicIPAddresses', format('{0}-ip', parameters('vmName'))), '2024-05-01').ipAddress]"
+    },
+    "sshCommand": {
+      "type": "string",
+      "value": "[format('ssh {0}@{1}', parameters('adminUsername'), reference(resourceId('Microsoft.Network/publicIPAddresses', format('{0}-ip', parameters('vmName'))), '2024-05-01').ipAddress)]"
+    },
+    "nextStep": {
+      "type": "string",
+      "value": "Setup runs for about 5 minutes after the VM starts. Then SSH in and read ~/WELCOME.txt; the log is /var/log/innerwarden-agent-setup.log."
+    }
+  }
+}
