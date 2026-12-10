@@ -58,7 +58,7 @@ libc = "0.2"
 xattr = "1"
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Storage_FileSystem"] }
+windows-sys = { version = "0.101", features = ["Win32_Foundation", "Win32_Storage_FileSystem"] }
 
 # build.rs reads the embedded ATR corpus once into a table the binary carries
 # (`src/atr_corpus.rs`), so a one-shot hook parses no YAML. The same crates
