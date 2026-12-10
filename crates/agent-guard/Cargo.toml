@@ -29,7 +29,7 @@ regex = "1"
 # only the forward automaton `is_match` needs (see `ForwardRegex` in
 # src/rules.rs). Already in the tree through `regex`; same version.
 regex-automata = { version = "0.4", default-features = false, features = ["std", "syntax", "perf", "unicode", "hybrid", "nfa-pikevm", "meta"] }
-fancy-regex = "0.20"
+fancy-regex = "0.21"
 # Read a pattern's syntax to find the literals every match of it contains
 # (`atr_corpus::required_literals`), so a rule whose literals are not in a
 # text is never compiled for it. Already in the tree through `regex`; same
