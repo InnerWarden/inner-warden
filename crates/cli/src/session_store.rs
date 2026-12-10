@@ -134,17 +134,47 @@ fn say_dropped(dropped: TaintDropped) {
 /// burst counts above the per-minute threshold, `record_call` prunes anything
 /// older than 60 seconds, and the extra parse pushed the burst past the window
 /// under instrumentation so the count never rose. A latency canary, working.
+///
+/// A value the person named ([`PersonNamed`]) is passed over: the line is
+/// traced to the first value they did not name. Where their words may take
+/// a value back ([`PersonNamed::lifts`]) a line that carries only values
+/// they named is clean; elsewhere it is still traced, to one they named.
 pub fn record_call_and_taint(
     session: Option<&str>,
     commands: &[&str],
+    named: &PersonNamed<'_>,
 ) -> (Option<Alert>, Vec<Option<(String, String)>>) {
-    record_call_and_taint_at(session, commands, store_path())
+    record_call_and_taint_named_at(session, commands, store_path(), named)
 }
 
+/// What the person named, for the taint of a line
+/// ([`record_call_and_taint`]).
+pub struct PersonNamed<'a> {
+    /// Whether the person named a value.
+    pub named: &'a dyn Fn(&str) -> bool,
+    /// Whether a value the person named is theirs (no taint at all), or
+    /// only named after one they did not name.
+    pub lifts: bool,
+}
+
+#[cfg(test)]
 fn record_call_and_taint_at(
     session: Option<&str>,
     commands: &[&str],
     path: Option<PathBuf>,
+) -> (Option<Alert>, Vec<Option<(String, String)>>) {
+    let named = PersonNamed {
+        named: &|_| false,
+        lifts: false,
+    };
+    record_call_and_taint_named_at(session, commands, path, &named)
+}
+
+fn record_call_and_taint_named_at(
+    session: Option<&str>,
+    commands: &[&str],
+    path: Option<PathBuf>,
+    named: &PersonNamed<'_>,
 ) -> (Option<Alert>, Vec<Option<(String, String)>>) {
     let untracked = || (None, vec![None; commands.len()]);
     let Some(session) = session.map(str::trim).filter(|s| !s.is_empty()) else {
@@ -167,7 +197,15 @@ fn record_call_and_taint_at(
         .map(|command| {
             entry
                 .state
-                .tainted_argument(command, now)
+                .tainted_argument_not_named(command, now, named.named)
+                .or_else(|| {
+                    // Where the person's words may not take a value back,
+                    // a value they named still holds the line; it is only
+                    // named after one they did not name.
+                    (!named.lifts)
+                        .then(|| entry.state.tainted_argument(command, now))
+                        .flatten()
+                })
                 .map(|(v, t)| (v.to_string(), t.to_string()))
                 .or_else(|| {
                     (unread > 0).then(|| (unread.to_string(), UNREAD_KEPT_CHANGES.to_string()))
