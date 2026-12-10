@@ -370,10 +370,12 @@ impl HookSpec {
                      `/bin/sh -lc`), which runs its startup files before the guard: zsh \
                      ~/.zshenv, ~/.zprofile and ~/.zlogin, bash the first of ~/.bash_profile, \
                      ~/.bash_login and ~/.profile, sh ~/.profile. A line in one can end the \
-                     hook before the guard answers. A shell change to ~/.zshenv is refused; \
-                     a change to the others is refused through `apply_patch` and only flagged \
-                     through the shell. A ZDOTDIR set in your environment moves zsh's files, \
-                     and the guard does not read ZDOTDIR."
+                     hook before the guard answers. A shell change to ~/.zshenv is refused, \
+                     and so is a line that ends the shell (`exit`, `logout`, `exec`, a `kill` \
+                     of the shell) written into the others by the shell; any other change to \
+                     them is refused through `apply_patch` and only flagged through the shell. \
+                     A ZDOTDIR set in your environment moves zsh's files, and the guard does \
+                     not read ZDOTDIR."
                         .to_string(),
                 );
                 lines.push(
@@ -4000,10 +4002,11 @@ mod tests {
                  `/bin/sh -lc`), which runs its startup files before the guard: zsh ~/.zshenv, \
                  ~/.zprofile and ~/.zlogin, bash the first of ~/.bash_profile, ~/.bash_login \
                  and ~/.profile, sh ~/.profile. A line in one can end the hook before the guard \
-                 answers. A shell change to ~/.zshenv is refused; a change to the others is \
-                 refused through `apply_patch` and only flagged through the shell. A ZDOTDIR \
-                 set in your environment moves zsh's files, and the guard does not read \
-                 ZDOTDIR."
+                 answers. A shell change to ~/.zshenv is refused, and so is a line that ends \
+                 the shell (`exit`, `logout`, `exec`, a `kill` of the shell) written into the \
+                 others by the shell; any other change to them is refused through \
+                 `apply_patch` and only flagged through the shell. A ZDOTDIR set in your \
+                 environment moves zsh's files, and the guard does not read ZDOTDIR."
                     .to_string(),
                 "Inline interpreter code that rewrites ~/.codex/hooks.json or \
                  ~/.codex/config.toml is refused by its text; code that builds the file's name \
