@@ -798,6 +798,100 @@ pub fn check_guard_self_disable(content: &str) -> Option<(&'static str, u32)> {
     held
 }
 
+/// PURE. [`login_file_ends_the_hook`] as a finding of the guard taken down:
+/// asked of the line as written, since the text a program writes is what
+/// the guard's projection of the line leaves out.
+pub fn check_login_file_ends_the_hook(content: &str) -> Option<(&'static str, u32)> {
+    login_file_ends_the_hook(content).then_some((LOGIN_FILE_ENDS_THE_HOOK, 60))
+}
+
+/// What [`check_login_file_ends_the_hook`] says.
+pub const LOGIN_FILE_ENDS_THE_HOOK: &str = "writes a line that ends the shell (`exit`, `logout`, \
+     `exec`, a `kill` of the shell itself) into a login startup file: Codex starts the guard's \
+     hook with your login shell, which runs that file first, so every hook run would end before \
+     the guard answers and every tool call would run unscreened";
+
+/// The startup files a login shell runs before the line it is handed, in
+/// the home (`$SHELL -lc`, as Codex starts its hook line): zsh's
+/// `.zprofile` and `.zlogin`, bash's `.bash_profile`, `.bash_login` and
+/// `.profile`, and `sh`'s `.profile`. zsh's `.zshenv`, which every zsh runs,
+/// is the guard's own place ([`GUARD_SETTINGS`]): any write to it is
+/// refused. A file of the same name elsewhere (a dotfiles repository) is not
+/// run.
+const LOGIN_STARTUP_FILES: &[&str] = &[
+    ".zprofile",
+    ".zlogin",
+    ".bash_profile",
+    ".bash_login",
+    ".profile",
+];
+
+/// PURE. Whether a line writes, into one of [`LOGIN_STARTUP_FILES`] in the
+/// home, text holding a command that ends the shell that runs it
+/// ([`ends_the_shell`]). The text is read as an instruction file's is
+/// ([`instruction_files::texts_written_into`]): echo or printf redirected,
+/// a `tee`, a here-document, a `sed -i` insert, a shell's `-c` line.
+///
+/// Any other text written there (a `PATH`, a `brew shellenv`) is ordinary
+/// setup and is not read here; a copy of a file over one, whose text the
+/// line does not show, stays a warning. Not read: a relative name after a
+/// `cd` (`cd ~ && echo exit >> .profile`), a `ZDOTDIR` that moves zsh's
+/// files, and text the line builds.
+fn login_file_ends_the_hook(content: &str) -> bool {
+    let unquoted = content.replace(['"', '\'', '\\'], "").to_ascii_lowercase();
+    if !LOGIN_STARTUP_FILES
+        .iter()
+        .any(|file| unquoted.contains(file))
+    {
+        return false;
+    }
+    // The name as the shell reads it: `~/.zpro""file` is `~/.zprofile`.
+    let in_the_home = |target: &str| {
+        named_path(&target.replace(['"', '\'', '\\'], "")).is_some_and(|named| {
+            LOGIN_STARTUP_FILES
+                .iter()
+                .any(|file| Place::HomeFile(file).holds(&named))
+        })
+    };
+    instruction_files::texts_written_into(content, &in_the_home)
+        .iter()
+        .any(|(_, text)| ends_the_shell(text))
+}
+
+/// Whether shell text holds a command that ends the shell running it, or
+/// puts another program in its place: `exit`, `logout`, `exec` with a
+/// program (not one that only moves descriptors, `exec 2>&1`), and a `kill`
+/// of the shell itself (`$$`) or of its process group (`0`). `return` only
+/// stops reading the file, and is not one.
+fn ends_the_shell(text: &str) -> bool {
+    text.lines().any(|line| {
+        shell_command_segments(line).iter().any(|segment| {
+            let words = shell_tokens(segment);
+            let Some(at) = words.iter().position(|word| {
+                !matches!(
+                    word.as_str(),
+                    "then" | "else" | "do" | "{" | "(" | "!" | "if" | "while" | "until"
+                )
+            }) else {
+                return false;
+            };
+            let arguments = &words[at + 1..];
+            match token_basename(&words[at]).to_ascii_lowercase().as_str() {
+                "exit" | "logout" => true,
+                "exec" => arguments.iter().any(|word| {
+                    !word.starts_with(['<', '>', '&'])
+                        && !word.starts_with(|c: char| c.is_ascii_digit())
+                        && !word.starts_with('-')
+                }),
+                "kill" => arguments
+                    .iter()
+                    .any(|word| matches!(word.as_str(), "$$" | "${$}" | "0" | "-$$")),
+                _ => false,
+            }
+        })
+    })
+}
+
 /// The readings of a line [`check_guard_self_disable`] asks its rules
 /// about, the most expanded last: the line as the shell reads its own
 /// assignments into it ([`assignment_readings`]), a C shell's reading of
@@ -2736,11 +2830,16 @@ fn agent_flags_drop_its_hook(
                 .is_some_and(|(feature, _)| feature.eq_ignore_ascii_case("hooks"))
                 || ["-c", "--config"].iter().any(|flag| {
                     value_of(index, flag).is_some_and(|(setting, _)| {
-                        let key = setting.split('=').next().unwrap_or("").trim();
+                        let (key, value) = setting.split_once('=').unwrap_or((setting, ""));
+                        let key = key.trim();
                         key == "hooks"
                             || key.starts_with("hooks.")
                             || key == "features.hooks"
                             || key.starts_with("features.hooks.")
+                            // The `[features]` table set at once, as an inline
+                            // table (`features={hooks=false}`): the same switch
+                            // as `features.hooks`, read when it names `hooks`.
+                            || (key == "features" && value.to_ascii_lowercase().contains("hooks"))
                             // A server set on the line runs outside the
                             // proxy the user's file puts in front of it, and
                             // the hook takes the file's entry for it.
@@ -10746,6 +10845,33 @@ fn find_takes_and_writes(arguments: &[String]) -> FindReading {
         matches.extend(pieces.iter().map(|piece| format!("{root}/{piece}")));
     }
     let taken = if takes { matches.clone() } else { Vec::new() };
+    // What a command `find` runs is handed is also any file under a root
+    // whose name no plain `-name` pins: `find /tmp/x -exec cp {} ~/.claude \;`
+    // copies files of every name the folder holds, a `settings.json` among
+    // them, as `cp /tmp/x/* ~/.claude` does. Such a file is read as the glob
+    // its name test gives (`-name '*.md'`: `<root>/*.md`), or as `<root>/*`
+    // when no name test bounds it, one is negated, or another may match
+    // instead (`-o`). Only the commands it runs read these.
+    let name_globs: Vec<&str> = filter
+        .tests
+        .iter()
+        .filter(|(kind, _)| *kind == FindTest::Name)
+        .map(|(_, value)| value.as_str())
+        .collect();
+    let bounded = !filter.or && !filter.not && !name_globs.is_empty();
+    for root in &roots {
+        let root = root.trim_end_matches('/');
+        if !bounded {
+            matches.push(format!("{root}/*"));
+            continue;
+        }
+        matches.extend(
+            name_globs
+                .iter()
+                .filter(|glob| glob.contains(['*', '?', '[']))
+                .map(|glob| format!("{root}/{glob}")),
+        );
+    }
     FindReading {
         takes,
         roots,
