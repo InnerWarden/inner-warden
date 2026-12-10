@@ -2007,6 +2007,52 @@ fn with_unseen_hosts(
         .collect()
 }
 
+/// Whether the person named a value a tool result carried, in a prompt of
+/// `session` the prompt hook kept (`user_prompt::PersonRequest::names`),
+/// for the taint of a line: such a value is the person's when a result
+/// repeats it (the file the request names, which the change note names
+/// again), as the MCP proxy reads it.
+///
+/// The record is read once, on the first value asked. What a "yes" may do
+/// is [`person_named_lifts`]'s.
+fn person_named(buf: &str, session: Option<&str>) -> impl Fn(&str) -> bool {
+    use innerwarden_agent_guard::user_prompt::{default_dir, PersonRequest};
+    let session = session.map(str::to_string);
+    let cwd = hook_cwd(buf);
+    let home = hook::home_dir()
+        .ok()
+        .map(|home| home.to_string_lossy().into_owned());
+    let person: std::cell::OnceCell<Option<PersonRequest>> = std::cell::OnceCell::new();
+    move |value: &str| {
+        let Some(session) = session.as_deref() else {
+            return false;
+        };
+        person
+            .get_or_init(|| {
+                let now = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX));
+                PersonRequest::load_in(&default_dir()?, Some(session), now)
+            })
+            .as_ref()
+            .is_some_and(|person| person.names(value, cwd.as_deref(), home.as_deref()))
+    }
+}
+
+/// Whether a value the person named takes the taint off a line
+/// ([`person_named`]): only in the default posture, which runs a taint's
+/// review with a warning. An agent on the same account can write a record
+/// of its own, and a forged one there takes back a warning, never a
+/// refusal. In the strict posture and on a `--block-review` line the record
+/// only decides which value the line is traced to: the first one the
+/// person did not name, so the warning names what a result put in.
+fn person_named_lifts(
+    posture: innerwarden_agent_guard::posture::Posture,
+    block_review: bool,
+) -> bool {
+    posture == innerwarden_agent_guard::posture::Posture::Default && !block_review
+}
+
 fn hook_session(payload: &str) -> Option<String> {
     serde_json::from_str::<serde_json::Value>(payload)
         .ok()
@@ -3263,7 +3309,12 @@ pub(crate) fn screen_shell(
         (None, vec![None; judged.len()])
     } else {
         let commands: Vec<&str> = judged.iter().map(|(command, _)| command.as_str()).collect();
-        session_store::record_call_and_taint(window_key.as_deref(), &commands)
+        let named = person_named(buf, source_session.as_deref());
+        let named = session_store::PersonNamed {
+            named: &named,
+            lifts: person_named_lifts(posture, block_review),
+        };
+        session_store::record_call_and_taint(window_key.as_deref(), &commands, &named)
     };
     hook_net::mark("session");
 
