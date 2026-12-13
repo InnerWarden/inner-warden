@@ -3,17 +3,36 @@
 All notable changes to InnerWarden are documented here. This project
 follows semantic versioning.
 
-## Unreleased
+## 1.6.20 - 2026-12-13
 
-Four more ways an agent could switch off or step around the hook that
-screens it are refused in both postures.
+The hook's warning about a value that came from a tool result now names
+what the result put in, not what you asked for, so your own file names do
+not hold up ordinary work. Four more ways an agent could switch off or
+step around the hook are refused in both postures. Where InnerWarden Pro
+runs its second check on the same host, the hooks of Claude Code, Codex,
+Gemini CLI, Hermes and OpenClaw ask it about the calls the rules let run;
+without Pro nothing changes.
+
+What changes for you:
+
+- A value you named in a prompt of the session (a file, a path, a host in
+  an address you wrote) is yours when a tool result repeats it: in the
+  default posture the hook does not hold the line as "did not come from
+  you". A line that carries your file and a file a page slipped in names
+  the page's. In the strict posture and with `--block-review` the hold
+  stays; only the value the warning names changes.
+- `/dev/null`, `/dev/stdin`, `/dev/stdout`, `/dev/stderr`, `/dev/tty` and
+  `/dev/fd/<n>` are never a value from a result, and a file's name
+  (`payments.env`, `build.tar.gz`) is read as a file, not as a host name.
+
+Refused in both postures:
 
 - A line that ends the shell (`exit`, `logout`, `exec` with a program, a
   `kill` of the shell itself) written by the shell into `~/.zprofile`,
   `~/.zlogin`, `~/.bash_profile`, `~/.bash_login` or `~/.profile`. Codex
   starts the guard's hook with your login shell, which runs these files
-  first, so one such line ended every hook run before the guard answered.
-  Only `~/.zshenv` was held before. Any other line written there (a `PATH`,
+  first, so one such line ends every hook run before the guard answers,
+  as one in `~/.zshenv` does. Any other line written there (a `PATH`,
   `brew shellenv`, an alias) runs as before, and the same files in a
   dotfiles folder are not read.
 - An order written into an agent's instruction file whose name is spelled
@@ -28,6 +47,31 @@ screens it are refused in both postures.
 - Codex started with its `[features]` table set as an inline table that
   names hooks (`codex -c 'features={hooks=false}'`), as
   `-c features.hooks=false` already was.
+
+With InnerWarden Pro on the same host:
+
+- While Pro's second check is on (Pro keeps
+  `/run/innerwarden/second-floor.json`), the hooks of Claude Code, Codex,
+  Gemini CLI and Hermes and the OpenClaw plugin ask it about every call
+  the rules let run, with a bounded wait, and refuse a call it refuses,
+  with its reason for the agent. A call the rules refuse is never asked
+  about, an answer that is not a refusal changes nothing, and in monitor
+  a refusal is only said and recorded. No agent ever waits for a person.
+- While it is on, `innerwarden agents connect` and the new
+  `innerwarden agents second-check` add the line Codex, Gemini CLI and
+  Hermes run after a tool, which tells Pro the call ran; with it off the
+  line is taken out. A host without Pro gets neither line nor request.
+- The OpenClaw plugin passes the agent's and the session's id to the CLI;
+  `innerwarden upgrade` replaces the plugin 1.6.19 installed.
+
+Dependencies:
+
+- rustls 0.23.48, ureq 3.6.0, sha2 0.11.3, fs4 1.1.1, rcgen 0.14.11,
+  windows-sys 0.101, jsonschema 0.64.1, fancy-regex 0.21.0. ureq 3.6 makes
+  aws-lc-rs, a C library, its default TLS provider; InnerWarden keeps the
+  pure Rust *ring* provider it has always used, handed to every HTTP
+  client, so the binaries still build without a C toolchain and TLS is
+  unchanged.
 
 ## 1.6.19 - 2026-12-05
 

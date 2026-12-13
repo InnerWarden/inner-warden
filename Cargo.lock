@@ -813,7 +813,7 @@ dependencies = [
 
 [[package]]
 name = "innerwarden"
-version = "1.6.19"
+version = "1.6.20"
 dependencies = [
  "base64",
  "chrono",
@@ -843,7 +843,7 @@ dependencies = [
 
 [[package]]
 name = "innerwarden-agent-guard"
-version = "1.6.19"
+version = "1.6.20"
 dependencies = [
  "aho-corasick",
  "anyhow",
@@ -877,7 +877,7 @@ dependencies = [
 
 [[package]]
 name = "innerwarden-dashboard-kit"
-version = "1.6.19"
+version = "1.6.20"
 dependencies = [
  "chrono",
  "innerwarden-safe-io",
@@ -893,7 +893,7 @@ dependencies = [
 
 [[package]]
 name = "innerwarden-graph"
-version = "1.6.19"
+version = "1.6.20"
 dependencies = [
  "serde",
  "serde_json",
@@ -902,7 +902,7 @@ dependencies = [
 
 [[package]]
 name = "innerwarden-notify"
-version = "1.6.19"
+version = "1.6.20"
 dependencies = [
  "serde",
  "serde_json",
@@ -911,7 +911,7 @@ dependencies = [
 
 [[package]]
 name = "innerwarden-safe-io"
-version = "1.6.19"
+version = "1.6.20"
 dependencies = [
  "libc",
 ]
