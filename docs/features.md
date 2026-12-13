@@ -976,7 +976,10 @@ Also not seen today, and not promised for any date:
   line on its own. The hook also knows the agent's session (an argument that
   came out of an earlier tool result; a value a result only gives back from
   its own call, such as the path a write confirms or the command a stopped
-  task ran, keeps the origin it had in the call) and the place the call reads, so some
+  task ran, keeps the origin it had in the call; in the default posture a
+  value the person named in a prompt of the session is theirs when a
+  result repeats it, and `/dev/null` and the other stream devices are never
+  a value from a result) and the place the call reads, so some
   verdicts depend on what a folder holds when the call is made, such as a
   read of the home. A download piped to a shell is refused by `check`
   when it is fetched over `http://` and held for review over `https://`,
