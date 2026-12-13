@@ -61,6 +61,11 @@ pub const ALLOWLIST: &str = ".hermes/shell-hooks-allowlist.json";
 /// The event the hook is listed under.
 pub const EVENT: &str = "pre_tool_call";
 
+/// The event after a tool ran. The guard lists its line there only while
+/// InnerWarden Pro's second check is on, on this host ([`set_after`]): it
+/// tells the second check that a call ran, and refuses nothing.
+pub const AFTER_EVENT: &str = "post_tool_call";
+
 /// The hook's own timeout, in seconds: Hermes's default. The plugin layer
 /// refuses a `pre_tool_call` hook still running at 30 s first.
 pub const TIMEOUT_SECS: u64 = 60;
@@ -121,9 +126,14 @@ fn ours(entry: &Yaml) -> Option<hook::HookLine> {
 
 /// The entries under `hooks.pre_tool_call`, when that is a list.
 fn entries(config: &Yaml) -> Vec<&Yaml> {
+    entries_of(config, EVENT)
+}
+
+/// The entries under `hooks.<event>`, when that is a list.
+fn entries_of<'a>(config: &'a Yaml, event: &str) -> Vec<&'a Yaml> {
     config
         .get("hooks")
-        .and_then(|hooks| hooks.get(EVENT))
+        .and_then(|hooks| hooks.get(event))
         .and_then(Yaml::as_sequence)
         .map(|list| list.iter().collect())
         .unwrap_or_default()
@@ -141,18 +151,20 @@ fn theirs(config: &Yaml) -> Yaml {
     let hooks_key = Yaml::from("hooks");
     let mut drop_hooks = false;
     if let Some(hooks) = root.get_mut(&hooks_key).and_then(Yaml::as_mapping_mut) {
-        let event = Yaml::from(EVENT);
-        let mut drop_event = false;
-        match hooks.get_mut(&event) {
-            Some(Yaml::Sequence(list)) => {
-                list.retain(|entry| ours(entry).is_none());
-                drop_event = list.is_empty();
+        for event in [EVENT, AFTER_EVENT] {
+            let event = Yaml::from(event);
+            let mut drop_event = false;
+            match hooks.get_mut(&event) {
+                Some(Yaml::Sequence(list)) => {
+                    list.retain(|entry| ours(entry).is_none());
+                    drop_event = list.is_empty();
+                }
+                Some(Yaml::Null) => drop_event = true,
+                _ => {}
             }
-            Some(Yaml::Null) => drop_event = true,
-            _ => {}
-        }
-        if drop_event {
-            hooks.remove(&event);
+            if drop_event {
+                hooks.remove(&event);
+            }
         }
         drop_hooks = hooks.is_empty();
     }
@@ -255,7 +267,8 @@ fn without_ours(text: &str) -> String {
                     .map(|l| indent_of(l));
                 if let Some(key) = kept.last().filter(|l| !l.trim_start().starts_with('-')) {
                     let key_indent = indent_of(key);
-                    if is_block_key(key, key_indent, EVENT)
+                    if (is_block_key(key, key_indent, EVENT)
+                        || is_block_key(key, key_indent, AFTER_EVENT))
                         && key_indent < dash
                         && next.is_none_or(|n| n <= key_indent)
                     {
@@ -274,6 +287,17 @@ fn without_ours(text: &str) -> String {
 /// `None` when the file's `hooks:` is not a block this can add to (a flow
 /// mapping, a list written inline): the person adds the entry by hand.
 fn placed(text: &str, config: &Yaml, command: &str, monitor: bool) -> Option<String> {
+    placed_under(text, config, command, monitor, EVENT)
+}
+
+/// [`placed`] under `hooks.<event>`.
+fn placed_under(
+    text: &str,
+    config: &Yaml,
+    command: &str,
+    monitor: bool,
+    event: &str,
+) -> Option<String> {
     let all = lines(text);
     let Some(hooks) = config.get("hooks") else {
         // No `hooks:` at all: a block of its own at the end.
@@ -286,7 +310,10 @@ fn placed(text: &str, config: &Yaml, command: &str, monitor: bool) -> Option<Str
         }
         out.push_str(MARK);
         out.push('\n');
-        out.push_str(&manual_entry(command, monitor));
+        out.push_str(&format!(
+            "hooks:\n  {event}:\n{}",
+            item("    ", command, monitor)
+        ));
         return Some(out);
     };
     if !matches!(hooks, Yaml::Mapping(_) | Yaml::Null) {
@@ -302,11 +329,31 @@ fn placed(text: &str, config: &Yaml, command: &str, monitor: bool) -> Option<Str
         .filter(|&n| n > 0)
         .unwrap_or(2);
     let mut out: Vec<String> = all.iter().map(|l| l.to_string()).collect();
-    let (at, entry) = match hooks.get(EVENT) {
+    let (at, entry) = match hooks.get(event) {
+        None if event == AFTER_EVENT => {
+            // After every key under `hooks:` (the guard's own main line
+            // among them), so no line of the person's moves.
+            let pad = " ".repeat(child);
+            let entry = format!(
+                "{pad}{event}:\n{}",
+                item(&format!("{pad}  "), command, monitor)
+            );
+            let end = hooks_at
+                + 1
+                + all[hooks_at + 1..]
+                    .iter()
+                    .take_while(|l| is_quiet(l) || indent_of(l) >= child)
+                    .count();
+            let end = (hooks_at + 1..end)
+                .rev()
+                .find(|&i| !is_quiet(all[i]))
+                .map_or(hooks_at + 1, |i| i + 1);
+            (end, entry)
+        }
         None => {
             let pad = " ".repeat(child);
             let entry = format!(
-                "{pad}{EVENT}:\n{}",
+                "{pad}{event}:\n{}",
                 item(&format!("{pad}  "), command, monitor)
             );
             (hooks_at + 1, entry)
@@ -320,7 +367,7 @@ fn placed(text: &str, config: &Yaml, command: &str, monitor: bool) -> Option<Str
                 + 1
                 + all[hooks_at + 1..]
                     .iter()
-                    .position(|l| is_block_key(l, child, EVENT))?;
+                    .position(|l| is_block_key(l, child, event))?;
             // An item goes where the first item is, or two spaces in.
             let dash = all[event_at + 1..]
                 .iter()
@@ -386,12 +433,17 @@ pub fn merged(text: &str, command: &str, monitor: bool) -> Result<String, String
 /// nothing else changed. `Ok(None)` when there was none.
 pub fn removed(text: &str) -> Result<Option<String>, String> {
     let before = parse(text).map_err(|why| format!("it is not valid YAML: {why}"))?;
-    if entries(&before).iter().all(|e| ours(e).is_none()) {
+    let any_ours = |config: &Yaml| {
+        [EVENT, AFTER_EVENT]
+            .iter()
+            .any(|event| entries_of(config, event).iter().any(|e| ours(e).is_some()))
+    };
+    if !any_ours(&before) {
         return Ok(None);
     }
     let out = without_ours(text);
     let after = parse(&out).map_err(|why| format!("it could not be edited: {why}"))?;
-    if theirs(&after) != theirs(&before) || entries(&after).iter().any(|e| ours(e).is_some()) {
+    if theirs(&after) != theirs(&before) || any_ours(&after) {
         return Err(
             "the guard's entry is there in a shape it cannot take out; remove it from \
              `hooks.pre_tool_call` by hand"
@@ -423,7 +475,7 @@ pub fn approved(
         .or_insert_with(|| json!([]))
         .as_array_mut()
         .ok_or("`approvals` is not a list")?;
-    approvals.retain(|entry| !is_guard_approval(entry));
+    approvals.retain(|entry| !is_guard_approval_for(entry, EVENT));
     approvals.push(json!({
         "event": EVENT,
         "command": command,
@@ -431,6 +483,52 @@ pub fn approved(
         "script_mtime_at_approval": script_mtime,
     }));
     Ok(list)
+}
+
+/// PURE: the allowlist with the guard's approval for the line after a tool
+/// ran ([`AFTER_EVENT`]) set for `command` (`Some`) or taken out (`None`).
+/// Every other approval stays. `None` when nothing changes.
+pub fn approved_after(
+    allowlist: Option<&[u8]>,
+    command: Option<&str>,
+    approved_at: &str,
+    script_mtime: Option<&str>,
+) -> Result<Option<Value>, String> {
+    let mut list = match allowlist {
+        None => json!({"approvals": []}),
+        Some(bytes) if bytes.iter().all(u8::is_ascii_whitespace) => json!({"approvals": []}),
+        Some(bytes) => serde_json::from_slice(bytes).map_err(|error| error.to_string())?,
+    };
+    let approvals = list
+        .as_object_mut()
+        .ok_or("its top level is not a JSON object")?
+        .entry("approvals")
+        .or_insert_with(|| json!([]))
+        .as_array_mut()
+        .ok_or("`approvals` is not a list")?;
+    let mine: Vec<&Value> = approvals
+        .iter()
+        .filter(|entry| is_guard_approval_for(entry, AFTER_EVENT))
+        .collect();
+    let already = match command {
+        Some(command) => {
+            mine.len() == 1 && mine[0].get("command").and_then(Value::as_str) == Some(command)
+        }
+        None => mine.is_empty(),
+    };
+    if already {
+        return Ok(None);
+    }
+    approvals.retain(|entry| !is_guard_approval_for(entry, AFTER_EVENT));
+    if let Some(command) = command {
+        approvals.push(json!({
+            "event": AFTER_EVENT,
+            "command": command,
+            "approved_at": approved_at,
+            "script_mtime_at_approval": script_mtime,
+        }));
+    }
+    Ok(Some(list))
 }
 
 /// PURE: the allowlist with every approval of a guard line for the event
@@ -446,7 +544,11 @@ pub fn unapproved(allowlist: &[u8]) -> Result<Option<Value>, String> {
 }
 
 fn is_guard_approval(entry: &Value) -> bool {
-    entry.get("event").and_then(Value::as_str) == Some(EVENT)
+    is_guard_approval_for(entry, EVENT) || is_guard_approval_for(entry, AFTER_EVENT)
+}
+
+fn is_guard_approval_for(entry: &Value, event: &str) -> bool {
+    entry.get("event").and_then(Value::as_str) == Some(event)
         && entry
             .get("command")
             .and_then(Value::as_str)
@@ -542,9 +644,12 @@ pub fn install(
         .and_then(|bytes| serde_json::from_slice::<Value>(bytes).ok())
         .is_some_and(|list| {
             is_approved(&list, &command)
-                && list["approvals"]
-                    .as_array()
-                    .is_some_and(|all| all.iter().filter(|e| is_guard_approval(e)).count() == 1)
+                && list["approvals"].as_array().is_some_and(|all| {
+                    all.iter()
+                        .filter(|e| is_guard_approval_for(e, EVENT))
+                        .count()
+                        == 1
+                })
         });
     if !already {
         let list = approved(
@@ -560,6 +665,98 @@ pub fn install(
         changed = true;
     }
     Ok(changed)
+}
+
+/// PURE: the file's text with the guard's line after a tool ran
+/// ([`AFTER_EVENT`]) set (`Some(command)`, the command of the main line) or
+/// taken out (`None`), and no other change. The main line is written again
+/// as it was. An error says why it could not be placed.
+pub fn merged_after(text: &str, main: &str, monitor: bool, after: bool) -> Result<String, String> {
+    let before = parse(text).map_err(|why| format!("it is not valid YAML: {why}"))?;
+    let out = merged(text, main, monitor)?;
+    if !after {
+        return Ok(out);
+    }
+    let config = parse(&out).map_err(|why| format!("it could not be edited: {why}"))?;
+    // Never `fail_closed` (the `monitor` shape): a line that only tells the
+    // second check must never hold a call Hermes already ran.
+    let out = placed_under(&out, &config, main, true, AFTER_EVENT)
+        .ok_or_else(|| "its `hooks:` is not a block the entry can be added to".to_string())?;
+    let after_config =
+        parse(&out).map_err(|why| format!("the entry could not be placed: {why}"))?;
+    let expected: Yaml = serde_yaml::from_str(&item("", main, true))
+        .ok()
+        .and_then(|v: Yaml| v.as_sequence().and_then(|l| l.first().cloned()))
+        .ok_or("the entry could not be written")?;
+    let mine: Vec<&Yaml> = entries_of(&after_config, AFTER_EVENT)
+        .into_iter()
+        .filter(|e| ours(e).is_some())
+        .collect();
+    if theirs(&after_config) != theirs(&before) || mine != [&expected] {
+        return Err("the entry could not be placed without changing anything else".to_string());
+    }
+    Ok(out)
+}
+
+/// Wire (`on`) or unwire the line Hermes runs after a tool ran
+/// ([`AFTER_EVENT`]) under `home`, with its approval in the allowlist. It
+/// runs the main line's command, so it follows that line; with no main line
+/// of ours nothing is wired. Every other key, entry and approval stays.
+pub fn set_after(home: &Path, on: bool) -> Result<crate::agent_hooks::After, String> {
+    use crate::agent_hooks::After;
+    let path = config_path(home);
+    let Some(text) = read_text(&path)? else {
+        return Ok(if on {
+            After::NotConnected
+        } else {
+            After::Unchanged
+        });
+    };
+    let config = parse(&text).map_err(|why| format!("{}: {why}", path.display()))?;
+    let main = entries(&config).into_iter().find_map(|entry| {
+        let line = ours(entry)?;
+        let command = entry.get("command")?.as_str()?.to_string();
+        Some((command, line))
+    });
+    let Some((command, line)) = main else {
+        if on {
+            return Ok(After::NotConnected);
+        }
+        // No main line: a stray line after a tool goes with any of ours.
+        let Some(out) = removed(&text).map_err(|why| format!("{}: {why}", path.display()))? else {
+            return Ok(After::Unchanged);
+        };
+        file_update::replace_if_unchanged(&path, Some(text.as_bytes()), out.as_bytes())?;
+        return Ok(After::Unwired);
+    };
+    let out = merged_after(&text, &command, line.monitor, on)
+        .map_err(|why| format!("{}: {why}", path.display()))?;
+    let mut changed = false;
+    if out != text {
+        file_update::replace_if_unchanged(&path, Some(text.as_bytes()), out.as_bytes())?;
+        changed = true;
+    }
+    let list_path = home.join(ALLOWLIST);
+    let list_before = file_update::read_config(&list_path)?;
+    let program = std::path::PathBuf::from(&line.program);
+    if let Some(list) = approved_after(
+        list_before.as_deref(),
+        on.then_some(command.as_str()),
+        &now_iso(),
+        mtime_iso(&program).as_deref(),
+    )
+    .map_err(|why| format!("{}: {why}", list_path.display()))?
+    {
+        let mut body = serde_json::to_string_pretty(&list).map_err(|e| e.to_string())?;
+        body.push('\n');
+        file_update::replace_if_unchanged(&list_path, list_before.as_deref(), body.as_bytes())?;
+        changed = true;
+    }
+    Ok(match (changed, on) {
+        (false, _) => After::Unchanged,
+        (true, true) => After::Wired(None),
+        (true, false) => After::Unwired,
+    })
 }
 
 /// Take the guard's entry out of the config and its approval out of the
@@ -945,6 +1142,116 @@ mod tests {
             line(true),
             "\"/opt/iw/innerwarden\" hook --monitor --agent hermes"
         );
+    }
+
+    /// The line after a tool ran (`post_tool_call`) goes in the guard's own
+    /// block, or after the person's keys under `hooks:`, runs the main line's
+    /// command and never `fail_closed`; taking it out, or a disconnect,
+    /// gives back the file as it was, to the byte.
+    ///
+    /// FAILS ON REVERT of `merged_after` placing the line, of the empty
+    /// `post_tool_call:` going with it (a disconnect leaves an orphan key),
+    /// and of `theirs` dropping it.
+    #[test]
+    fn the_line_after_a_tool_goes_with_the_guards_and_comes_out_whole() {
+        let main = line(false);
+        let expected_after =
+            "  post_tool_call:\n    - command: '\"/opt/iw/innerwarden\" hook --agent hermes'\n      \
+             fail_closed: false\n      timeout: 60\n";
+        for person in [
+            "# my settings\nmodel:\n  default: gpt-5.6\n",
+            "hooks:\n  pre_tool_call:\n    - command: /x/audit.sh\n  on_session_end:\n    - command: /x/end.sh\n\n# after\nterminal:\n  backend: local\n",
+            "hooks:\n  post_tool_call:\n    - command: /x/log.sh\n",
+        ] {
+            let connected = merged(person, &main, false).unwrap();
+            let on = merged_after(&connected, &main, false, true).unwrap();
+            let config = parse(&on).unwrap();
+            let mine: Vec<&Yaml> = entries_of(&config, AFTER_EVENT)
+                .into_iter()
+                .filter(|e| ours(e).is_some())
+                .collect();
+            assert_eq!(mine.len(), 1, "{on}");
+            assert_eq!(mine[0].get("fail_closed"), Some(&Yaml::Bool(false)), "{on}");
+            assert_eq!(theirs(&config), theirs(&parse(person).unwrap()), "{on}");
+            if !person.contains("post_tool_call") {
+                assert!(on.contains(expected_after), "{on}");
+            }
+            // Off: the file as connect left it; disconnect: as it was.
+            assert_eq!(merged_after(&on, &main, false, false).unwrap(), connected);
+            assert_eq!(removed(&on).unwrap().as_deref(), Some(person), "{on}");
+            // Connect again keeps the person's file and drops the line.
+            assert_eq!(merged(&on, &main, false).unwrap(), connected);
+        }
+    }
+
+    /// The approval of the line after a tool ran is its own: set, kept,
+    /// taken out, and every other approval stays.
+    #[test]
+    fn the_approval_of_the_line_after_a_tool_is_its_own() {
+        let main = line(false);
+        let base = serde_json::to_vec(&approved_list(&main)).unwrap();
+        let on = approved_after(Some(&base), Some(&main), "t", None)
+            .unwrap()
+            .unwrap();
+        let events: Vec<&str> = on["approvals"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|a| a["event"].as_str())
+            .collect();
+        assert_eq!(events, [EVENT, AFTER_EVENT]);
+        let on_bytes = serde_json::to_vec(&on).unwrap();
+        assert_eq!(
+            approved_after(Some(&on_bytes), Some(&main), "t", None),
+            Ok(None)
+        );
+        let off = approved_after(Some(&on_bytes), None, "t", None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(off, approved_list(&main));
+        // A connect again keeps the line's approval.
+        let again = approved(Some(&on_bytes), &main, "t2", None).unwrap();
+        assert!(again["approvals"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|a| a["event"] == AFTER_EVENT));
+        // A disconnect takes both out.
+        assert_eq!(
+            unapproved(&on_bytes).unwrap().unwrap()["approvals"],
+            json!([])
+        );
+    }
+
+    /// On a home: wired with its approval, idempotent, unwired back to the
+    /// connected files, and gone with a disconnect.
+    #[test]
+    fn set_after_wires_and_unwires_on_a_home() {
+        use crate::agent_hooks::After;
+        let home = tempfile::TempDir::new().unwrap();
+        assert_eq!(set_after(home.path(), true), Ok(After::NotConnected));
+        std::fs::create_dir_all(home.path().join(".hermes")).unwrap();
+        install(home.path(), Path::new(BIN), false, false).unwrap();
+        let config = std::fs::read_to_string(config_path(home.path())).unwrap();
+        let list = std::fs::read(home.path().join(ALLOWLIST)).unwrap();
+        assert_eq!(set_after(home.path(), true), Ok(After::Wired(None)));
+        let on = std::fs::read_to_string(config_path(home.path())).unwrap();
+        assert!(on.contains("post_tool_call:"), "{on}");
+        let on_list = std::fs::read_to_string(home.path().join(ALLOWLIST)).unwrap();
+        assert!(on_list.contains("\"post_tool_call\""), "{on_list}");
+        assert_eq!(set_after(home.path(), true), Ok(After::Unchanged));
+        assert_eq!(set_after(home.path(), false), Ok(After::Unwired));
+        assert_eq!(
+            std::fs::read_to_string(config_path(home.path())).unwrap(),
+            config
+        );
+        let off_list: Value =
+            serde_json::from_slice(&std::fs::read(home.path().join(ALLOWLIST)).unwrap()).unwrap();
+        assert_eq!(off_list, serde_json::from_slice::<Value>(&list).unwrap());
+        set_after(home.path(), true).unwrap();
+        uninstall(home.path()).unwrap();
+        let gone = std::fs::read_to_string(config_path(home.path())).unwrap_or_default();
+        assert!(!gone.contains("innerwarden"), "{gone}");
     }
 
     /// A file with no `hooks:` gets a block of its own at the end, marked,

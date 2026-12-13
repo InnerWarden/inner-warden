@@ -1064,6 +1064,111 @@ fn the_notice_is_never_waited_for_and_off_sends_nothing() {
     assert!(off.asked().is_empty(), "{:?}", off.asked());
 }
 
+/// The files that hold each agent's lines, and the key of the line after
+/// a tool ran in each.
+fn after_wired(host: &Host) -> [(bool, String); 3] {
+    let home = host.home();
+    let json = |rel: &str| -> Value {
+        std::fs::read_to_string(home.join(rel))
+            .ok()
+            .and_then(|t| serde_json::from_str(&t).ok())
+            .unwrap_or(Value::Null)
+    };
+    let codex = json(".codex/hooks.json");
+    let gemini = json(".gemini/settings.json");
+    let hermes = std::fs::read_to_string(home.join(".hermes/config.yaml")).unwrap_or_default();
+    let line_of = |settings: &Value, event: &str| -> String {
+        settings["hooks"][event]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .flat_map(|g| g["hooks"].as_array().cloned().unwrap_or_default())
+            .filter_map(|h| h["command"].as_str().map(str::to_string))
+            .find(|c| c.contains("innerwarden"))
+            .unwrap_or_default()
+    };
+    [
+        (
+            !line_of(&codex, "PostToolUse").is_empty()
+                && line_of(&codex, "PostToolUse") == line_of(&codex, "PreToolUse"),
+            line_of(&codex, "PostToolUse"),
+        ),
+        (
+            !line_of(&gemini, "AfterTool").is_empty()
+                && line_of(&gemini, "AfterTool") == line_of(&gemini, "BeforeTool"),
+            line_of(&gemini, "AfterTool"),
+        ),
+        (hermes.contains("post_tool_call:"), hermes),
+    ]
+}
+
+/// The line after a tool ran is wired for Codex, Gemini and Hermes only
+/// while Pro's second check is on (its marker on this host): `agents
+/// connect` wires it then and not otherwise, and `agents second-check`
+/// (what Pro runs when its second check is switched on or off, installed
+/// or removed) brings it in line both ways and changes nothing else. A
+/// host with the Community guard alone never gets it.
+///
+/// FAILS ON REVERT of `set_after` in `connect_hook_and_proxy` and
+/// `connect_hermes`, and of `agents second-check`.
+#[test]
+fn the_line_after_a_tool_is_wired_only_while_the_second_check_is_on() {
+    let host = Host::new();
+    let home = host.home();
+    for dir in [".codex", ".gemini", ".hermes"] {
+        std::fs::create_dir_all(home.join(dir)).unwrap();
+    }
+    let agents = |pro: Pro, args: &[&str]| {
+        let mut all = vec!["agents"];
+        all.extend_from_slice(args);
+        host.run(host.command(pro, &all, &[]), "")
+    };
+    for agent in ["codex", "gemini", "hermes"] {
+        let out = agents(Pro::Off, &["connect", agent]);
+        assert_ne!(out.code, Some(2), "{agent}: {out:?}");
+    }
+    assert!(
+        after_wired(&host).iter().all(|(on, _)| !on),
+        "no marker, no line after a tool: {:?}",
+        after_wired(&host)
+    );
+    let snapshot = |rel: &str| std::fs::read(home.join(rel)).unwrap_or_default();
+    let files = [
+        ".codex/hooks.json",
+        ".gemini/settings.json",
+        ".hermes/config.yaml",
+    ];
+    let connected: Vec<Vec<u8>> = files.iter().map(|f| snapshot(f)).collect();
+    let on = agents(Pro::On(1), &["second-check"]);
+    assert_eq!(on.code, Some(0), "{on:?}");
+    for (agent, (wired, line)) in ["codex", "gemini", "hermes"].iter().zip(after_wired(&host)) {
+        assert!(wired, "{agent}: {line} | {on:?}");
+        // Codex is asked to trust the line; with no Codex to ask (this
+        // host), the line says it is written and not run yet.
+        assert!(
+            on.stdout.lines().any(|l| l.starts_with(&format!("{agent}: "))
+                && l.contains("after each tool call")),
+            "{on:?}"
+        );
+    }
+    let again = agents(Pro::On(1), &["second-check"]);
+    assert!(again.stdout.contains("Nothing to change"), "{again:?}");
+    let off = agents(Pro::Off, &["second-check"]);
+    assert_eq!(off.code, Some(0), "{off:?}");
+    for (f, before) in files.iter().zip(&connected) {
+        assert_eq!(&snapshot(f), before, "{f}: back to the connected file");
+    }
+    // A connect with the second check on wires it too.
+    for agent in ["codex", "gemini", "hermes"] {
+        agents(Pro::On(1), &["connect", agent]);
+    }
+    assert!(
+        after_wired(&host).iter().all(|(on, _)| *on),
+        "{:?}",
+        after_wired(&host)
+    );
+}
+
 fn percentile(sorted: &[f64], q: f64) -> f64 {
     sorted[((sorted.len() as f64 * q) as usize).min(sorted.len() - 1)]
 }

@@ -65,11 +65,12 @@ use serde_json::{json, Value};
 pub const SECOND_FLOOR_PATH: &str = "/api/agent/second-floor";
 
 /// The file Pro keeps while its second check is on.
-pub const MARKER: &str = "/run/innerwarden/second-floor.json";
+pub const MARKER: &str = innerwarden_agent_guard::agent_hooks::SECOND_CHECK_MARKER;
 
 /// Another marker path, for this binary's own tests (debug builds only).
 #[cfg(debug_assertions)]
-pub const MARKER_TEST_ENV: &str = "IW_TEST_SECOND_FLOOR_MARKER";
+pub const MARKER_TEST_ENV: &str =
+    innerwarden_agent_guard::agent_hooks::SECOND_CHECK_MARKER_TEST_ENV;
 
 /// The agents whose hook asks, each with the event its hook line is called
 /// on: the agents Pro has a session reader for, named as their `--agent`
