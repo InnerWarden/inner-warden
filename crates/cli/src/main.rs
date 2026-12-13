@@ -2888,6 +2888,9 @@ fn cmd_hook_screen(rest: &[String]) -> std::process::ExitCode {
             &call,
             &result,
         );
+        // Pro's second check reads the result before the next call: told,
+        // never waited for (`second_floor_io::observe`).
+        second_floor_io::observe(&buf, agent_flag(rest).as_deref());
         return std::process::ExitCode::SUCCESS;
     }
 

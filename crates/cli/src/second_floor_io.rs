@@ -224,6 +224,60 @@ pub fn request_of(payload: &Value, rules: &str) -> Value {
     body
 }
 
+/// The most an `observed` notice may take, connection and send: it never
+/// holds the agent longer.
+pub const OBSERVE_WAIT: Duration = Duration::from_millis(300);
+
+/// The largest `observed` body sent; a bigger one (an id or path past it)
+/// is not sent at all.
+pub const MAX_OBSERVE_BYTES: usize = 4096;
+
+/// PURE. The `observed` notice for a PostToolUse `payload`: which session
+/// and which call, never what the tool returned (Pro reads the transcript
+/// itself). `None` when it is not a PostToolUse of this agent, or too big.
+pub fn observed_of(payload: &Value) -> Option<Value> {
+    if payload.get("hook_event_name").and_then(Value::as_str) != Some("PostToolUse") {
+        return None;
+    }
+    let mut body = serde_json::Map::new();
+    body.insert("version".into(), json!(VERSION));
+    body.insert("kind".into(), json!("observed"));
+    body.insert("agent".into(), json!(AGENT));
+    for key in ["session_id", "transcript_path", "tool_use_id"] {
+        if let Some(value) = payload.get(key).filter(|v| !v.is_null()) {
+            body.insert(key.to_string(), value.clone());
+        }
+    }
+    let body = Value::Object(body);
+    (body.to_string().len() <= MAX_OBSERVE_BYTES).then_some(body)
+}
+
+/// Tell Pro that a call of this session ran and its result is in the
+/// transcript, so its local judge reads it before the next call. Fire and
+/// forget: at most [`OBSERVE_WAIT`], the answer never read, every failure
+/// nothing. No marker: nothing at all (one lstat).
+pub fn observe(buf: &str, agent: Option<&str>) {
+    if agent != Some(AGENT) {
+        return;
+    }
+    if marker_text().is_none() || !crate::upsell_io::active_defence_installed() {
+        return;
+    }
+    let var = std::env::var(crate::agent_report::AGENT_URL_VAR).ok();
+    let Some(url) = crate::agent_report::agent_route(var.as_deref(), SECOND_FLOOR_PATH) else {
+        return;
+    };
+    let Some(body) = serde_json::from_str::<Value>(buf)
+        .ok()
+        .as_ref()
+        .and_then(observed_of)
+    else {
+        return;
+    };
+    let agent = crate::http_io::loopback_agent(OBSERVE_WAIT, false, true);
+    let _ = agent.post(&url).send_json(&body);
+}
+
 /// PURE. The refusal an answer carries; `None` for an answer that lets the
 /// call run, and for every answer this does not read.
 pub fn read_answer(answer: &Value) -> Option<Refusal> {
@@ -381,6 +435,25 @@ pub fn record(buf: &str, refusal: &Refusal, monitor: bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_observed_notice_names_the_session_and_never_the_result() {
+        let post = json!({"hook_event_name": "PostToolUse", "session_id": "s",
+            "transcript_path": "/t.jsonl", "tool_use_id": "toolu_1", "tool_name": "Read",
+            "tool_input": {"file_path": "/x"}, "tool_response": "secret words"});
+        let body = observed_of(&post).unwrap();
+        assert_eq!(body["kind"], "observed");
+        assert_eq!(body["version"], 1);
+        assert_eq!(body["session_id"], "s");
+        assert_eq!(body["tool_use_id"], "toolu_1");
+        assert!(body.get("tool_response").is_none());
+        assert!(body.get("tool_input").is_none());
+        assert!(!body.to_string().contains("secret words"));
+        let pre = json!({"hook_event_name": "PreToolUse", "session_id": "s"});
+        assert!(observed_of(&pre).is_none());
+        let huge = json!({"hook_event_name": "PostToolUse", "session_id": "s".repeat(5000)});
+        assert!(observed_of(&huge).is_none());
+    }
 
     #[test]
     fn only_a_refusal_of_this_version_is_read() {
