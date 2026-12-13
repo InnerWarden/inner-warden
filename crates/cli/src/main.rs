@@ -61,6 +61,7 @@ mod record_health;
 mod record_pending;
 mod release_verify;
 mod safer_alternative;
+mod second_floor_io;
 mod second_opinion;
 mod second_opinion_io;
 mod serve_owner;
@@ -2902,7 +2903,12 @@ fn cmd_hook_screen(rest: &[String]) -> std::process::ExitCode {
         posture: hook_posture(monitor, block_review),
     };
     let screened = match screen_shell(&buf, rest, &options) {
-        ShellScreen::Nothing => return std::process::ExitCode::SUCCESS,
+        // A tool with no command the rules read: Pro's second check may
+        // still refuse it.
+        ShellScreen::Nothing => {
+            return second_floor_refuses(&buf, rest, monitor, demo, "allow")
+                .unwrap_or(std::process::ExitCode::SUCCESS)
+        }
         ShellScreen::Unreadable(why) => return hook_unreadable(&buf, rest, why, monitor),
         ShellScreen::ProfilesInvalid(why) => return hook_profiles_invalid(&why),
         ShellScreen::Screened(screened) => screened,
@@ -2971,7 +2977,12 @@ fn cmd_hook_screen(rest: &[String]) -> std::process::ExitCode {
         // A refusal the default posture does not hold, or a review outside
         // the high-certainty class in either posture, runs. It is in the
         // record, and the agent shows the person one line. No ask and no
-        // exit 2: an agent never waits for a person.
+        // exit 2: an agent never waits for a person. Pro's second check is
+        // asked first, after the posture: a refusal of its own is not one
+        // the posture lowers.
+        if let Some(exit) = second_floor_refuses(&buf, rest, monitor, demo, "warn") {
+            return exit;
+        }
         let line = innerwarden_agent_guard::posture::warning_line_for(&verdict);
         if warn_agent(agent_flag(rest).as_deref(), &line) {
             HOOK_ANSWERED.store(true, std::sync::atomic::Ordering::SeqCst);
@@ -2991,9 +3002,50 @@ fn cmd_hook_screen(rest: &[String]) -> std::process::ExitCode {
         eprintln!("{}", review_refusal_line(expl));
         eprintln!("{}", hook_block_remedy(&verdict));
         std::process::ExitCode::from(2)
-    } else {
+    } else if monitor && would_block_under_policy {
+        // Monitor runs what the rules refuse: never asked about, as in
+        // enforce.
         std::process::ExitCode::SUCCESS
+    } else {
+        second_floor_refuses(&buf, rest, monitor, demo, "allow")
+            .unwrap_or(std::process::ExitCode::SUCCESS)
     }
+}
+
+/// Pro's second check of a call the rules let run (`rules`: `"allow"`, or
+/// `"warn"` for one that runs with a warning): `Some(2)` when it refuses it,
+/// with its reason on stderr for the agent. In monitor a refusal is said and
+/// recorded, and the call runs. A `demo` call is not asked. Every other end
+/// is `None`: the hook answers as it would have
+/// ([`second_floor_io`]).
+fn second_floor_refuses(
+    buf: &str,
+    rest: &[String],
+    monitor: bool,
+    demo: bool,
+    rules: &str,
+) -> Option<std::process::ExitCode> {
+    if demo {
+        return None;
+    }
+    let refusal = second_floor_io::ask(buf, agent_flag(rest).as_deref(), rules)?;
+    let tool = serde_json::from_str::<serde_json::Value>(buf)
+        .ok()
+        .and_then(|p| {
+            p.get("tool_name")
+                .and_then(|t| t.as_str())
+                .map(str::to_string)
+        })
+        .unwrap_or_else(|| "tool".to_string());
+    second_floor_io::record(buf, &refusal, monitor);
+    if monitor {
+        eprintln!("{}", second_floor_io::monitor_line(&tool, &refusal));
+        return None;
+    }
+    let line = second_floor_io::refusal_line(&tool, &refusal);
+    eprintln!("{line}");
+    note_refusal(line);
+    Some(std::process::ExitCode::from(2))
 }
 
 /// PURE. Whether an enforcing line lets a screened call run with a
@@ -4092,7 +4144,10 @@ fn screen_file_tool(
             if demo {
                 println!("{}", demo::hook_report(Some("allow"), false, None));
             }
-            std::process::ExitCode::SUCCESS
+            // A file change the rules let through: Pro's second check may
+            // still refuse it.
+            second_floor_refuses(buf, rest, monitor, demo, "allow")
+                .unwrap_or(std::process::ExitCode::SUCCESS)
         }),
     )
 }
