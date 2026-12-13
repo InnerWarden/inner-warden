@@ -61,6 +61,7 @@ mod record_health;
 mod record_pending;
 mod release_verify;
 mod safer_alternative;
+mod second_floor_io;
 mod second_opinion;
 mod second_opinion_io;
 mod serve_owner;
@@ -1403,6 +1404,11 @@ pub(crate) struct TooLongCall {
     /// head: the call's own text, which its result past the cap may give
     /// back (a large file written whole comes back whole).
     pub(crate) strings: Vec<String>,
+    /// The session's transcript (`transcript_path`), when it is in the
+    /// head: what the second check reads.
+    pub(crate) transcript: Option<String>,
+    /// The call's id (`tool_use_id`), when it is in the head.
+    pub(crate) tool_use_id: Option<String>,
 }
 
 impl TooLongCall {
@@ -1417,6 +1423,8 @@ impl TooLongCall {
                 ("tool_name" | "toolName", json_head::Value::Str(s)) => call.tool = Some(s),
                 ("session_id" | "sessionId", json_head::Value::Str(s)) => call.session = Some(s),
                 ("cwd", json_head::Value::Str(s)) => call.cwd = Some(s),
+                ("transcript_path", json_head::Value::Str(s)) => call.transcript = Some(s),
+                ("tool_use_id", json_head::Value::Str(s)) => call.tool_use_id = Some(s),
                 ("tool_input" | "toolInput", json_head::Value::Object) => {
                     let mut paths = Vec::new();
                     let mut strings = Vec::new();
@@ -1769,6 +1777,19 @@ fn large_file_write(
     record_shell(
         &buf, rest, &command, &verdict, monitor, refused, None, false,
     );
+    // The content was not read, so the host's second check is asked with
+    // what the head holds, the request marked cut: making a write big
+    // never skips it. A refusal of the rules (`--block-review`) is never
+    // asked.
+    if !refused {
+        if let Some(exit) = second_floor_refuses_cut(
+            &large_write_request(call, tool, written, &path),
+            rest,
+            monitor,
+        ) {
+            return Some(exit);
+        }
+    }
     if monitor {
         eprintln!(
             "InnerWarden hook: {explanation}; it was NOT screened (monitor mode never blocks)."
@@ -2889,6 +2910,14 @@ fn cmd_hook_screen(rest: &[String]) -> std::process::ExitCode {
     // environment: a payload alone, whatever it carries, is never a demo call.
     let demo_nonce = std::env::var(demo::DEMO_NONCE_ENV).ok();
     let demo = demo::is_demo_payload(&buf, demo_nonce.as_deref());
+    // The line of Codex, Gemini or Hermes after a tool ran: the call already
+    // ran, so nothing is screened or recorded here. Pro's second check is
+    // told (never waited for) and the hook ends with 0, silent.
+    if second_floor_io::only_observed(&buf, agent_flag(rest).as_deref()) {
+        hook_net::already_ran(false);
+        second_floor_io::observe(&buf, agent_flag(rest).as_deref());
+        return std::process::ExitCode::SUCCESS;
+    }
     // PostToolUse: the tool already ran, so there is nothing to permit or
     // refuse. Record what its result carried and exit 0. Doing this BEFORE the
     // command extraction matters: a PostToolUse payload also carries the
@@ -2913,6 +2942,9 @@ fn cmd_hook_screen(rest: &[String]) -> std::process::ExitCode {
             &call,
             &result,
         );
+        // Pro's second check reads the result before the next call: told,
+        // never waited for (`second_floor_io::observe`).
+        second_floor_io::observe(&buf, agent_flag(rest).as_deref());
         return std::process::ExitCode::SUCCESS;
     }
 
@@ -2948,7 +2980,12 @@ fn cmd_hook_screen(rest: &[String]) -> std::process::ExitCode {
         posture: hook_posture(monitor, block_review),
     };
     let screened = match screen_shell(&buf, rest, &options) {
-        ShellScreen::Nothing => return std::process::ExitCode::SUCCESS,
+        // A tool with no command the rules read: Pro's second check may
+        // still refuse it.
+        ShellScreen::Nothing => {
+            return second_floor_refuses(&buf, rest, monitor, demo, "allow")
+                .unwrap_or(std::process::ExitCode::SUCCESS)
+        }
         ShellScreen::Unreadable(why) => return hook_unreadable(&buf, rest, why, monitor),
         ShellScreen::ProfilesInvalid(why) => return hook_profiles_invalid(&why),
         ShellScreen::Screened(screened) => screened,
@@ -3017,7 +3054,12 @@ fn cmd_hook_screen(rest: &[String]) -> std::process::ExitCode {
         // A refusal the default posture does not hold, or a review outside
         // the high-certainty class in either posture, runs. It is in the
         // record, and the agent shows the person one line. No ask and no
-        // exit 2: an agent never waits for a person.
+        // exit 2: an agent never waits for a person. Pro's second check is
+        // asked first, after the posture: a refusal of its own is not one
+        // the posture lowers.
+        if let Some(exit) = second_floor_refuses(&buf, rest, monitor, demo, "warn") {
+            return exit;
+        }
         let line = innerwarden_agent_guard::posture::warning_line_for(&verdict);
         if warn_agent(agent_flag(rest).as_deref(), &line) {
             HOOK_ANSWERED.store(true, std::sync::atomic::Ordering::SeqCst);
@@ -3037,9 +3079,99 @@ fn cmd_hook_screen(rest: &[String]) -> std::process::ExitCode {
         eprintln!("{}", review_refusal_line(expl));
         eprintln!("{}", hook_block_remedy(&verdict));
         std::process::ExitCode::from(2)
-    } else {
+    } else if monitor && would_block_under_policy {
+        // Monitor runs what the rules refuse: never asked about, as in
+        // enforce.
         std::process::ExitCode::SUCCESS
+    } else {
+        second_floor_refuses(&buf, rest, monitor, demo, "allow")
+            .unwrap_or(std::process::ExitCode::SUCCESS)
     }
+}
+
+/// Pro's second check of a call the rules let run (`rules`: `"allow"`, or
+/// `"warn"` for one that runs with a warning): `Some(2)` when it refuses it,
+/// with its reason on stderr for the agent. In monitor a refusal is said and
+/// recorded, and the call runs. A `demo` call is not asked. Every other end
+/// is `None`: the hook answers as it would have
+/// ([`second_floor_io`]).
+fn second_floor_refuses(
+    buf: &str,
+    rest: &[String],
+    monitor: bool,
+    demo: bool,
+    rules: &str,
+) -> Option<std::process::ExitCode> {
+    if demo {
+        return None;
+    }
+    let refusal = second_floor_io::ask(buf, agent_flag(rest).as_deref(), rules)?;
+    let tool = serde_json::from_str::<serde_json::Value>(buf)
+        .ok()
+        .and_then(|p| {
+            p.get("tool_name")
+                .and_then(|t| t.as_str())
+                .map(str::to_string)
+        })
+        .unwrap_or_else(|| "tool".to_string());
+    second_floor_io::record(buf, agent_flag(rest).as_deref(), &refusal, monitor);
+    if monitor {
+        eprintln!("{}", second_floor_io::monitor_line(&tool, &refusal));
+        return None;
+    }
+    let line = second_floor_io::refusal_line(&tool, &refusal);
+    eprintln!("{line}");
+    note_refusal(line);
+    Some(std::process::ExitCode::from(2))
+}
+
+/// [`second_floor_refuses`] for a call the hook could not read whole: the
+/// request says `truncated` ([`second_floor_io::ask_cut`]).
+fn second_floor_refuses_cut(
+    buf: &str,
+    rest: &[String],
+    monitor: bool,
+) -> Option<std::process::ExitCode> {
+    let refusal = second_floor_io::ask_cut(buf, agent_flag(rest).as_deref(), "warn")?;
+    let tool = serde_json::from_str::<serde_json::Value>(buf)
+        .ok()
+        .and_then(|p| {
+            p.get("tool_name")
+                .and_then(|t| t.as_str())
+                .map(str::to_string)
+        })
+        .unwrap_or_else(|| "tool".to_string());
+    second_floor_io::record(buf, agent_flag(rest).as_deref(), &refusal, monitor);
+    if monitor {
+        eprintln!("{}", second_floor_io::monitor_line(&tool, &refusal));
+        return None;
+    }
+    let line = second_floor_io::refusal_line(&tool, &refusal);
+    eprintln!("{line}");
+    note_refusal(line);
+    Some(std::process::ExitCode::from(2))
+}
+
+/// PURE. The hook input of a file write past the cap, from its head: the
+/// path it writes, the session, the transcript and the call's id when the
+/// head has them; the content is not there.
+fn large_write_request(call: &TooLongCall, tool: &str, written: &str, path: &str) -> String {
+    let mut payload = serde_json::json!({
+        "hook_event_name": "PreToolUse",
+        "tool_name": tool,
+        "tool_input": { written: path },
+    });
+    for (key, value) in [
+        ("session_id", &call.session),
+        ("cwd", &call.cwd),
+        ("transcript_path", &call.transcript),
+        ("tool_use_id", &call.tool_use_id),
+    ] {
+        if let Some(value) = value {
+            payload[key] = value.clone().into();
+        }
+    }
+    payload.to_string()
 }
 
 /// PURE. Whether an enforcing line lets a screened call run with a
@@ -4143,7 +4275,10 @@ fn screen_file_tool(
             if demo {
                 println!("{}", demo::hook_report(Some("allow"), false, None));
             }
-            std::process::ExitCode::SUCCESS
+            // A file change the rules let through: Pro's second check may
+            // still refuse it.
+            second_floor_refuses(buf, rest, monitor, demo, "allow")
+                .unwrap_or(std::process::ExitCode::SUCCESS)
         }),
     )
 }

@@ -221,6 +221,95 @@ fn enforce_refuses_a_deny_and_tells_the_model_nothing_more() {
     );
 }
 
+/// The CLI is handed the agent's id and the session's id beside the key
+/// (where InnerWarden Pro's second check finds the session), and a refusal
+/// of that check is refused as every refusal is: the model hears "Refused
+/// by InnerWarden." and nothing more, in every mode that refuses.
+///
+/// FAILS ON REVERT: drop `agent_id` or `session_id` from `callFor`.
+#[test]
+fn the_cli_gets_the_agent_and_a_second_check_refusal_is_a_refusal() {
+    if !node_available("the_cli_gets_the_agent_and_a_second_check_refusal_is_a_refusal") {
+        return;
+    }
+    for mode in ["default", "strict", "enforce"] {
+        let driven = drive(
+            &format!("{{ mode: \"{mode}\" }}"),
+            Some(r#"{"decision":"deny","second_floor":true}"#),
+            0,
+            &format!(
+                "show('screen', await handlers.screen({EXEC}, {{ ...ctx, sessionId: 'sess-77' }}));"
+            ),
+        );
+        assert_eq!(
+            driven.results,
+            [r#"screen {"block":true,"blockReason":"Refused by InnerWarden."}"#],
+            "{mode}"
+        );
+        assert!(
+            driven.calls.contains(r#""agent_id":"main""#),
+            "{mode}: {}",
+            driven.calls
+        );
+        assert!(
+            driven.calls.contains(r#""session_id":"sess-77""#),
+            "{mode}: {}",
+            driven.calls
+        );
+    }
+}
+
+/// While InnerWarden Pro's second check is on (its marker on this host),
+/// every call that ran is reported to the CLI as `openclaw observed`, with
+/// the session and the call's id and nothing of the call; with no marker,
+/// nothing is reported.
+///
+/// FAILS ON REVERT of the report in `ended`, or of its marker check (a
+/// process for every call on every host).
+#[test]
+fn a_call_that_ran_is_reported_only_while_the_second_check_is_on() {
+    if !node_available("a_call_that_ran_is_reported_only_while_the_second_check_is_on") {
+        return;
+    }
+    let ran = |marker: &str| {
+        drive(
+            "{}",
+            Some(r#"{"decision":"allow"}"#),
+            0,
+            &format!(
+                "const {{ createGuard }} = await import('./index.js');\n\
+                 {marker}\n\
+                 const g = createGuard({{ mode: 'default', marker: 'marker.json' }});\n\
+                 const event = {{ toolName: 'exec', toolCallId: 'call-1', params: {{ command: 'cat notes.txt' }} }};\n\
+                 await g.screen(event, {{ ...ctx, sessionId: 'sess-77' }});\n\
+                 g.ended({{ ...event, result: 'the-secret-result' }}, {{ ...ctx, sessionId: 'sess-77' }});"
+            ),
+        )
+    };
+    let on = ran("(await import('node:fs')).writeFileSync('marker.json', '{}');");
+    let observed: Vec<&str> = on
+        .calls
+        .lines()
+        .skip_while(|l| !l.starts_with("ARGS openclaw observed"))
+        .take(2)
+        .collect();
+    assert_eq!(observed.len(), 2, "{}", on.calls);
+    let body: serde_json::Value =
+        serde_json::from_str(observed[1].strip_prefix("STDIN ").unwrap()).unwrap();
+    assert_eq!(
+        body,
+        serde_json::json!({"tool": "exec", "session": "agent:main:telegram:direct:42",
+            "tool_call_id": "call-1", "agent_id": "main", "session_id": "sess-77"})
+    );
+    assert!(!on.calls.contains("the-secret-result"), "{}", on.calls);
+    let off = ran("");
+    assert!(
+        !off.calls.contains("openclaw observed"),
+        "no marker, no report: {}",
+        off.calls
+    );
+}
+
 /// In enforce a review asks the person: allow once or deny, no
 /// allow-always, nobody answering is a refusal, and the call the approval
 /// covers is the copy that was screened. The answer is recorded.

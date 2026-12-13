@@ -582,6 +582,33 @@ fn an_upgrade_keeps_a_plugin_laid_in_monitor() {
     assert!(status.contains("the plugin refuses nothing"), "{status}");
 }
 
+/// The entry 1.6.19 shipped, which does not hand the agent's id over, is
+/// one an upgrade replaces: left in place, InnerWarden Pro's second check
+/// could not find an upgraded host's OpenClaw sessions.
+///
+/// FAILS ON REVERT: take the 1.6.19 digest out of `FILES` and the old entry
+/// is named as changed and left.
+#[test]
+fn an_upgrade_replaces_the_entry_1_6_19_shipped() {
+    let host = Host::new();
+    host.run(&["agents", "connect", "openclaw"], "");
+    let entry = host
+        .home()
+        .join(".openclaw/extensions/innerwarden-guard/index.js");
+    std::fs::write(
+        &entry,
+        include_str!("fixtures/openclaw-guard-1.6.19/index.js"),
+    )
+    .unwrap();
+    let out = host.run(&["observe", "refresh"], "");
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    assert_eq!(
+        std::fs::read_to_string(&entry).unwrap(),
+        include_str!("../assets/openclaw-guard/index.js"),
+        "{out:?}"
+    );
+}
+
 /// Inside OpenClaw's own exec shell, lowering the guard is refused by the
 /// CLI itself, whatever the hook saw.
 #[test]

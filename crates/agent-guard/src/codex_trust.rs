@@ -43,6 +43,11 @@ const EVENT_KEY: &str = "pre_tool_use";
 /// The same event as the app-server lists it.
 const EVENT_LISTED: &str = "preToolUse";
 
+/// The event after a tool ran, as the app-server lists it: the line the
+/// guard wires there only while InnerWarden Pro's second check is on
+/// ([`crate::agent_hooks::set_after`]).
+pub const AFTER_EVENT_LISTED: &str = "postToolUse";
+
 /// How long [`grant`] gives Codex for the whole exchange: start, three
 /// answers and one write. One bound for all of it, so a Codex that hangs
 /// costs `agents connect` this long once and never longer.
@@ -284,6 +289,19 @@ pub fn grant(
     command: &str,
     wait: Duration,
 ) -> Result<(), GrantError> {
+    grant_for(codex, home, hooks_file, command, EVENT_LISTED, wait)
+}
+
+/// [`grant`] for the hook of ours listed under `event` (as the app-server
+/// names it: `preToolUse`, [`AFTER_EVENT_LISTED`]).
+pub fn grant_for(
+    codex: &[OsString],
+    home: &Path,
+    hooks_file: &Path,
+    command: &str,
+    event: &str,
+    wait: Duration,
+) -> Result<(), GrantError> {
     let (program, leading) = codex.split_first().ok_or(GrantError::NotStarted)?;
     // A Codex that ends before it reads (a crash, a program in front of the
     // real one) closes the pipe the requests go down: the write must fail and
@@ -298,7 +316,7 @@ pub fn grant(
         .stderr(Stdio::null())
         .spawn()
         .map_err(|_| GrantError::NotStarted)?;
-    let outcome = exchange(&mut child, home, hooks_file, command, wait);
+    let outcome = exchange(&mut child, home, hooks_file, command, event, wait);
     let _ = child.kill();
     let _ = child.wait();
     outcome
@@ -342,6 +360,7 @@ fn exchange(
     home: &Path,
     hooks_file: &Path,
     command: &str,
+    event: &str,
     wait: Duration,
 ) -> Result<(), GrantError> {
     let stdin = child.stdin.take().ok_or(GrantError::NotStarted)?;
@@ -392,6 +411,7 @@ fn exchange(
         &talk.ask(1, "hooks/list", scope.clone())?,
         hooks_file,
         command,
+        event,
     )
     .ok_or(GrantError::NotListed)?;
     if !listed.trusted {
@@ -415,8 +435,13 @@ fn exchange(
         if saved.get("status").and_then(Value::as_str) != Some("ok") {
             return Err(GrantError::Refused);
         }
-        listed = find_listed(&talk.ask(3, "hooks/list", scope)?, hooks_file, command)
-            .ok_or(GrantError::NotListed)?;
+        listed = find_listed(
+            &talk.ask(3, "hooks/list", scope)?,
+            hooks_file,
+            command,
+            event,
+        )
+        .ok_or(GrantError::NotListed)?;
     }
     match (listed.trusted, listed.enabled) {
         (true, true) => Ok(()),
@@ -433,9 +458,9 @@ struct Listed {
     enabled: bool,
 }
 
-/// Find our hook in the result of `hooks/list`: the `PreToolUse` hook with our
-/// command that comes from our file.
-fn find_listed(result: &Value, hooks_file: &Path, command: &str) -> Option<Listed> {
+/// Find our hook in the result of `hooks/list`: the hook listed under `event`
+/// with our command that comes from our file.
+fn find_listed(result: &Value, hooks_file: &Path, command: &str, event: &str) -> Option<Listed> {
     let hook = result
         .get("data")?
         .as_array()?
@@ -443,7 +468,7 @@ fn find_listed(result: &Value, hooks_file: &Path, command: &str) -> Option<Liste
         .filter_map(|scope| scope.get("hooks").and_then(Value::as_array))
         .flatten()
         .find(|hook| {
-            hook.get("eventName").and_then(Value::as_str) == Some(EVENT_LISTED)
+            hook.get("eventName").and_then(Value::as_str) == Some(event)
                 && hook.get("command").and_then(Value::as_str) == Some(command)
                 && hook
                     .get("sourcePath")
@@ -792,11 +817,14 @@ mod tests {
             hook("later", "postToolUse", "ours"),
             hook("ours", EVENT_LISTED, "ours"),
         ]}]});
-        let listed = find_listed(&result, file, "ours").expect("ours is listed");
+        let listed = find_listed(&result, file, "ours", EVENT_LISTED).expect("ours is listed");
         assert_eq!(
             (listed.key.as_str(), listed.hash.as_str()),
             ("ours", "sha256:ours")
         );
+        // The line after a tool ran is found under its own event.
+        let after = find_listed(&result, file, "ours", AFTER_EVENT_LISTED).expect("listed");
+        assert_eq!(after.key, "later");
     }
 
     // Every case runs the stand-in through `/bin/sh` ([`FAKE_APP_SERVER`]).

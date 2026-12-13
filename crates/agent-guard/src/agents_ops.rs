@@ -1614,6 +1614,14 @@ fn connect_hermes(
                 .map(|line| format!("      {line}")),
         );
     }
+    // The line after a tool ran: only while InnerWarden Pro's second check
+    // is on, on this host.
+    match hermes_hook::set_after(home, agent_hooks::second_check_on()) {
+        Ok(after) => lines.extend(agent_hooks::after_line(name, &after)),
+        Err(error) => lines.push(format!(
+            "      {name}: the line after each tool call could not be set: {error}"
+        )),
+    }
     ConnectResult::new(effect, lines.join("\n"))
 }
 
@@ -1816,6 +1824,15 @@ fn connect_hook_and_proxy(
                 .into_iter()
                 .map(|note| format!("      {note}")),
         );
+        // The line after a tool ran: only while InnerWarden Pro's second
+        // check is on, on this host.
+        match agent_hooks::set_after(home, spec, agent_hooks::second_check_on(), codex.as_deref()) {
+            Ok(after) => lines.extend(agent_hooks::after_line(&r.name, &after)),
+            Err(error) => lines.push(format!(
+                "      {}: the line after each tool call could not be set: {error}",
+                r.name
+            )),
+        }
     }
     ConnectResult {
         hook_stopped,
