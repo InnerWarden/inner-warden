@@ -467,7 +467,7 @@ impl ServerCertVerifier for PinnedKey {
 }
 
 fn client_config(pin: [u8; 32]) -> Option<rustls::ClientConfig> {
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = innerwarden_agent_guard::tls::crypto_provider();
     let verifier = Arc::new(PinnedKey {
         pin,
         provider: provider.clone(),
@@ -594,9 +594,9 @@ mod tests {
         delay: Duration,
     ) -> (String, [u8; 32], JoinHandle<Option<Vec<u8>>>) {
         let (cert, key, pin) = certificate();
-        let config = rustls::ServerConfig::builder_with_provider(Arc::new(
-            rustls::crypto::ring::default_provider(),
-        ))
+        let config = rustls::ServerConfig::builder_with_provider(
+            innerwarden_agent_guard::tls::crypto_provider(),
+        )
         .with_safe_default_protocol_versions()
         .unwrap()
         .with_no_client_auth()
@@ -966,9 +966,9 @@ mod tests {
     fn a_server_that_drips_its_answer_is_withheld_within_the_bound() {
         let (cert, key, pin) = certificate();
         let config = Arc::new(
-            rustls::ServerConfig::builder_with_provider(Arc::new(
-                rustls::crypto::ring::default_provider(),
-            ))
+            rustls::ServerConfig::builder_with_provider(
+                innerwarden_agent_guard::tls::crypto_provider(),
+            )
             .with_safe_default_protocol_versions()
             .unwrap()
             .with_no_client_auth()

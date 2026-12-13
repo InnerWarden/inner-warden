@@ -23,9 +23,26 @@ use std::time::Duration;
 /// `.timeout()` on the request builder was the same total bound.
 pub fn agent_with_timeout(timeout: Duration) -> ureq::Agent {
     ureq::Agent::config_builder()
+        .tls_config(tls_config().build())
         .timeout_global(Some(timeout))
         .build()
         .into()
+}
+
+/// An agent with ureq's defaults and no bound of its own, for a download
+/// whose size is bounded by the reader instead (`upgrade`).
+pub fn default_agent() -> ureq::Agent {
+    ureq::Agent::config_builder()
+        .tls_config(tls_config().build())
+        .build()
+        .into()
+}
+
+/// The TLS config every agent here starts from: ureq's defaults over the
+/// workspace's one crypto provider. ureq is built without a provider of its
+/// own, so an agent without this one panics on its first `https://` request.
+fn tls_config() -> ureq::tls::TlsConfigBuilder {
+    innerwarden_agent_guard::tls::ureq_tls_config()
 }
 
 /// An agent for a listener on this host (InnerWarden Pro's agent, the
@@ -60,18 +77,17 @@ fn loopback_agent_from(
     status_as_error: bool,
     own_certificate: bool,
 ) -> ureq::Agent {
-    let mut config = base
-        .timeout_global(Some(timeout))
+    let tls = if own_certificate {
+        tls_config().disable_verification(true)
+    } else {
+        tls_config()
+    };
+    base.timeout_global(Some(timeout))
         .http_status_as_error(status_as_error)
-        .proxy(None);
-    if own_certificate {
-        config = config.tls_config(
-            ureq::tls::TlsConfig::builder()
-                .disable_verification(true)
-                .build(),
-        );
-    }
-    config.build().into()
+        .proxy(None)
+        .tls_config(tls.build())
+        .build()
+        .into()
 }
 
 /// An agent for a request that carries what the guard read off this
@@ -110,6 +126,7 @@ fn account_agent_with(
         ),
     };
     Ok(ureq::Agent::config_builder()
+        .tls_config(tls_config().build())
         .timeout_global(Some(timeout))
         .http_status_as_error(status_as_error)
         .proxy(proxy)
