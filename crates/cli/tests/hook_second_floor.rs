@@ -59,8 +59,79 @@ struct Daemon {
     stop: Arc<AtomicBool>,
 }
 
+/// Read one request from `stream`, keep it, wait `delay`, answer.
+fn serve_one(
+    stream: &mut (impl Read + Write),
+    kept: &Mutex<Vec<(String, Value)>>,
+    status: u16,
+    body: &str,
+    delay: Duration,
+) {
+    let mut seen = Vec::new();
+    let mut buf = [0u8; 8192];
+    while !whole_request(&seen) {
+        match stream.read(&mut buf) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => seen.extend_from_slice(&buf[..n]),
+        }
+    }
+    let text = String::from_utf8_lossy(&seen).to_string();
+    let (head, payload) = text.split_once("\r\n\r\n").unwrap_or((&text, ""));
+    let path = head
+        .lines()
+        .next()
+        .and_then(|l| l.split(' ').nth(1))
+        .unwrap_or("")
+        .to_string();
+    kept.lock()
+        .unwrap()
+        .push((path, serde_json::from_str(payload).unwrap_or(Value::Null)));
+    std::thread::sleep(delay);
+    let reason = match status {
+        200 => "OK",
+        404 => "Not Found",
+        429 => "Too Many Requests",
+        503 => "Service Unavailable",
+        _ => "Other",
+    };
+    let _ = write!(
+        stream,
+        "HTTP/1.1 {status} {reason}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    let _ = stream.flush();
+}
+
+/// A TLS configuration with a certificate for 127.0.0.1 made for the test,
+/// as Pro's dashboard answers on loopback (self-signed).
+fn tls_config() -> Arc<rustls::ServerConfig> {
+    use rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};
+    let made = rcgen::generate_simple_self_signed(vec!["127.0.0.1".to_string()]).unwrap();
+    let cert = made.cert.der().clone();
+    let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(made.signing_key.serialize_der()));
+    Arc::new(
+        rustls::ServerConfig::builder_with_provider(Arc::new(
+            rustls::crypto::ring::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(vec![cert], key)
+        .unwrap(),
+    )
+}
+
 impl Daemon {
     fn start(status: u16, body: &str, delay: Duration) -> Self {
+        Self::serve(status, body, delay, None)
+    }
+
+    fn serve(
+        status: u16,
+        body: &str,
+        delay: Duration,
+        tls: Option<Arc<rustls::ServerConfig>>,
+    ) -> Self {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         listener.set_nonblocking(true).unwrap();
         let port = listener.local_addr().unwrap().port();
@@ -71,47 +142,27 @@ impl Daemon {
         std::thread::spawn(move || {
             while !stopped.load(Ordering::SeqCst) {
                 let Ok((mut stream, _)) = listener.accept() else {
-                    std::thread::sleep(Duration::from_millis(2));
+                    std::thread::sleep(Duration::from_millis(1));
                     continue;
                 };
-                let (kept, body) = (kept.clone(), body.clone());
+                let (kept, body, tls) = (kept.clone(), body.clone(), tls.clone());
                 std::thread::spawn(move || {
                     stream.set_nonblocking(false).unwrap();
                     stream
                         .set_read_timeout(Some(Duration::from_secs(10)))
                         .unwrap();
-                    let mut seen = Vec::new();
-                    let mut buf = [0u8; 8192];
-                    while !whole_request(&seen) {
-                        match stream.read(&mut buf) {
-                            Ok(0) | Err(_) => break,
-                            Ok(n) => seen.extend_from_slice(&buf[..n]),
+                    match tls {
+                        None => serve_one(&mut stream, &kept, status, &body, delay),
+                        Some(config) => {
+                            let Ok(conn) = rustls::ServerConnection::new(config) else {
+                                return;
+                            };
+                            let mut tls = rustls::StreamOwned::new(conn, stream);
+                            serve_one(&mut tls, &kept, status, &body, delay);
+                            tls.conn.send_close_notify();
+                            let _ = tls.flush();
                         }
                     }
-                    let text = String::from_utf8_lossy(&seen).to_string();
-                    let (head, payload) = text.split_once("\r\n\r\n").unwrap_or((&text, ""));
-                    let path = head
-                        .lines()
-                        .next()
-                        .and_then(|l| l.split(' ').nth(1))
-                        .unwrap_or("")
-                        .to_string();
-                    kept.lock()
-                        .unwrap()
-                        .push((path, serde_json::from_str(payload).unwrap_or(Value::Null)));
-                    std::thread::sleep(delay);
-                    let reason = match status {
-                        200 => "OK",
-                        404 => "Not Found",
-                        429 => "Too Many Requests",
-                        503 => "Service Unavailable",
-                        _ => "Other",
-                    };
-                    let _ = write!(
-                        stream,
-                        "HTTP/1.1 {status} {reason}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
-                        body.len()
-                    );
                 });
             }
         });
@@ -146,6 +197,10 @@ enum Pro {
     On(u16),
     /// The marker, but no host install on this host.
     NotInstalled(u16),
+    /// The marker off, with the route on this port over TLS.
+    OffTls(u16),
+    /// The marker and the host install, and the route on this port over TLS.
+    OnTls(u16),
 }
 
 struct Host {
@@ -210,15 +265,20 @@ impl Host {
         for name in MARKERS.iter().chain(PROXIES) {
             command.env_remove(name);
         }
-        let (marker, ad, port) = match pro {
-            Pro::Off => (self.path("no-marker.json"), self.path("ad"), 1),
-            Pro::On(port) => (self.path("marker.json"), self.path("ad"), port),
-            Pro::NotInstalled(port) => (self.path("marker.json"), self.path("none"), port),
+        let (marker, ad, port, scheme) = match pro {
+            Pro::Off => (self.path("no-marker.json"), self.path("ad"), 1, "http"),
+            Pro::On(port) => (self.path("marker.json"), self.path("ad"), port, "http"),
+            Pro::NotInstalled(port) => (self.path("marker.json"), self.path("none"), port, "http"),
+            Pro::OffTls(port) => (self.path("no-marker.json"), self.path("ad"), port, "https"),
+            Pro::OnTls(port) => (self.path("marker.json"), self.path("ad"), port, "https"),
         };
         command
             .env("IW_TEST_SECOND_FLOOR_MARKER", marker)
             .env("IW_AD_CLI_DIRS", ad)
-            .env("INNERWARDEN_AGENT_URL", format!("http://127.0.0.1:{port}"));
+            .env(
+                "INNERWARDEN_AGENT_URL",
+                format!("{scheme}://127.0.0.1:{port}"),
+            );
         let mut child = command.spawn().expect("run innerwarden hook");
         {
             let mut pipe = child.stdin.take().unwrap();
@@ -514,4 +574,87 @@ fn other_agents_are_not_asked() {
         assert_eq!(answer.code, Some(0), "{agent}: {answer:?}");
     }
     assert!(daemon.asked().is_empty());
+}
+
+/// Over TLS with a self-signed certificate, as Pro's dashboard answers on
+/// loopback: a refusal still refuses.
+#[test]
+fn a_refusal_over_tls_refuses() {
+    let host = Host::new();
+    host.posture("default");
+    let daemon = Daemon::serve(
+        200,
+        &refuse().to_string(),
+        Duration::ZERO,
+        Some(tls_config()),
+    );
+    let answer = host.hook(Pro::OnTls(daemon.port), &[], &bash(&host.home(), ALLOWED));
+    assert_eq!(answer.code, Some(2), "{answer:?}");
+    assert_eq!(daemon.asked().len(), 1);
+}
+
+fn percentile(sorted: &[f64], q: f64) -> f64 {
+    sorted[((sorted.len() as f64 * q) as usize).min(sorted.len() - 1)]
+}
+
+/// Item 5 of the card: what asking costs per call when the check is on and
+/// the daemon answers `allow` at once, over TLS as on a host. 100 calls with
+/// the marker and 100 without, interleaved, on one binary. Run by hand:
+/// `cargo test --release -p innerwarden --test hook_second_floor -- --ignored
+/// --nocapture` with `CARGO_PROFILE_RELEASE_DEBUG_ASSERTIONS=true` (the
+/// marker path is set by a debug-build variable).
+#[test]
+#[ignore = "measurement, run by hand"]
+fn measure_the_cost_of_asking() {
+    let host = Host::new();
+    host.posture("default");
+    let daemon = Daemon::serve(
+        200,
+        &json!({"version": 1, "final": "allow", "by": "rules", "reason": ""}).to_string(),
+        Duration::ZERO,
+        Some(tls_config()),
+    );
+    let payload = bash(&host.home(), ALLOWED);
+    let time = |pro: Pro| {
+        let started = Instant::now();
+        let answer = host.hook(pro, &[], &payload);
+        assert_eq!(answer.code, Some(0), "{answer:?}");
+        started.elapsed().as_secs_f64() * 1000.0
+    };
+    for _ in 0..5 {
+        time(Pro::OffTls(daemon.port));
+        time(Pro::OnTls(daemon.port));
+    }
+    let before = daemon.asked().len();
+    let (mut off, mut on) = (Vec::new(), Vec::new());
+    for i in 0..100 {
+        if i % 2 == 0 {
+            off.push(time(Pro::OffTls(daemon.port)));
+            on.push(time(Pro::OnTls(daemon.port)));
+        } else {
+            on.push(time(Pro::OnTls(daemon.port)));
+            off.push(time(Pro::OffTls(daemon.port)));
+        }
+    }
+    assert_eq!(
+        daemon.asked().len() - before,
+        100,
+        "every call with the marker asked"
+    );
+    let mut paired: Vec<f64> = on.iter().zip(&off).map(|(a, b)| a - b).collect();
+    for xs in [&mut off, &mut on, &mut paired] {
+        xs.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    }
+    println!(
+        "SECOND-FLOOR COST n=100 off p50={:.2} p95={:.2} | on p50={:.2} p95={:.2} | \
+         added p50={:+.2} p95={:+.2} | paired added p50={:+.2} p95={:+.2} ms",
+        percentile(&off, 0.5),
+        percentile(&off, 0.95),
+        percentile(&on, 0.5),
+        percentile(&on, 0.95),
+        percentile(&on, 0.5) - percentile(&off, 0.5),
+        percentile(&on, 0.95) - percentile(&off, 0.95),
+        percentile(&paired, 0.5),
+        percentile(&paired, 0.95),
+    );
 }

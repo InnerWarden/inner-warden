@@ -274,6 +274,32 @@ mod tests {
         }
     }
 
+    /// Item 4 of the card: what the hook pays per call with the check off
+    /// (no marker at [`MARKER`]): the agent's name compared and one lstat
+    /// that finds nothing. Run by hand with `--ignored --nocapture`, in a
+    /// release build; it needs no marker on the host.
+    #[test]
+    #[ignore = "measurement, run by hand"]
+    fn measure_the_cost_when_off() {
+        assert!(std::fs::symlink_metadata(MARKER).is_err(), "no marker here");
+        #[cfg(debug_assertions)]
+        assert!(std::env::var_os(MARKER_TEST_ENV).is_none());
+        let buf = json!({"hook_event_name": "PreToolUse", "tool_name": "Bash",
+            "tool_input": {"command": "ls"}})
+        .to_string();
+        let n = 100_000u32;
+        let mut worst = Duration::ZERO;
+        let started = Instant::now();
+        for _ in 0..n {
+            let one = Instant::now();
+            assert_eq!(ask(&buf, Some(AGENT), "allow"), None);
+            worst = worst.max(one.elapsed());
+        }
+        let mean = started.elapsed() / n;
+        println!("SECOND-FLOOR OFF n={n} mean={mean:?} worst={worst:?}");
+        assert!(mean < Duration::from_millis(1));
+    }
+
     #[test]
     fn a_refusal_without_words_still_refuses_and_controls_are_dropped() {
         let bare = read_answer(&json!({"version": 1, "final": "refuse"})).unwrap();
