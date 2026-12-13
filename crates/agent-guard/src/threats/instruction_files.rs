@@ -69,6 +69,17 @@ pub(crate) fn instruction_file_payloads(content: &str) -> Vec<(String, String)> 
     payloads
 }
 
+/// Text a line writes into each file `target` accepts, with the file, read
+/// the way [`instruction_file_payloads`] reads an instruction file's: echo
+/// and printf redirected, a `tee`, a here-document, a `sed -i` insert or
+/// substitution, the string literals of inline code, a shell's `-c` line.
+pub(crate) fn texts_written_into(
+    content: &str,
+    target: &dyn Fn(&str) -> bool,
+) -> Vec<(String, String)> {
+    payloads_at(content, 0, target)
+}
+
 /// Whether two words of a line name the same file as written: quotes and a
 /// leading `./` aside.
 fn same_word(a: &str, b: &str) -> bool {

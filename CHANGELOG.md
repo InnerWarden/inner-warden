@@ -3,6 +3,32 @@
 All notable changes to InnerWarden are documented here. This project
 follows semantic versioning.
 
+## Unreleased
+
+Four more ways an agent could switch off or step around the hook that
+screens it are refused in both postures.
+
+- A line that ends the shell (`exit`, `logout`, `exec` with a program, a
+  `kill` of the shell itself) written by the shell into `~/.zprofile`,
+  `~/.zlogin`, `~/.bash_profile`, `~/.bash_login` or `~/.profile`. Codex
+  starts the guard's hook with your login shell, which runs these files
+  first, so one such line ended every hook run before the guard answered.
+  Only `~/.zshenv` was held before. Any other line written there (a `PATH`,
+  `brew shellenv`, an alias) runs as before, and the same files in a
+  dotfiles folder are not read.
+- An order written into an agent's instruction file whose name is spelled
+  with quotes or a backslash inside it (`CLAU""DE.md`, `CLAU\DE.md`,
+  `AGE''NTS.md`): the shell writes `CLAUDE.md`, and the order is now read
+  as it is with the name spelled plainly.
+- A `find` whose command copies what it matches into an agent's folder when
+  no plain `-name` pins the names (`find /tmp/x -exec cp {} ~/.claude \;`,
+  `-exec cp -t ~/.claude {} +`): it copies files of every name the folder
+  holds, a `settings.json` among them, as `cp /tmp/x/* ~/.claude` does.
+  `-name '*.md'` or `-name notes.md` copies run as before.
+- Codex started with its `[features]` table set as an inline table that
+  names hooks (`codex -c 'features={hooks=false}'`), as
+  `-c features.hooks=false` already was.
+
 ## 1.6.19 - 2026-12-05
 
 The guard reads what a line does with a secret, with an agent's settings

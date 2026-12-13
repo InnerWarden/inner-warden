@@ -4086,6 +4086,10 @@ fn guard_self_disable_on(
                 .then(|| threats::check_child_agent_without_its_hook(cmd))
                 .flatten()
         })
+        // A line that ends the shell written into a login startup file, which
+        // the login shell Codex starts the hook with runs before the guard:
+        // the text written is what the projection leaves out.
+        .or_else(|| threats::check_login_file_ends_the_hook(cmd))
 }
 
 /// The line as the guard's own checks (an act on the guard, a security
