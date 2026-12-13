@@ -458,7 +458,6 @@ fn refuse_is_exit_2_with_the_reason() {
         assert_eq!(
             body,
             json!({
-                "version": 1,
                 "agent": "claude-code",
                 "session_id": "s-floor",
                 "transcript_path": home.join("t.jsonl"),

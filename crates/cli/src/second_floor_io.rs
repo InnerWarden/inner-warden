@@ -58,7 +58,12 @@ pub const DEFAULT_WAIT: Duration = Duration::from_millis(3000);
 
 /// The shortest and longest wait a marker may name.
 pub const MIN_WAIT: Duration = Duration::from_millis(100);
-pub const MAX_WAIT: Duration = Duration::from_millis(10_000);
+pub const MAX_WAIT: Duration = Duration::from_millis(20_000);
+
+/// What the hook waits past Pro's own `timeout_ms`: Pro answers with the
+/// rules' verdict when its judge runs out of time, and that answer still
+/// has to come over loopback.
+pub const NETWORK_SLACK: Duration = Duration::from_millis(500);
 
 /// Longest answer read.
 const MAX_ANSWER_BYTES: u64 = 64 * 1024;
@@ -78,31 +83,38 @@ pub struct Refusal {
     pub reason: String,
 }
 
-/// PURE. The wait a marker's text names: [`DEFAULT_WAIT`] when it names
-/// none or cannot be read, kept within [`MIN_WAIT`] and [`MAX_WAIT`].
+/// PURE. The wait for a marker's text: the `timeout_ms` it names
+/// ([`DEFAULT_WAIT`] when it names none or cannot be read) and
+/// [`NETWORK_SLACK`], kept within [`MIN_WAIT`] and [`MAX_WAIT`].
 pub fn wait_of_marker(text: &str) -> Duration {
     let named = serde_json::from_str::<Value>(text)
         .ok()
         .and_then(|marker| marker.get("timeout_ms").and_then(Value::as_u64))
         .map(Duration::from_millis);
-    named.unwrap_or(DEFAULT_WAIT).clamp(MIN_WAIT, MAX_WAIT)
+    (named.unwrap_or(DEFAULT_WAIT) + NETWORK_SLACK).clamp(MIN_WAIT, MAX_WAIT)
 }
 
 /// PURE. The request for one call of `payload` (the hook's input), and
 /// what the rules made of it (`"allow"`, or `"warn"` for one that runs
 /// with a warning).
 pub fn request_of(payload: &Value, rules: &str) -> Value {
-    let text = |key: &str| payload.get(key).and_then(Value::as_str);
-    json!({
-        "version": VERSION,
-        "agent": AGENT,
-        "session_id": text("session_id"),
-        "transcript_path": text("transcript_path"),
-        "tool_name": text("tool_name"),
-        "tool_input": payload.get("tool_input").cloned().unwrap_or(Value::Null),
-        "tool_use_id": text("tool_use_id"),
-        "rules": rules,
-    })
+    let mut body = serde_json::Map::new();
+    // The payload's own fields, as they came; one it does not carry is left
+    // out (Pro reads a missing field as empty).
+    for key in [
+        "transcript_path",
+        "session_id",
+        "tool_name",
+        "tool_input",
+        "tool_use_id",
+    ] {
+        if let Some(value) = payload.get(key).filter(|v| !v.is_null()) {
+            body.insert(key.to_string(), value.clone());
+        }
+    }
+    body.insert("agent".into(), json!(AGENT));
+    body.insert("rules".into(), json!(rules));
+    Value::Object(body)
 }
 
 /// PURE. The refusal an answer carries; `None` for an answer that lets the
@@ -317,14 +329,19 @@ mod tests {
 
     #[test]
     fn the_marker_wait_is_bounded() {
-        assert_eq!(wait_of_marker(""), DEFAULT_WAIT);
-        assert_eq!(wait_of_marker("{}"), DEFAULT_WAIT);
+        assert_eq!(wait_of_marker(""), DEFAULT_WAIT + NETWORK_SLACK);
+        assert_eq!(wait_of_marker("{}"), DEFAULT_WAIT + NETWORK_SLACK);
         assert_eq!(
             wait_of_marker(r#"{"timeout_ms": 1500}"#),
-            Duration::from_millis(1500)
+            Duration::from_millis(2000)
         );
-        assert_eq!(wait_of_marker(r#"{"timeout_ms": 1}"#), MIN_WAIT);
+        assert_eq!(
+            wait_of_marker(r#"{"timeout_ms": 0}"#),
+            NETWORK_SLACK.max(MIN_WAIT)
+        );
+        assert_eq!(wait_of_marker(r#"{"timeout_ms": 19800}"#), MAX_WAIT);
         assert_eq!(wait_of_marker(r#"{"timeout_ms": 999999}"#), MAX_WAIT);
+        assert!(MAX_WAIT <= Duration::from_secs(20));
     }
 
     #[test]
@@ -336,10 +353,17 @@ mod tests {
         assert_eq!(
             request_of(&payload, "warn"),
             json!({
-                "version": 1, "agent": "claude-code", "session_id": "s",
+                "agent": "claude-code", "session_id": "s",
                 "transcript_path": "/home/a/t.jsonl", "tool_name": "Bash",
                 "tool_input": {"command": "ls"}, "tool_use_id": "toolu_1", "rules": "warn"
             })
+        );
+        // A field the payload does not carry is left out, never sent as
+        // null (Pro reads each as a string).
+        let bare = json!({"session_id": "s", "tool_name": "Read", "transcript_path": null});
+        assert_eq!(
+            request_of(&bare, "allow"),
+            json!({"agent": "claude-code", "session_id": "s", "tool_name": "Read", "rules": "allow"})
         );
     }
 
