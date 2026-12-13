@@ -245,6 +245,11 @@ impl Host {
     }
 
     fn hook_with(&self, pro: Pro, agent: &str, flags: &[&str], payload: &Value) -> Answer {
+        self.hook_raw(pro, agent, flags, &payload.to_string())
+    }
+
+    /// The hook on `payload` as written, its keys in the order given.
+    fn hook_raw(&self, pro: Pro, agent: &str, flags: &[&str], payload: &str) -> Answer {
         let mut args = vec!["hook"];
         args.extend_from_slice(flags);
         args.extend(["--agent", agent]);
@@ -282,7 +287,7 @@ impl Host {
         let mut child = command.spawn().expect("run innerwarden hook");
         {
             let mut pipe = child.stdin.take().unwrap();
-            let _ = pipe.write_all(payload.to_string().as_bytes());
+            let _ = pipe.write_all(payload.as_bytes());
         }
         let out: Output = child.wait_with_output().unwrap();
         Answer {
@@ -656,4 +661,41 @@ fn measure_the_cost_of_asking() {
         percentile(&paired, 0.5),
         percentile(&paired, 0.95),
     );
+}
+
+/// A file write past the 1 MiB the hook reads: its path is screened, its
+/// content is not, and the host's second check is asked with what the head
+/// holds, the request marked `truncated`. Making a write big never skips
+/// the second check.
+///
+/// FAILS ON REVERT of the ask in `large_file_write` (the big write ran with
+/// a warning, never asked).
+#[test]
+fn a_write_past_the_cap_is_asked_marked_truncated() {
+    let host = Host::new();
+    host.posture("default");
+    let home = host.home();
+    let daemon = Daemon::answering(refuse());
+    let file = home.join("proj/src/big.txt");
+    // In the order Claude Code writes it: the path before the content, the
+    // call's id after it (past the head).
+    let payload = format!(
+        "{{\"session_id\":\"s-floor\",\"transcript_path\":{},\"cwd\":{},\"hook_event_name\":\"PreToolUse\",\"tool_name\":\"Write\",\"tool_input\":{{\"file_path\":{},\"content\":\"{}\"}},\"tool_use_id\":\"toolu_floor_big\"}}",
+        json!(home.join("t.jsonl")),
+        json!(home.join("proj")),
+        json!(file),
+        "z".repeat(1_200_000)
+    );
+    let answer = host.hook_raw(Pro::On(daemon.port), "claude-code", &[], &payload);
+    assert_eq!(answer.code, Some(2), "{answer:?}");
+    assert!(
+        answer.stderr.contains("refused this Write call"),
+        "{answer:?}"
+    );
+    let (_, body) = daemon.asked().pop().expect("asked");
+    assert_eq!(body["truncated"], json!(true), "{body}");
+    assert_eq!(body["tool_name"], "Write");
+    assert_eq!(body["tool_input"]["file_path"], json!(file));
+    assert_eq!(body["transcript_path"], json!(home.join("t.jsonl")));
+    assert_eq!(body["session_id"], "s-floor");
 }

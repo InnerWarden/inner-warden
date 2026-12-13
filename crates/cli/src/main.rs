@@ -1404,6 +1404,11 @@ pub(crate) struct TooLongCall {
     /// head: the call's own text, which its result past the cap may give
     /// back (a large file written whole comes back whole).
     pub(crate) strings: Vec<String>,
+    /// The session's transcript (`transcript_path`), when it is in the
+    /// head: what the second check reads.
+    pub(crate) transcript: Option<String>,
+    /// The call's id (`tool_use_id`), when it is in the head.
+    pub(crate) tool_use_id: Option<String>,
 }
 
 impl TooLongCall {
@@ -1418,6 +1423,8 @@ impl TooLongCall {
                 ("tool_name" | "toolName", json_head::Value::Str(s)) => call.tool = Some(s),
                 ("session_id" | "sessionId", json_head::Value::Str(s)) => call.session = Some(s),
                 ("cwd", json_head::Value::Str(s)) => call.cwd = Some(s),
+                ("transcript_path", json_head::Value::Str(s)) => call.transcript = Some(s),
+                ("tool_use_id", json_head::Value::Str(s)) => call.tool_use_id = Some(s),
                 ("tool_input" | "toolInput", json_head::Value::Object) => {
                     let mut paths = Vec::new();
                     let mut strings = Vec::new();
@@ -1770,6 +1777,19 @@ fn large_file_write(
     record_shell(
         &buf, rest, &command, &verdict, monitor, refused, None, false,
     );
+    // The content was not read, so the host's second check is asked with
+    // what the head holds, the request marked cut: making a write big
+    // never skips it. A refusal of the rules (`--block-review`) is never
+    // asked.
+    if !refused {
+        if let Some(exit) = second_floor_refuses_cut(
+            &large_write_request(call, tool, written, &path),
+            rest,
+            monitor,
+        ) {
+            return Some(exit);
+        }
+    }
     if monitor {
         eprintln!(
             "InnerWarden hook: {explanation}; it was NOT screened (monitor mode never blocks)."
@@ -3046,6 +3066,55 @@ fn second_floor_refuses(
     eprintln!("{line}");
     note_refusal(line);
     Some(std::process::ExitCode::from(2))
+}
+
+/// [`second_floor_refuses`] for a call the hook could not read whole: the
+/// request says `truncated` ([`second_floor_io::ask_cut`]).
+fn second_floor_refuses_cut(
+    buf: &str,
+    rest: &[String],
+    monitor: bool,
+) -> Option<std::process::ExitCode> {
+    let refusal = second_floor_io::ask_cut(buf, agent_flag(rest).as_deref(), "warn")?;
+    let tool = serde_json::from_str::<serde_json::Value>(buf)
+        .ok()
+        .and_then(|p| {
+            p.get("tool_name")
+                .and_then(|t| t.as_str())
+                .map(str::to_string)
+        })
+        .unwrap_or_else(|| "tool".to_string());
+    second_floor_io::record(buf, &refusal, monitor);
+    if monitor {
+        eprintln!("{}", second_floor_io::monitor_line(&tool, &refusal));
+        return None;
+    }
+    let line = second_floor_io::refusal_line(&tool, &refusal);
+    eprintln!("{line}");
+    note_refusal(line);
+    Some(std::process::ExitCode::from(2))
+}
+
+/// PURE. The hook input of a file write past the cap, from its head: the
+/// path it writes, the session, the transcript and the call's id when the
+/// head has them; the content is not there.
+fn large_write_request(call: &TooLongCall, tool: &str, written: &str, path: &str) -> String {
+    let mut payload = serde_json::json!({
+        "hook_event_name": "PreToolUse",
+        "tool_name": tool,
+        "tool_input": { written: path },
+    });
+    for (key, value) in [
+        ("session_id", &call.session),
+        ("cwd", &call.cwd),
+        ("transcript_path", &call.transcript),
+        ("tool_use_id", &call.tool_use_id),
+    ] {
+        if let Some(value) = value {
+            payload[key] = value.clone().into();
+        }
+    }
+    payload.to_string()
 }
 
 /// PURE. Whether an enforcing line lets a screened call run with a

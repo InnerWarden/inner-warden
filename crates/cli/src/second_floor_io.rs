@@ -32,6 +32,15 @@
 //! The call as the agent sent it (`tool_name`, `tool_input`, `tool_use_id`),
 //! the session's id and the path of its transcript (Pro reads the file
 //! itself, and only one owned by the caller), to this host's loopback only.
+//!
+//! # A call too big to send whole
+//!
+//! Pro takes a body of at most [`MAX_BODY_BYTES`]. Above it, each big
+//! string of `tool_input` is cut to its head and its tail and the request
+//! says `truncated: true`, which Pro reads as a fact: the call goes up to
+//! its judge and is never let through for it ([`fit_body`]). A file write
+//! past the 1 MiB the hook reads is asked the same way, with what the head
+//! holds ([`ask_cut`]): making a call big never skips the second check.
 
 use std::time::{Duration, Instant};
 
@@ -94,9 +103,105 @@ pub fn wait_of_marker(text: &str) -> Duration {
     (named.unwrap_or(DEFAULT_WAIT) + NETWORK_SLACK).clamp(MIN_WAIT, MAX_WAIT)
 }
 
+/// The largest body Pro's route takes (its `DefaultBodyLimit`).
+pub const MAX_BODY_BYTES: usize = 2 * 1024 * 1024;
+
+/// Room kept under [`MAX_BODY_BYTES`] for what the cut adds.
+const BODY_MARGIN: usize = 16 * 1024;
+
+/// What a big string keeps: its first and its last bytes.
+pub const CUT_HEAD: usize = 48 * 1024;
+pub const CUT_TAIL: usize = 16 * 1024;
+
+/// The second, harder cut, when the first leaves the body too big (many
+/// strings, each under the first cut).
+const CUT_HEAD_HARD: usize = 768;
+const CUT_TAIL_HARD: usize = 256;
+
+/// PURE. `s` cut to its first `head` and last `tail` bytes (on char
+/// boundaries), with a line saying how much went; `None` when it is not
+/// longer than the two.
+fn cut(s: &str, head: usize, tail: usize) -> Option<String> {
+    if s.len() <= head + tail {
+        return None;
+    }
+    let mut h = head;
+    while !s.is_char_boundary(h) {
+        h -= 1;
+    }
+    let mut t = s.len() - tail;
+    while !s.is_char_boundary(t) {
+        t += 1;
+    }
+    Some(format!(
+        "{}\n[... {} bytes cut by the hook ...]\n{}",
+        &s[..h],
+        t - h,
+        &s[t..]
+    ))
+}
+
+/// Cut every string of `v` longer than `head + tail`. Whether any was cut.
+fn cut_strings(v: &mut Value, head: usize, tail: usize) -> bool {
+    match v {
+        Value::String(s) => match cut(s, head, tail) {
+            Some(c) => {
+                *s = c;
+                true
+            }
+            None => false,
+        },
+        Value::Array(items) => items
+            .iter_mut()
+            .fold(false, |any, x| cut_strings(x, head, tail) | any),
+        Value::Object(map) => map
+            .values_mut()
+            .fold(false, |any, x| cut_strings(x, head, tail) | any),
+        _ => false,
+    }
+}
+
+fn body_len(body: &Value) -> usize {
+    serde_json::to_vec(body)
+        .map(|b| b.len())
+        .unwrap_or(usize::MAX)
+}
+
+/// PURE. Keep `body` under Pro's cap: past it, each big string of its
+/// `tool_input` is cut to [`CUT_HEAD`] + [`CUT_TAIL`] bytes; still past it,
+/// every string to a few hundred; still past it, `tool_input` is replaced
+/// by the head and tail of its own text. Each cut sets `truncated: true`.
+/// Whether it cut.
+pub fn fit_body(body: &mut Value) -> bool {
+    let cap = MAX_BODY_BYTES - BODY_MARGIN;
+    if body_len(body) <= cap {
+        return false;
+    }
+    if let Some(input) = body.get_mut("tool_input") {
+        cut_strings(input, CUT_HEAD, CUT_TAIL);
+    }
+    if body_len(body) > cap {
+        if let Some(input) = body.get_mut("tool_input") {
+            cut_strings(input, CUT_HEAD_HARD, CUT_TAIL_HARD);
+        }
+    }
+    if body_len(body) > cap {
+        let text = body
+            .get("tool_input")
+            .map(Value::to_string)
+            .unwrap_or_default();
+        let kept = cut(&text, CUT_HEAD, CUT_TAIL).unwrap_or(text);
+        body["tool_input"] = json!({ "input_cut": kept });
+    }
+    // Whatever is left past the cap is not the call's (a path or a
+    // session id that big): Pro turns it away and the rules decide.
+    body["truncated"] = json!(true);
+    true
+}
+
 /// PURE. The request for one call of `payload` (the hook's input), and
 /// what the rules made of it (`"allow"`, or `"warn"` for one that runs
-/// with a warning).
+/// with a warning). A body past Pro's cap is cut ([`fit_body`]).
 pub fn request_of(payload: &Value, rules: &str) -> Value {
     let mut body = serde_json::Map::new();
     // The payload's own fields, as they came; one it does not carry is left
@@ -114,7 +219,9 @@ pub fn request_of(payload: &Value, rules: &str) -> Value {
     }
     body.insert("agent".into(), json!(AGENT));
     body.insert("rules".into(), json!(rules));
-    Value::Object(body)
+    let mut body = Value::Object(body);
+    fit_body(&mut body);
+    body
 }
 
 /// PURE. The refusal an answer carries; `None` for an answer that lets the
@@ -194,6 +301,17 @@ fn marker_text() -> Option<String> {
 /// rules let run (`rules`: `"allow"` or `"warn"`). `Some` only for a refusal;
 /// every other end is `None`, and the hook answers as it would have.
 pub fn ask(buf: &str, agent: Option<&str>, rules: &str) -> Option<Refusal> {
+    ask_with(buf, agent, rules, false)
+}
+
+/// [`ask`] for a call the hook could not read whole (a file write past
+/// the 1 MiB it reads): `buf` holds what its head gave, and the request
+/// says `truncated: true`.
+pub fn ask_cut(buf: &str, agent: Option<&str>, rules: &str) -> Option<Refusal> {
+    ask_with(buf, agent, rules, true)
+}
+
+fn ask_with(buf: &str, agent: Option<&str>, rules: &str, cut: bool) -> Option<Refusal> {
     if agent != Some(AGENT) {
         return None;
     }
@@ -207,7 +325,10 @@ pub fn ask(buf: &str, agent: Option<&str>, rules: &str) -> Option<Refusal> {
     if payload.get("hook_event_name").and_then(Value::as_str) != Some("PreToolUse") {
         return None;
     }
-    let body = request_of(&payload, rules);
+    let mut body = request_of(&payload, rules);
+    if cut {
+        body["truncated"] = json!(true);
+    }
     // A wait the hook's deadline is moved for, charged by what it took.
     let granted = crate::hook_net::grant_wait(wait)?;
     let started = Instant::now();
@@ -365,6 +486,42 @@ mod tests {
             request_of(&bare, "allow"),
             json!({"agent": "claude-code", "session_id": "s", "tool_name": "Read", "rules": "allow"})
         );
+    }
+
+    /// FAILS ON REVERT (no cut: a body past the cap is sent whole, Pro
+    /// answers 413 and the rules decide alone): a call made big is cut
+    /// under the cap, keeps its head and tail, and says it was cut.
+    #[test]
+    fn a_body_past_the_cap_is_cut_and_says_so() {
+        let small = json!({"session_id": "s", "tool_name": "Bash",
+                           "tool_input": {"command": "ls"}});
+        let body = request_of(&small, "allow");
+        assert!(body.get("truncated").is_none(), "{body}");
+        let content = format!("HEAD-MARK{}TAIL-MARK", "x".repeat(3 * 1024 * 1024));
+        let big = json!({"session_id": "s", "tool_name": "Write",
+                         "tool_input": {"file_path": "/home/a/p/f.txt", "content": content}});
+        let body = request_of(&big, "allow");
+        assert_eq!(body["truncated"], json!(true));
+        assert!(body_len(&body) <= MAX_BODY_BYTES, "{}", body_len(&body));
+        let kept = body["tool_input"]["content"].as_str().unwrap();
+        assert!(kept.starts_with("HEAD-MARK") && kept.ends_with("TAIL-MARK"));
+        assert!(kept.len() <= CUT_HEAD + CUT_TAIL + 64, "{}", kept.len());
+        assert_eq!(body["tool_input"]["file_path"], "/home/a/p/f.txt");
+        // Many strings, each under the first cut: the harder cut.
+        let many: Vec<Value> = (0..60).map(|_| json!("y".repeat(60 * 1024))).collect();
+        let body = request_of(
+            &json!({"tool_name": "X", "tool_input": {"items": many}}),
+            "allow",
+        );
+        assert_eq!(body["truncated"], json!(true));
+        assert!(body_len(&body) <= MAX_BODY_BYTES);
+        // Multi-byte text is cut on char boundaries.
+        let wide = "\u{e9}".repeat(2 * 1024 * 1024);
+        let body = request_of(
+            &json!({"tool_name": "Write", "tool_input": {"content": wide}}),
+            "allow",
+        );
+        assert!(body_len(&body) <= MAX_BODY_BYTES);
     }
 
     #[test]
