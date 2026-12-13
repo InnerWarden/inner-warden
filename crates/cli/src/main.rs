@@ -2864,6 +2864,14 @@ fn cmd_hook_screen(rest: &[String]) -> std::process::ExitCode {
     // environment: a payload alone, whatever it carries, is never a demo call.
     let demo_nonce = std::env::var(demo::DEMO_NONCE_ENV).ok();
     let demo = demo::is_demo_payload(&buf, demo_nonce.as_deref());
+    // The line of Codex, Gemini or Hermes after a tool ran: the call already
+    // ran, so nothing is screened or recorded here. Pro's second check is
+    // told (never waited for) and the hook ends with 0, silent.
+    if second_floor_io::only_observed(&buf, agent_flag(rest).as_deref()) {
+        hook_net::already_ran(false);
+        second_floor_io::observe(&buf, agent_flag(rest).as_deref());
+        return std::process::ExitCode::SUCCESS;
+    }
     // PostToolUse: the tool already ran, so there is nothing to permit or
     // refuse. Record what its result carried and exit 0. Doing this BEFORE the
     // command extraction matters: a PostToolUse payload also carries the
@@ -3060,7 +3068,7 @@ fn second_floor_refuses(
                 .map(str::to_string)
         })
         .unwrap_or_else(|| "tool".to_string());
-    second_floor_io::record(buf, &refusal, monitor);
+    second_floor_io::record(buf, agent_flag(rest).as_deref(), &refusal, monitor);
     if monitor {
         eprintln!("{}", second_floor_io::monitor_line(&tool, &refusal));
         return None;
@@ -3087,7 +3095,7 @@ fn second_floor_refuses_cut(
                 .map(str::to_string)
         })
         .unwrap_or_else(|| "tool".to_string());
-    second_floor_io::record(buf, &refusal, monitor);
+    second_floor_io::record(buf, agent_flag(rest).as_deref(), &refusal, monitor);
     if monitor {
         eprintln!("{}", second_floor_io::monitor_line(&tool, &refusal));
         return None;

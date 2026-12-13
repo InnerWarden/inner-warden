@@ -36,13 +36,13 @@
  *
  * The conversation never leaves the gateway through this plugin: the tool's
  * name, its parameters (without the content a write carries), the chat's
- * session key and whether the host says the sender is the owner reach the
- * CLI. A screening that fails is a refusal outside monitor and a call
+ * session key and id, the agent's id and whether the host says the sender
+ * is the owner reach the CLI. A screening that fails is a refusal outside monitor and a call
  * recorded as not screened in monitor.
  */
 
 import { spawn } from "node:child_process";
-import { readFileSync } from "node:fs";
+import { readFileSync, statSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -57,6 +57,11 @@ export const MODEL_REASON = "Refused by InnerWarden.";
  * where Pro is installed.
  */
 const SCREEN_TIMEOUT_MS = 10_000;
+/**
+ * The file InnerWarden Pro keeps on this host while its second check is
+ * on. Without it no call is reported as having run.
+ */
+const SECOND_FLOOR_MARKER = "/run/innerwarden/second-floor.json";
 /** A report after the call, which nothing waits on. */
 const REPORT_TIMEOUT_MS = 4000;
 /** How long the person has to answer an approval card. */
@@ -178,6 +183,10 @@ export function callFor(event, ctx) {
     // Control UI, `telegram`, ...); `channelId` can be the session key.
     channel: text(ctx?.requester?.channel) || text(ctx?.channelId),
     ...(typeof owner === "boolean" ? { owner } : {}),
+    // Where InnerWarden Pro's second check finds the session, when Pro is
+    // on this host: the agent's own store, and the session behind the key.
+    agent_id: text(ctx?.agentId),
+    session_id: text(ctx?.sessionId),
   };
 }
 
@@ -201,8 +210,22 @@ export function sameCall(left, right) {
 }
 
 /** The plugin, built over the CLI it calls and the clock (both swapped in tests). */
-export function createGuard({ mode, bin = resolveBinary(), now = () => Date.now(), runCli = run } = {}) {
+export function createGuard({
+  mode,
+  bin = resolveBinary(),
+  now = () => Date.now(),
+  runCli = run,
+  marker = SECOND_FLOOR_MARKER,
+} = {}) {
   const screenedMode = modeOf({ mode });
+  /** Whether InnerWarden Pro's second check is on: one stat. */
+  const secondCheckOn = () => {
+    try {
+      return statSync(marker).isFile();
+    } catch {
+      return false;
+    }
+  };
   const acting = screenedMode !== "monitor";
   /** toolCallId -> what was screened, and when. */
   const screened = new Map();
@@ -275,6 +298,18 @@ export function createGuard({ mode, bin = resolveBinary(), now = () => Date.now(
     const entry = id ? screened.get(id) : undefined;
     if (!entry) return;
     screened.delete(id);
+    // Pro's second check, while it is on, is told the call ran, so it reads
+    // the result before the next call: the session and the call's id, never
+    // the parameters nor what the call returned.
+    if (secondCheckOn()) {
+      report(["openclaw", "observed"], {
+        tool: entry.tool,
+        session: entry.session || text(ctx?.sessionKey),
+        tool_call_id: id,
+        agent_id: text(ctx?.agentId),
+        session_id: text(ctx?.sessionId),
+      });
+    }
     const rewritten = !sameCall(entry.params, event?.params);
     let refusedLooking = false;
     if (entry.tool === "exec" || entry.tool === "process") {

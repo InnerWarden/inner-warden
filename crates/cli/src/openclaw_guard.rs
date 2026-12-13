@@ -162,6 +162,87 @@ pub struct ToolCall {
     /// which is never read as yes.
     #[serde(default)]
     pub owner: Option<bool>,
+    /// `ctx.agentId`: the OpenClaw agent the chat runs, whose store holds
+    /// the session (InnerWarden Pro's second check reads it).
+    #[serde(default)]
+    pub agent_id: String,
+    /// `ctx.sessionId`, when the host gives it: the session's current id
+    /// behind the key.
+    #[serde(default)]
+    pub session_id: String,
+}
+
+/// PURE. What Pro's reader of OpenClaw finds a session by, for `call`: the
+/// chat's `session_key`, the `agent_id`, OpenClaw's `state_dir`, the
+/// session's id (the host's, else the key: Pro requires one) and the
+/// call's id. An empty one is left out.
+fn session_fields(call: &ToolCall, state_dir: Option<&str>) -> serde_json::Map<String, Value> {
+    let mut body = serde_json::Map::new();
+    let session_id = if call.session_id.trim().is_empty() {
+        &call.session
+    } else {
+        &call.session_id
+    };
+    for (key, value) in [
+        ("session_id", session_id.as_str()),
+        ("session_key", call.session.as_str()),
+        ("agent_id", call.agent_id.as_str()),
+        ("tool_use_id", call.tool_call_id.as_str()),
+        ("state_dir", state_dir.unwrap_or_default()),
+    ] {
+        if !value.trim().is_empty() {
+            body.insert(key.to_string(), json!(value));
+        }
+    }
+    body
+}
+
+/// PURE. The `observed` notice for a call OpenClaw ran (the plugin's
+/// `after_tool_call`): which session and which call, as the request names
+/// them ([`second_floor_request`]), never the call's parameters nor what it
+/// returned. `None` past [`crate::second_floor_io::MAX_OBSERVE_BYTES`].
+pub fn observed_notice(call: &ToolCall, state_dir: Option<&str>) -> Option<Value> {
+    let mut body = session_fields(call, state_dir);
+    body.insert("version".into(), json!(crate::second_floor_io::VERSION));
+    body.insert("kind".into(), json!("observed"));
+    body.insert("agent".into(), json!(crate::second_floor_io::OPENCLAW));
+    crate::second_floor_io::observed_within_cap(Value::Object(body))
+}
+
+/// The tools whose content the plugin does not hand over
+/// (`paramsForScreening` in `index.js`): where they write is screened,
+/// never what.
+pub const CONTENT_LEFT_OUT: &[&str] = &["write", "edit"];
+
+/// PURE. The request to InnerWarden Pro's second check for `call`, which
+/// the rules let run (`rules`: `"allow"`, or `"warn"` for one the default
+/// posture runs with a warning): the request the hook of every other agent
+/// sends ([`crate::second_floor_io::request_of`]), with what Pro's reader of
+/// OpenClaw needs to find the session in the agent's store: the chat's
+/// `session_key`, the `agent_id` and OpenClaw's `state_dir` (the store is
+/// `<state_dir>/agents/<agent_id>/agent/openclaw-agent.sqlite`). Pro
+/// requires a `session_id`: the host's when it gave one, else the key. A
+/// write or an edit reaches the CLI without its content, so its request
+/// says `truncated`: a call is never let through by Pro for what the hook
+/// did not see.
+pub fn second_floor_request(call: &ToolCall, rules: &str, state_dir: Option<&str>) -> Value {
+    let mut body = session_fields(call, state_dir);
+    for (key, value) in [("tool_name", &call.tool), ("cwd", &call.cwd)] {
+        if !value.trim().is_empty() {
+            body.insert(key.to_string(), json!(value));
+        }
+    }
+    if !call.params.is_null() {
+        body.insert("tool_input".into(), call.params.clone());
+    }
+    body.insert("agent".into(), json!(crate::second_floor_io::OPENCLAW));
+    body.insert("rules".into(), json!(rules));
+    let mut body = Value::Object(body);
+    crate::second_floor_io::fit_body(&mut body);
+    if CONTENT_LEFT_OUT.contains(&call.tool.as_str()) {
+        body["truncated"] = json!(true);
+    }
+    body
 }
 
 /// What one call is screened as.
@@ -1481,5 +1562,79 @@ mod tests {
         for text in [GET_PRO_LINE, MODEL_REASON] {
             assert!(!text.contains(dashes), "{text}");
         }
+    }
+
+    /// The second check's request carries what Pro's reader of OpenClaw
+    /// finds the session by (`session_key`, `agent_id`), the session id Pro
+    /// requires (the key when the host gave none), and the call in
+    /// OpenClaw's own words. A write or an edit, whose content the plugin
+    /// leaves out, says `truncated`.
+    ///
+    /// FAILS ON REVERT of `truncated` for a call without its content (Pro
+    /// would read a write with no content as a write of nothing).
+    #[test]
+    fn the_second_check_request_names_the_chat_and_the_agent() {
+        let mut exec = call("exec", json!({"command": "ls -la", "workdir": "/home/a/p"}));
+        exec.agent_id = "main".into();
+        exec.tool_call_id = "call_7".into();
+        exec.cwd = "/home/a/p".into();
+        assert_eq!(
+            second_floor_request(&exec, "allow", Some("/home/a/.openclaw")),
+            json!({
+                "agent": "openclaw",
+                "session_id": "agent:main:telegram:direct:42",
+                "session_key": "agent:main:telegram:direct:42",
+                "agent_id": "main",
+                "state_dir": "/home/a/.openclaw",
+                "tool_name": "exec",
+                "tool_input": {"command": "ls -la", "workdir": "/home/a/p"},
+                "tool_use_id": "call_7",
+                "cwd": "/home/a/p",
+                "rules": "allow",
+            })
+        );
+        assert!(second_floor_request(&exec, "allow", None)
+            .get("state_dir")
+            .is_none());
+        exec.session_id = "6f1c".into();
+        assert_eq!(
+            second_floor_request(&exec, "warn", None)["session_id"],
+            "6f1c"
+        );
+        assert_eq!(second_floor_request(&exec, "warn", None)["rules"], "warn");
+        for tool in CONTENT_LEFT_OUT {
+            let write = call(tool, json!({"path": "/home/a/p/a.txt"}));
+            let body = second_floor_request(&write, "allow", None);
+            assert_eq!(body["truncated"], json!(true), "{tool}: {body}");
+            assert_eq!(body["tool_input"], json!({"path": "/home/a/p/a.txt"}));
+        }
+        let patch = call("apply_patch", json!({"input": "*** Begin Patch"}));
+        assert!(second_floor_request(&patch, "allow", None)
+            .get("truncated")
+            .is_none());
+    }
+
+    /// The `observed` notice names the session and the call as the request
+    /// does, and nothing of the call: no tool, no parameters.
+    #[test]
+    fn the_observed_notice_names_the_session_and_nothing_of_the_call() {
+        let mut exec = call("exec", json!({"command": "cat secrets.txt"}));
+        exec.agent_id = "main".into();
+        exec.tool_call_id = "call_7".into();
+        assert_eq!(
+            observed_notice(&exec, Some("/home/a/.openclaw")),
+            Some(json!({
+                "version": 1,
+                "kind": "observed",
+                "agent": "openclaw",
+                "session_id": "agent:main:telegram:direct:42",
+                "session_key": "agent:main:telegram:direct:42",
+                "agent_id": "main",
+                "state_dir": "/home/a/.openclaw",
+                "tool_use_id": "call_7",
+            }))
+        );
+        exec.session = "k".repeat(5000);
+        assert_eq!(observed_notice(&exec, None), None);
     }
 }

@@ -562,13 +562,14 @@ fn monitor_does_not_refuse() {
     assert!(host.events().contains("would_refuse"), "{}", host.events());
 }
 
-/// Only Claude Code's hook asks: its transcript is the one Pro reads.
+/// An agent Pro has no session reader for (Cursor, the Antigravity CLI)
+/// is not asked.
 #[test]
 fn other_agents_are_not_asked() {
     let host = Host::new();
     host.posture("default");
     let daemon = Daemon::answering(refuse());
-    for agent in ["codex", "gemini"] {
+    for agent in ["cursor", "antigravity"] {
         let answer = host.hook_with(
             Pro::On(daemon.port),
             agent,
