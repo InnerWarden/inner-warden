@@ -424,6 +424,146 @@ pub fn merge_pretooluse_read_hook(settings: Value, hook_command: &str) -> Value 
     )
 }
 
+/// The matcher of the entry that sends Claude Code's MCP tool calls
+/// (`mcp__<server>__<tool>`) to the hook. Claude Code reads it as a regular
+/// expression over the tool's name; [`tool_matcher_coverage`] knows this one
+/// string exactly, so it never makes the wiring ambiguous.
+pub const MCP_TOOLS_MATCHER: &str = "mcp__.*";
+
+/// The name an MCP tool call of Claude Code always starts with.
+pub const MCP_TOOL_PREFIX: &str = "mcp__";
+
+/// A tool name standing for every MCP tool, for asking whether an entry
+/// already sends them all to the hook (`*` does).
+const MCP_TOOL_PROBE: &str = "mcp__server__tool";
+
+/// Idempotently send Claude Code's MCP tool calls to the hook: an entry of
+/// its own, matcher exactly [`MCP_TOOLS_MATCHER`], the hook's command and
+/// mode, as [`merge_pretooluse_file_hook`] does for the file tools. Only
+/// while InnerWarden Pro's second check is on ([`mcp_half`]): the guard's
+/// rules read an MCP call where the MCP proxy stands in front of the server,
+/// and the hook carries the call to the second check, which reads it with
+/// the conversation. Nothing else of the file changes.
+pub fn merge_pretooluse_mcp_hook(settings: Value, hook_command: &str) -> Value {
+    merge_pretooluse_tools_hook(settings, hook_command, MCP_TOOLS_MATCHER, &[MCP_TOOL_PROBE])
+}
+
+/// Take the guard's hook out of the entry [`merge_pretooluse_mcp_hook`]
+/// owns (matcher exactly [`MCP_TOOLS_MATCHER`]), and the entry with it when
+/// nothing of the person's is left in it. Every other entry stays as it is.
+pub fn remove_pretooluse_mcp_hook(mut settings: Value) -> Value {
+    let Some(pre) = settings
+        .get_mut("hooks")
+        .and_then(|h| h.get_mut("PreToolUse"))
+        .and_then(Value::as_array_mut)
+    else {
+        return settings;
+    };
+    pre.retain_mut(|entry| {
+        if entry.get("matcher").and_then(Value::as_str) != Some(MCP_TOOLS_MATCHER) {
+            return true;
+        }
+        let Some(hooks) = entry.get_mut("hooks").and_then(Value::as_array_mut) else {
+            return true;
+        };
+        let before = hooks.len();
+        hooks.retain(|hook| !is_iwguard_hook(hook));
+        hooks.len() == before || !hooks.is_empty()
+    });
+    settings
+}
+
+#[cfg(test)]
+thread_local! {
+    /// What [`second_check_now`] says in this test's thread, when set.
+    static SECOND_CHECK_IN_TEST: std::cell::Cell<Option<bool>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Whether InnerWarden Pro's second check is on on this host
+/// ([`crate::agent_hooks::second_check_on`]); a unit test sets it for its
+/// own thread.
+fn second_check_now() -> bool {
+    #[cfg(test)]
+    if let Some(on) = SECOND_CHECK_IN_TEST.with(std::cell::Cell::get) {
+        return on;
+    }
+    crate::agent_hooks::second_check_on()
+}
+
+/// The MCP half of Claude Code's wiring for the second check being `on`:
+/// [`merge_pretooluse_mcp_hook`] with `hook_command` while it is on,
+/// [`remove_pretooluse_mcp_hook`] while it is off.
+pub fn mcp_half(settings: Value, hook_command: &str, on: bool) -> Value {
+    if on {
+        merge_pretooluse_mcp_hook(settings, hook_command)
+    } else {
+        remove_pretooluse_mcp_hook(settings)
+    }
+}
+
+/// Whether a recognised InnerWarden hook is run for Claude Code's MCP tool
+/// calls (under [`MCP_TOOLS_MATCHER`], or `*`).
+pub fn iwguard_on_mcp_tools(settings: &Value) -> bool {
+    settings
+        .get("hooks")
+        .and_then(|hooks| hooks.get("PreToolUse"))
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .any(|entry| {
+            tool_matcher_coverage(entry, MCP_TOOL_PROBE) == BashMatcherCoverage::Includes
+                && is_iwguard_hook_entry(entry)
+        })
+}
+
+/// Bring the MCP half of Claude Code's wiring under `home` in line with the
+/// second check being `on` ([`mcp_half`]), with the command of the guard's
+/// own Bash hook as it stands (its mode, its agent, its fail-closed tail).
+/// Nothing when Claude Code is not wired: `Ok(false)`. `Ok(true)` when the
+/// file changed. Never through a link; a file changed meanwhile is left as
+/// it is.
+pub fn set_mcp_half(home: &Path, on: bool) -> Result<bool, String> {
+    let settings_path = home.join(".claude").join("settings.json");
+    let Some(source) = crate::file_update::read_config_no_symlinks(home, &settings_path)? else {
+        return Ok(false);
+    };
+    let Ok(existing) = serde_json::from_slice::<Value>(&source) else {
+        return Err(format!("{} is not valid JSON", settings_path.display()));
+    };
+    let Some(command) = bash_iwguard_command(&existing) else {
+        return Ok(false);
+    };
+    let merged = mcp_half(existing.clone(), &command, on);
+    if merged == existing {
+        return Ok(false);
+    }
+    let body = serde_json::to_string_pretty(&merged).map_err(|e| e.to_string())? + "\n";
+    crate::file_update::replace_if_unchanged_no_symlinks(
+        home,
+        &settings_path,
+        Some(source.as_slice()),
+        body.as_bytes(),
+    )?;
+    Ok(true)
+}
+
+/// The command of the guard's hook under the first entry that certainly
+/// covers Bash, as written.
+fn bash_iwguard_command(settings: &Value) -> Option<String> {
+    settings
+        .get("hooks")?
+        .get("PreToolUse")?
+        .as_array()?
+        .iter()
+        .filter(|entry| bash_matcher_coverage(entry) == BashMatcherCoverage::Includes)
+        .filter_map(|entry| entry.get("hooks").and_then(Value::as_array))
+        .flatten()
+        .find(|hook| is_iwguard_hook(hook))
+        .and_then(|hook| hook.get("command").and_then(Value::as_str))
+        .map(str::to_string)
+}
+
 /// [`merge_pretooluse_file_hook`] and [`merge_pretooluse_read_hook`]: the
 /// entry whose matcher is exactly `matcher`, for `tools`.
 fn merge_pretooluse_tools_hook(
@@ -1058,6 +1198,10 @@ fn install_hook_with_link_policy(
     // of the shell, with the same binary.
     let merged =
         merge_pretooluse_read_hook(merged, &half_command(crate::file_tools::READ_TOOLS_MATCHER));
+    // The MCP half: Claude Code's MCP tool calls, sent to the hook only
+    // while InnerWarden Pro's second check is on, for the hook to carry
+    // them to it; taken out while it is off.
+    let merged = mcp_half(merged, &half_command(MCP_TOOLS_MATCHER), second_check_now());
     // The observation half. Written with the SAME binary and the same mode
     // flags, because a PostToolUse hook that points at a different build is a
     // seam that drifts silently: it would keep feeding a store the screening
@@ -1502,6 +1646,15 @@ fn tool_matcher_coverage(entry: &Value, tool: &str) -> BashMatcherCoverage {
     };
     if matcher.is_empty() || matcher == "*" {
         return BashMatcherCoverage::Includes;
+    }
+    // The guard's own MCP entry, read exactly: every `mcp__` tool, nothing
+    // else.
+    if matcher == MCP_TOOLS_MATCHER {
+        return if tool.starts_with(MCP_TOOL_PREFIX) {
+            BashMatcherCoverage::Includes
+        } else {
+            BashMatcherCoverage::Excludes
+        };
     }
     let cross_version_exact_set = matcher
         .chars()
@@ -2142,13 +2295,18 @@ pub fn needs_iwguard_hook_reconciliation(
     let command = hook_command_for(iw_guard, block_review, monitor, agent.as_deref());
     // The file-tools and read-tools hooks are part of the wiring: an install
     // from before they existed is brought up to them, in the mode it already
-    // has.
-    merge_pretooluse_read_hook(
-        merge_pretooluse_file_hook(
-            merge_pretooluse_bash_hook(settings.clone(), &command),
+    // has. So is the MCP half, while Pro's second check is on: an install
+    // from before it gets the entry added, nothing else rewritten.
+    mcp_half(
+        merge_pretooluse_read_hook(
+            merge_pretooluse_file_hook(
+                merge_pretooluse_bash_hook(settings.clone(), &command),
+                &command,
+            ),
             &command,
         ),
         &command,
+        second_check_now(),
     ) != *settings
 }
 
@@ -3558,6 +3716,173 @@ mod tests {
 
     /// A hook that names no agent is told apart from one that names it and
     /// from no hook; one whose entries disagree on a mode is still unnamed.
+    /// The settings with the guard's MCP entry taken out, for comparing
+    /// everything else.
+    fn without_mcp_entry(settings: &Value) -> Value {
+        let mut settings = settings.clone();
+        if let Some(pre) = settings["hooks"]["PreToolUse"].as_array_mut() {
+            pre.retain(|entry| entry["matcher"] != MCP_TOOLS_MATCHER);
+        }
+        settings
+    }
+
+    fn mcp_entries(settings: &Value) -> Vec<Value> {
+        settings["hooks"]["PreToolUse"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|entry| entry["matcher"] == MCP_TOOLS_MATCHER)
+            .cloned()
+            .collect()
+    }
+
+    /// The MCP entry is the guard's exact matcher: every `mcp__` tool and
+    /// nothing else, and never an ambiguous one that would stop background
+    /// setup from touching the file.
+    #[test]
+    fn the_mcp_matcher_is_read_exactly() {
+        let entry = json!({"matcher": MCP_TOOLS_MATCHER, "hooks": [
+            {"type": "command", "command": "\"/opt/innerwarden\" hook --agent claude-code"}
+        ]});
+        for tool in ["mcp__github__create_issue", "mcp__slack__send_message"] {
+            assert_eq!(
+                tool_matcher_coverage(&entry, tool),
+                BashMatcherCoverage::Includes
+            );
+        }
+        for tool in ["Bash", "Write", "Read", "WebFetch"] {
+            assert_eq!(
+                tool_matcher_coverage(&entry, tool),
+                BashMatcherCoverage::Excludes
+            );
+        }
+        let settings = json!({"hooks": {"PreToolUse": [entry]}});
+        assert!(!has_ambiguous_iwguard_matcher(&settings));
+        assert!(iwguard_on_mcp_tools(&settings));
+        assert!(!iwguard_on_mcp_tools(&json!({})));
+    }
+
+    /// While the second check is on the MCP entry is added once, with the
+    /// hook's command, and nothing else of the file changes; while it is
+    /// off only the guard's hook leaves it, a hook of the person's in the
+    /// same entry stays. A `*` entry of the guard already sends every MCP
+    /// call, so none is added beside it.
+    #[test]
+    fn the_mcp_half_is_added_once_and_taken_out_alone() {
+        let cmd = "\"/opt/innerwarden\" hook --agent claude-code";
+        let wired = json!({"model": "sonnet", "hooks": {"PreToolUse": [
+            {"matcher": "Bash", "hooks": [{"type": "command", "command": cmd}]},
+            {"matcher": "WebFetch", "hooks": [{"type": "command", "command": "/x/mine.sh"}]}
+        ]}});
+        let on = mcp_half(wired.clone(), cmd, true);
+        assert_eq!(without_mcp_entry(&on), wired);
+        assert_eq!(
+            mcp_entries(&on),
+            vec![
+                json!({"matcher": MCP_TOOLS_MATCHER, "hooks": [{"type": "command", "command": cmd}]})
+            ]
+        );
+        assert_eq!(mcp_half(on.clone(), cmd, true), on, "idempotent");
+        assert_eq!(mcp_half(on.clone(), cmd, false), wired);
+        assert_eq!(mcp_half(wired.clone(), cmd, false), wired);
+
+        let mut shared = on.clone();
+        shared["hooks"]["PreToolUse"][2]["hooks"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"type": "command", "command": "/x/audit-mcp.sh"}));
+        let off = mcp_half(shared, cmd, false);
+        assert_eq!(
+            mcp_entries(&off),
+            vec![
+                json!({"matcher": MCP_TOOLS_MATCHER, "hooks": [{"type": "command", "command": "/x/audit-mcp.sh"}]})
+            ]
+        );
+
+        let star = json!({"hooks": {"PreToolUse": [
+            {"matcher": "*", "hooks": [{"type": "command", "command": cmd}]}
+        ]}});
+        assert_eq!(mcp_half(star.clone(), cmd, true), star);
+    }
+
+    /// An install made before the MCP entry, brought up by background setup
+    /// (what an upgrade runs) while the second check is on, gets the entry
+    /// added in the Bash hook's mode and nothing else rewritten; while it
+    /// is off nothing is asked of it.
+    ///
+    /// FAILS ON REVERT of the MCP half in `install_hook_with_link_policy` or
+    /// in `needs_iwguard_hook_reconciliation`.
+    #[test]
+    fn background_setup_adds_the_mcp_entry_only_while_the_second_check_is_on() {
+        let home = tempfile::TempDir::new().unwrap();
+        let settings = home.path().join(".claude/settings.json");
+        std::fs::create_dir_all(settings.parent().unwrap()).unwrap();
+        let bin = Path::new("/opt/innerwarden");
+        SECOND_CHECK_IN_TEST.with(|on| on.set(Some(false)));
+        install_hook(home.path(), "claude-code", None, bin, false, false).unwrap();
+        let before: Value =
+            serde_json::from_str(&std::fs::read_to_string(&settings).unwrap()).unwrap();
+        assert!(mcp_entries(&before).is_empty(), "{before}");
+        assert!(!needs_iwguard_hook_reconciliation(
+            &before, bin, false, true
+        ));
+
+        SECOND_CHECK_IN_TEST.with(|on| on.set(Some(true)));
+        assert!(needs_iwguard_hook_reconciliation(&before, bin, false, true));
+        install_hook_no_symlinks(home.path(), "claude-code", None, bin, false, true).unwrap();
+        let after: Value =
+            serde_json::from_str(&std::fs::read_to_string(&settings).unwrap()).unwrap();
+        assert_eq!(without_mcp_entry(&after), before);
+        let bash = bash_iwguard_command(&after).unwrap();
+        assert_eq!(
+            mcp_entries(&after),
+            vec![
+                json!({"matcher": MCP_TOOLS_MATCHER, "hooks": [{"type": "command", "command": bash}]})
+            ]
+        );
+        assert!(!needs_iwguard_hook_reconciliation(&after, bin, false, true));
+        SECOND_CHECK_IN_TEST.with(|on| on.set(None));
+    }
+
+    /// `set_mcp_half` (what `agents second-check` runs for Claude Code):
+    /// nothing for a home where Claude Code is not wired; on a wired one,
+    /// the entry with the Bash hook's command as written, then out again,
+    /// the file back byte for byte.
+    #[test]
+    fn set_mcp_half_follows_the_second_check_on_a_wired_home() {
+        let home = tempfile::TempDir::new().unwrap();
+        assert_eq!(set_mcp_half(home.path(), true), Ok(false));
+        let settings = home.path().join(".claude/settings.json");
+        std::fs::create_dir_all(settings.parent().unwrap()).unwrap();
+        std::fs::write(&settings, "{\"model\": \"sonnet\"}\n").unwrap();
+        assert_eq!(set_mcp_half(home.path(), true), Ok(false), "not wired");
+        SECOND_CHECK_IN_TEST.with(|on| on.set(Some(false)));
+        install_hook(
+            home.path(),
+            "claude-code",
+            None,
+            Path::new("/opt/innerwarden"),
+            true,
+            false,
+        )
+        .unwrap();
+        SECOND_CHECK_IN_TEST.with(|on| on.set(None));
+        let connected = std::fs::read(&settings).unwrap();
+        assert_eq!(set_mcp_half(home.path(), true), Ok(true));
+        let on: Value = serde_json::from_slice(&std::fs::read(&settings).unwrap()).unwrap();
+        let bash = bash_iwguard_command(&on).unwrap();
+        assert!(bash.contains("--block-review"), "{bash}");
+        assert_eq!(
+            mcp_entries(&on),
+            vec![
+                json!({"matcher": MCP_TOOLS_MATCHER, "hooks": [{"type": "command", "command": bash}]})
+            ]
+        );
+        assert_eq!(set_mcp_half(home.path(), true), Ok(false));
+        assert_eq!(set_mcp_half(home.path(), false), Ok(true));
+        assert_eq!(std::fs::read(&settings).unwrap(), connected);
+    }
+
     #[test]
     fn a_hook_that_names_no_agent_is_told() {
         let hook = |command: &str| json!({"hooks": {"PreToolUse": [{"matcher": "Bash", "hooks": [{"type": "command", "command": command}]}]}});

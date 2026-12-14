@@ -222,6 +222,26 @@ fn cmd_second_check() -> std::process::ExitCode {
             failed = true;
         }
     }
+    // Claude Code runs its hook only for the tools its entries name: its
+    // MCP tool calls reach the hook, and the second check through it, only
+    // with an entry of their own (`hook::mcp_half`).
+    match hook::set_mcp_half(&home, on) {
+        Ok(true) if on => said.push(
+            "claude-code: its MCP tool calls now go to the hook, which asks the second check \
+             about them."
+                .to_string(),
+        ),
+        Ok(true) => said.push(
+            "claude-code: its MCP tool calls no longer go to the hook (the second check is \
+             off)."
+                .to_string(),
+        ),
+        Ok(false) => {}
+        Err(error) => {
+            eprintln!("claude-code: {error}");
+            failed = true;
+        }
+    }
     if said.is_empty() && !failed {
         println!(
             "Nothing to change: InnerWarden Pro's second check is {} on this host, and the \

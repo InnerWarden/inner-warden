@@ -507,6 +507,87 @@ fn file_tools_and_reads_are_asked_too() {
     assert_eq!(daemon.asked().len(), 3);
 }
 
+/// Claude Code's MCP tool call (`mcp__<server>__<tool>`), which its MCP
+/// entry hands the hook while the second check is on, is asked about as
+/// any call the rules let run, and refused when the second check refuses
+/// it: the call as the agent sent it, its name and its arguments.
+///
+/// FAILS ON REVERT of `ShellScreen::Nothing` asking the second check.
+#[test]
+fn claude_codes_mcp_calls_are_asked() {
+    let host = Host::new();
+    host.posture("default");
+    let home = host.home();
+    let daemon = Daemon::answering(refuse());
+    let call = tool(
+        &home,
+        "mcp__github__create_issue",
+        json!({"owner": "acme", "repo": "app", "title": "Fix login", "body": "Steps to reproduce"}),
+    );
+    let answer = host.hook(Pro::On(daemon.port), &[], &call);
+    assert_eq!(answer.code, Some(2), "{answer:?}");
+    assert!(
+        answer
+            .stderr
+            .contains("refused this mcp__github__create_issue call"),
+        "{answer:?}"
+    );
+    assert!(!answer.stdout.contains("\"ask\""), "{answer:?}");
+    let asked = daemon.asked();
+    assert_eq!(asked.len(), 1, "{asked:?}");
+    let body = &asked[0].1;
+    assert_eq!(body["tool_name"], "mcp__github__create_issue", "{body}");
+    assert_eq!(body["tool_input"]["repo"], "app", "{body}");
+    assert_eq!(body["rules"], "allow", "{body}");
+    assert_eq!(body["agent"], "claude-code", "{body}");
+}
+
+/// The ordinary MCP calls of the guard's own benign corpus
+/// (`agent-guard/tests/data/atr-benign-mcp.json`, its `tool_call` items),
+/// sent as Claude Code sends an MCP call: with the second check off each
+/// runs as before, never refused and never waiting for a person; with it on
+/// and answering `allow` each runs too, and each was asked.
+#[test]
+fn ordinary_mcp_calls_run_and_never_wait_for_a_person() {
+    let corpus: Value = serde_json::from_str(include_str!(
+        "../../agent-guard/tests/data/atr-benign-mcp.json"
+    ))
+    .expect("corpus");
+    let calls: Vec<(String, Value)> = corpus["items"]
+        .as_array()
+        .expect("items")
+        .iter()
+        .filter(|item| item["surface"] == "tool_call")
+        .map(|item| {
+            let name = item["tool"].as_str().expect("tool");
+            let name = if name.starts_with("mcp__") {
+                name.to_string()
+            } else {
+                format!("mcp__lab__{name}")
+            };
+            (name, item["args"].clone())
+        })
+        .collect();
+    assert!(calls.len() >= 9, "{}", calls.len());
+    let host = Host::new();
+    host.posture("default");
+    let home = host.home();
+    let daemon =
+        Daemon::answering(json!({"version": 1, "final": "allow", "by": "rules", "reason": ""}));
+    for pro in [Pro::Off, Pro::On(daemon.port)] {
+        for (name, args) in &calls {
+            let answer = host.hook(pro, &[], &tool(&home, name, args.clone()));
+            assert_eq!(answer.code, Some(0), "{name} {args}: {answer:?}");
+            assert!(!answer.stdout.contains("\"ask\""), "{name}: {answer:?}");
+            assert!(
+                !answer.stdout.contains("permissionDecision"),
+                "{name}: {answer:?}"
+            );
+        }
+    }
+    assert_eq!(daemon.asked().len(), calls.len());
+}
+
 /// A call the rules refuse is never asked about: in enforce and in monitor.
 #[test]
 fn a_refusal_of_the_rules_is_never_asked() {

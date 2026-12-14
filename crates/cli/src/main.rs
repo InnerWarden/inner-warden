@@ -406,20 +406,26 @@ fn status_io_cmd_rest(
                 .collect()
         })
         .unwrap_or_default();
-    // Claude Code's hook from before hooks named their agent never asks
-    // Pro's second check: said only while that check is on.
-    let second_floor_unnamed = (wired_agents.iter().any(|agent| agent == "claude-code")
+    // Claude Code's wiring as Pro's second check needs it, said only while
+    // that check is on: a hook from before hooks named their agent never
+    // asks it, and with no hook on its MCP tools no MCP call reaches it.
+    let claude_settings = (wired_agents.iter().any(|agent| agent == "claude-code")
         && second_floor_io::is_on())
     .then_some(home.as_deref())
     .flatten()
     .and_then(|home| std::fs::read(home.join(".claude/settings.json")).ok())
-    .and_then(|body| serde_json::from_slice::<serde_json::Value>(&body).ok())
-    .filter(innerwarden_agent_guard::hook::hook_names_no_agent)
-    .map(|settings| {
-        let flag =
-            innerwarden_agent_guard::hook::unnamed_hook_reconnect_flag(&settings).unwrap_or("");
-        format!("innerwarden agents connect claude-code{flag}")
-    });
+    .and_then(|body| serde_json::from_slice::<serde_json::Value>(&body).ok());
+    let second_floor_unnamed = claude_settings
+        .as_ref()
+        .filter(|settings| innerwarden_agent_guard::hook::hook_names_no_agent(settings))
+        .map(|settings| {
+            let flag =
+                innerwarden_agent_guard::hook::unnamed_hook_reconnect_flag(settings).unwrap_or("");
+            format!("innerwarden agents connect claude-code{flag}")
+        });
+    let second_floor_mcp_unhooked = claude_settings
+        .as_ref()
+        .is_some_and(|settings| !innerwarden_agent_guard::hook::iwguard_on_mcp_tools(settings));
     let facts = status::Facts {
         posture: home
             .as_deref()
@@ -433,6 +439,7 @@ fn status_io_cmd_rest(
         tool_classes,
         hook_timeouts,
         second_floor_unnamed,
+        second_floor_mcp_unhooked,
         any_agent_seen,
         decisions_recorded,
         newest_decision_age_secs,

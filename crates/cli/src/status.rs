@@ -224,8 +224,6 @@ pub const FILE_TOOL_NAMES: &str = "Write, Edit, MultiEdit, NotebookEdit";
 /// The agent's own read tools, as `status` names them.
 pub const READ_TOOL_NAMES: &str = "Read, Grep, Glob";
 
-/// What a hook that also runs for the agent's file tools and read tools
-/// judges, in the words `status` prints after "judged before they run: ".
 /// PURE. The line for a Claude Code hook that names no agent while Pro's
 /// second check is on: the hook never asks it, so the calls it lets run go
 /// unchecked by it. `next` names the agent in the same mode.
@@ -239,6 +237,21 @@ pub fn second_floor_unnamed_finding(next: &str) -> Finding {
     }
 }
 
+/// PURE. The line for a Claude Code wiring with no hook on its MCP tools
+/// while Pro's second check is on: Claude Code never hands the hook an MCP
+/// call, so the second check never hears of one.
+pub fn second_floor_mcp_unhooked_finding() -> Finding {
+    Finding::NotWorking {
+        what: "claude-code: second floor off for MCP calls: no hook on its mcp__ tools. \
+               InnerWarden Pro's second check is on on this host, and Claude Code runs \
+               the hook only for the tools its entries name."
+            .into(),
+        next: "innerwarden agents second-check".into(),
+    }
+}
+
+/// What a hook that also runs for the agent's file tools and read tools
+/// judges, in the words `status` prints after "judged before they run: ".
 fn hook_with_file_tools_words() -> String {
     format!(
         "shell commands, file changes ({FILE_TOOL_NAMES}) to privileged files such \
@@ -754,6 +767,9 @@ pub struct Facts {
     /// no agent, so it never asks it: the command that names it. `None`
     /// otherwise.
     pub second_floor_unnamed: Option<String>,
+    /// Pro's second check is on on this host and Claude Code's wiring has
+    /// no hook on its MCP tools (`hook::iwguard_on_mcp_tools`).
+    pub second_floor_mcp_unhooked: bool,
     /// Whether ANY agent process was visible, regardless of wiring.
     pub any_agent_seen: Option<bool>,
     /// Commands an agent's hook or the MCP proxy screened and recorded, allows
@@ -1274,6 +1290,9 @@ pub fn assess(facts: &Facts) -> Vec<Finding> {
                 .as_deref()
                 .map(second_floor_unnamed_finding),
         );
+        if facts.second_floor_mcp_unhooked {
+            out.push(second_floor_mcp_unhooked_finding());
+        }
     }
     // Printed with no wired agent too: a hook that is in the file of an agent
     // with no MCP servers, and is not on, is the only line that agent gets.
@@ -1908,6 +1927,36 @@ mod tests {
             said[0].contains("try: innerwarden agents connect claude-code --monitor"),
             "{}",
             said[0]
+        );
+    }
+
+    /// While Pro's second check is on, a Claude Code wiring with no hook on
+    /// its MCP tools is said, with the command that adds it.
+    ///
+    /// FAILS ON REVERT of the `second_floor_mcp_unhooked` line in `assess`.
+    #[test]
+    fn status_says_mcp_calls_never_reach_the_second_check() {
+        let mut facts = healthy();
+        let said = |facts: &Facts| -> Vec<String> {
+            assess(facts)
+                .iter()
+                .map(ToString::to_string)
+                .filter(|f| f.contains("second floor off for MCP calls"))
+                .collect()
+        };
+        assert!(said(&facts).is_empty());
+        facts.second_floor_mcp_unhooked = true;
+        let lines = said(&facts);
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(
+            lines[0].starts_with("  [off]     claude-code: "),
+            "{}",
+            lines[0]
+        );
+        assert!(
+            lines[0].contains("try: innerwarden agents second-check"),
+            "{}",
+            lines[0]
         );
     }
 
@@ -2660,6 +2709,7 @@ mod tests {
             tool_classes: vec![],
             hook_timeouts: vec![],
             second_floor_unnamed: None,
+            second_floor_mcp_unhooked: false,
             any_agent_seen: Some(true),
             decisions_recorded: Some(42),
             newest_decision_age_secs: Some(90),
@@ -3150,6 +3200,7 @@ mod tests {
             tool_classes: vec![],
             hook_timeouts: vec![],
             second_floor_unnamed: None,
+            second_floor_mcp_unhooked: false,
             any_agent_seen: None,
             decisions_recorded: None,
             newest_decision_age_secs: None,

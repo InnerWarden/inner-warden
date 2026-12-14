@@ -65,6 +65,17 @@ With InnerWarden Pro on the same host:
   `innerwarden agents second-check` add the line Codex, Gemini CLI and
   Hermes run after a tool, which tells Pro the call ran; with it off the
   line is taken out. A host without Pro gets neither line nor request.
+- Claude Code's MCP tool calls (`mcp__<server>__<tool>`) are asked too.
+  Claude Code runs its hook only for the tools its entries name, so while
+  the guardian is on `innerwarden agents connect claude-code`,
+  `innerwarden agents second-check` and the rewire an upgrade runs add one
+  entry of their own (matcher `mcp__.*`, the same command and mode as the
+  Bash hook) and change nothing else of the file; with it off the entry is
+  taken out. `innerwarden status` says when it is missing (`second floor
+  off for MCP calls`). Codex CLI, Gemini CLI and Hermes already hand the
+  hook every tool call, their MCP calls included. An MCP call is read by
+  the rules as any other call the hook is handed, and never waits for a
+  person.
 - While the guardian is on, `innerwarden status` says when Claude Code's
   hook was set up before hooks named their agent (`second floor off: hook
   without --agent`): such a hook never asks it. `innerwarden agents connect

@@ -1167,6 +1167,116 @@ fn the_line_after_a_tool_is_wired_only_while_the_second_check_is_on() {
     );
 }
 
+/// An MCP tool call of Codex, Gemini and Hermes reaches the hook as any
+/// other call (the lines `agents connect` writes for them name no matcher,
+/// so every tool is handed over, whatever the agent names an MCP tool), and
+/// the second check is asked about it: refused here, as each agent reads a
+/// refusal.
+#[test]
+fn each_agents_mcp_calls_are_asked_too() {
+    let host = Host::new();
+    let daemon = Daemon::answering(refuse());
+    let input = json!({"owner": "acme", "repo": "app", "title": "Fix login"});
+    let calls = [
+        (
+            "codex",
+            host.codex("mcp__github__create_issue", input.clone()),
+        ),
+        ("gemini", host.gemini("github__create_issue", input.clone())),
+        (
+            "hermes",
+            host.hermes("mcp_github_create_issue", input.clone()),
+        ),
+    ];
+    for (agent, payload) in &calls {
+        let answer = host.ask(Pro::On(daemon.port), agent, payload);
+        assert_eq!(
+            reads_of(agent)(&answer),
+            Call::Refused,
+            "{agent}: {answer:?}"
+        );
+        assert_eq!(answer.code, Some(2), "{agent}: {answer:?}");
+    }
+    let names: Vec<String> = daemon
+        .asked()
+        .iter()
+        .map(|body| body["tool_name"].as_str().unwrap_or("").to_string())
+        .collect();
+    assert_eq!(
+        names,
+        [
+            "mcp__github__create_issue",
+            "github__create_issue",
+            "mcp_github_create_issue"
+        ]
+    );
+}
+
+/// Claude Code runs its hook only for the tools its entries name, so its
+/// MCP calls reach the second check only through an entry of their own
+/// (`mcp__.*`). `agents connect claude-code` writes it while Pro's second
+/// check is on and not otherwise; `agents second-check` brings it in line
+/// both ways and changes nothing else of the file.
+///
+/// FAILS ON REVERT of the MCP half in the hook's install or of
+/// `set_mcp_half` in `agents second-check`.
+#[test]
+fn claude_codes_mcp_entry_follows_the_second_check() {
+    let host = Host::new();
+    let home = host.home();
+    std::fs::create_dir_all(home.join(".claude")).unwrap();
+    let agents = |pro: Pro, args: &[&str]| {
+        let mut all = vec!["agents"];
+        all.extend_from_slice(args);
+        host.run(host.command(pro, &all, &[]), "")
+    };
+    let file = home.join(".claude/settings.json");
+    let mcp_entry = || {
+        let settings: Value =
+            serde_json::from_slice(&std::fs::read(&file).unwrap_or_default()).unwrap_or_default();
+        settings["hooks"]["PreToolUse"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|entry| entry["matcher"] == "mcp__.*")
+            .cloned()
+    };
+    let out = agents(Pro::Off, &["connect", "claude-code"]);
+    assert_ne!(out.code, Some(2), "{out:?}");
+    assert_eq!(mcp_entry(), None, "no marker, no MCP entry");
+    let connected = std::fs::read(&file).unwrap();
+
+    let on = agents(Pro::On(1), &["second-check"]);
+    assert_eq!(on.code, Some(0), "{on:?}");
+    assert!(
+        on.stdout
+            .contains("claude-code: its MCP tool calls now go to the hook"),
+        "{on:?}"
+    );
+    let entry = mcp_entry().expect("the MCP entry");
+    let command = entry["hooks"][0]["command"].as_str().unwrap();
+    assert!(
+        command.contains("hook") && command.contains("--agent claude-code"),
+        "{entry}"
+    );
+    let again = agents(Pro::On(1), &["second-check"]);
+    assert!(again.stdout.contains("Nothing to change"), "{again:?}");
+    let off = agents(Pro::Off, &["second-check"]);
+    assert_eq!(off.code, Some(0), "{off:?}");
+    assert_eq!(
+        std::fs::read(&file).unwrap(),
+        connected,
+        "back to the connected file"
+    );
+
+    let out = agents(Pro::On(1), &["connect", "claude-code"]);
+    assert_ne!(out.code, Some(2), "{out:?}");
+    assert!(
+        mcp_entry().is_some(),
+        "a connect with the check on writes it"
+    );
+}
+
 fn percentile(sorted: &[f64], q: f64) -> f64 {
     sorted[((sorted.len() as f64 * q) as usize).min(sorted.len() - 1)]
 }
