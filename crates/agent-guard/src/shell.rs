@@ -10476,6 +10476,22 @@ pub(crate) fn structure_available(source: &str) -> bool {
     parse_complete_tree(source).is_some()
 }
 
+/// Where the first element of `pipeline` ends. Every command up to there
+/// writes into the pipe and none reads it, however the element is built: a
+/// list or group whose redirection the tree hangs on the whole list
+/// (`a && node --version && ls 2>&1 | tail`, read by the tree as
+/// `{ a && node --version && ls; } 2>&1 | tail`) still hands only its output
+/// to the next element. A pipeline nested in that element is checked on its
+/// own.
+fn pipeline_first_element_end(pipeline: tree_sitter::Node<'_>) -> usize {
+    let mut cursor = pipeline.walk();
+    let end = pipeline
+        .named_children(&mut cursor)
+        .find(|child| child.kind() != "comment")
+        .map_or(pipeline.start_byte(), |first| first.end_byte());
+    end
+}
+
 fn pipeline_has_stdin_executor(
     pipeline: tree_sitter::Node<'_>,
     source: &[u8],
@@ -10485,7 +10501,8 @@ fn pipeline_has_stdin_executor(
     collect_commands(pipeline, &mut commands, 0);
     commands.sort_by_key(|command| command.start_byte());
     let mut producer_seen = !require_downloader;
-    for (index, command) in commands.into_iter().enumerate() {
+    let first_end = pipeline_first_element_end(pipeline);
+    for command in commands {
         let Some(words) = command_words(command, source) else {
             continue;
         };
@@ -10494,7 +10511,7 @@ fn pipeline_has_stdin_executor(
             producer_seen = true;
             continue;
         }
-        if index > 0
+        if command.start_byte() >= first_end
             && producer_seen
             && (effective.is_some_and(command_consumes_stdin_as_code)
                 || env_split_consumes_stdin_as_code(&words)
@@ -10548,6 +10565,7 @@ fn pipeline_feeds_only_programs_named_at_run_time(
     let mut commands = Vec::new();
     collect_commands(pipeline, &mut commands, 0);
     commands.sort_by_key(|command| command.start_byte());
+    let first_end = pipeline_first_element_end(pipeline);
     // A download is fed whatever reads it, and so is a substitution that
     // reads the pipe as code: its program is named in the line.
     if commands.iter().any(|command| {
@@ -10556,19 +10574,22 @@ fn pipeline_feeds_only_programs_named_at_run_time(
         })
     }) || commands
         .iter()
-        .skip(1)
+        .filter(|command| command.start_byte() >= first_end)
         .any(|command| own_substitution_reads_stdin_as_code(*command, pipeline, source))
     {
         return false;
     }
-    let mut readers = commands.into_iter().skip(1).filter(|command| {
-        command_words(*command, source).is_some_and(|words| {
-            effective_command_words(&words, 0).is_some_and(command_consumes_stdin_as_code)
-                || env_split_consumes_stdin_as_code(&words)
-                || command_writes_to_code_process(*command, source)
-        }) || literal_variable_command_consumes_stdin_as_code(*command, pipeline, source)
-            || defined_function_consumes_stdin_as_code(*command, pipeline, source)
-    });
+    let mut readers = commands
+        .into_iter()
+        .filter(|command| command.start_byte() >= first_end)
+        .filter(|command| {
+            command_words(*command, source).is_some_and(|words| {
+                effective_command_words(&words, 0).is_some_and(command_consumes_stdin_as_code)
+                    || env_split_consumes_stdin_as_code(&words)
+                    || command_writes_to_code_process(*command, source)
+            }) || literal_variable_command_consumes_stdin_as_code(*command, pipeline, source)
+                || defined_function_consumes_stdin_as_code(*command, pipeline, source)
+        });
     let mut any = false;
     let all_named_at_run_time = readers.all(|command| {
         any = true;
