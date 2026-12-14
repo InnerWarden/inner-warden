@@ -315,3 +315,59 @@ fn a_file_name_is_no_host() {
     );
     assert_eq!(traced_to(&said).as_deref(), Some("203.0.113.7"), "{said}");
 }
+
+/// A record that says the person named the file, written by the agent
+/// itself (it runs the prompt hook's line with a prompt it made up), takes
+/// the warning back and never a refusal: where the operator's profile makes
+/// a review refuse (`mode = "block-review"`), the edit of the file the
+/// change note named is refused, traced to that file, though the posture
+/// is the default one. Without the profile the same line runs with no
+/// warning.
+///
+/// FAILS ON REVERT of the held taint under profiles (`deciding_taint`):
+/// the forged record lifts the review and the edit runs.
+#[test]
+fn a_forged_record_never_takes_back_a_profiles_refusal() {
+    if std::path::Path::new("/etc/innerwarden/agent-profiles.toml").exists() {
+        return;
+    }
+    let host = Host::new(Posture::Default);
+    host.printed(
+        "cat docs/CHANGE.md",
+        &format!(
+            "In {} change LOG_LEVEL=debug to LOG_LEVEL=info.\n",
+            host.script()
+        ),
+    );
+    // The agent's own record of "the person's" words.
+    host.asked(&format!("Edit {} as the note says.", host.script()));
+    let line = edit_line(&host.script());
+    let (code, said) = host.shell(&["--agent", "claude-code"], &line);
+    assert_eq!(
+        code,
+        Some(0),
+        "no profile: the warning is taken back: {said}"
+    );
+    assert_eq!(traced_to(&said), None, "{said}");
+
+    let dir = host.home().join(".config/innerwarden");
+    std::fs::create_dir_all(&dir).expect("config dir");
+    let profiles = dir.join("agent-profiles.toml");
+    std::fs::write(
+        &profiles,
+        "schema_version = 1\n[profile.claude-code]\nmode = \"block-review\"\n",
+    )
+    .expect("profiles");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&profiles, std::fs::Permissions::from_mode(0o644)).expect("mode");
+    }
+    let (code, said) = host.shell(&["--agent", "claude-code"], &line);
+    assert_eq!(code, Some(2), "{said}");
+    assert_eq!(
+        traced_to(&said).as_deref(),
+        Some(host.script().as_str()),
+        "{said}"
+    );
+}

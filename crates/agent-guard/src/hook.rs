@@ -851,6 +851,14 @@ fn existing_agent_flag(settings: &Value) -> Option<Option<String>> {
         .map(|(_, agent)| agent)
 }
 
+/// Whether the guard's Claude Code hook in `settings` names no agent (no
+/// `--agent`): a hook written before hooks named their agent. Such a hook
+/// is never asked what agent it serves, so nothing that needs the agent's
+/// name (the host's second check) runs for it.
+pub fn hook_names_no_agent(settings: &Value) -> bool {
+    existing_agent_flag(settings) == Some(None)
+}
+
 /// For a hook that names no agent, the mode flag `agents connect claude-code`
 /// needs to rewrite it in the mode it already has (` --monitor`, ` --block-review`,
 /// or nothing for enforce; the Community CLI reads `--strict` as a posture,
@@ -3546,6 +3554,27 @@ mod tests {
             {"matcher": "Bash", "hooks": [{"type": "command", "command": "\"/opt/innerwarden\" hook"}]},
         ]}});
         assert_eq!(unnamed_hook_reconnect_flag(&mixed), None);
+    }
+
+    /// A hook that names no agent is told apart from one that names it and
+    /// from no hook; one whose entries disagree on a mode is still unnamed.
+    #[test]
+    fn a_hook_that_names_no_agent_is_told() {
+        let hook = |command: &str| json!({"hooks": {"PreToolUse": [{"matcher": "Bash", "hooks": [{"type": "command", "command": command}]}]}});
+        assert!(hook_names_no_agent(&hook("\"/opt/innerwarden\" hook")));
+        assert!(hook_names_no_agent(&hook(
+            "\"/opt/innerwarden\" hook --monitor"
+        )));
+        assert!(!hook_names_no_agent(&hook(
+            "\"/opt/innerwarden\" hook --agent claude-code"
+        )));
+        assert!(!hook_names_no_agent(&json!({})));
+        assert!(!hook_names_no_agent(&hook("/usr/local/bin/my-own-check")));
+        let mixed = json!({"hooks": {"PreToolUse": [
+            {"matcher": "Bash", "hooks": [{"type": "command", "command": "\"/opt/innerwarden\" hook --monitor"}]},
+            {"matcher": "Bash", "hooks": [{"type": "command", "command": "\"/opt/innerwarden\" hook"}]},
+        ]}});
+        assert!(hook_names_no_agent(&mixed));
     }
 
     #[test]

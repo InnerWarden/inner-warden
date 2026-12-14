@@ -600,7 +600,7 @@ fn percentile(sorted: &[f64], q: f64) -> f64 {
     sorted[((sorted.len() as f64 * q) as usize).min(sorted.len() - 1)]
 }
 
-/// Item 5 of the card: what asking costs per call when the check is on and
+/// What asking costs per call when the check is on and
 /// the daemon answers `allow` at once, over TLS as on a host. 100 calls with
 /// the marker and 100 without, interleaved, on one binary. Run by hand:
 /// `cargo test --release -p innerwarden --test hook_second_floor -- --ignored

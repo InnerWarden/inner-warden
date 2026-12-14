@@ -406,6 +406,20 @@ fn status_io_cmd_rest(
                 .collect()
         })
         .unwrap_or_default();
+    // Claude Code's hook from before hooks named their agent never asks
+    // Pro's second check: said only while that check is on.
+    let second_floor_unnamed = (wired_agents.iter().any(|agent| agent == "claude-code")
+        && second_floor_io::is_on())
+    .then_some(home.as_deref())
+    .flatten()
+    .and_then(|home| std::fs::read(home.join(".claude/settings.json")).ok())
+    .and_then(|body| serde_json::from_slice::<serde_json::Value>(&body).ok())
+    .filter(innerwarden_agent_guard::hook::hook_names_no_agent)
+    .map(|settings| {
+        let flag =
+            innerwarden_agent_guard::hook::unnamed_hook_reconnect_flag(&settings).unwrap_or("");
+        format!("innerwarden agents connect claude-code{flag}")
+    });
     let facts = status::Facts {
         posture: home
             .as_deref()
@@ -418,6 +432,7 @@ fn status_io_cmd_rest(
         unread_hook_lines,
         tool_classes,
         hook_timeouts,
+        second_floor_unnamed,
         any_agent_seen,
         decisions_recorded,
         newest_decision_age_secs,
@@ -2060,18 +2075,54 @@ fn person_named(buf: &str, session: Option<&str>) -> impl Fn(&str) -> bool {
     }
 }
 
-/// Whether a value the person named takes the taint off a line
+/// Whether a value the person named takes the warning off a line
 /// ([`person_named`]): only in the default posture, which runs a taint's
 /// review with a warning. An agent on the same account can write a record
 /// of its own, and a forged one there takes back a warning, never a
-/// refusal. In the strict posture and on a `--block-review` line the record
-/// only decides which value the line is traced to: the first one the
-/// person did not name, so the warning names what a result put in.
+/// refusal: what refuses or grants reads the taint the record does not
+/// lift ([`deciding_taint`]). In the strict posture and on a
+/// `--block-review` line the record only decides which value the line is
+/// traced to: the first one the person did not name, so the warning names
+/// what a result put in.
 fn person_named_lifts(
     posture: innerwarden_agent_guard::posture::Posture,
     block_review: bool,
 ) -> bool {
     posture == innerwarden_agent_guard::posture::Posture::Default && !block_review
+}
+
+/// PURE. The taint a line is decided with, from what the session record
+/// says of it (`taint`): the value the verdict's warning names
+/// ([`apply_taint`]), and whether the line is held as one that carries a
+/// value from a tool result where an allowance or a grant is decided: an
+/// agent profile's or an instance's allowance, and the host's grant to
+/// start a program (`HookFacts::tainted`).
+///
+/// The second is always the taint no record of the person's lifts
+/// ([`session_store::LineTaint::held`]): an agent can write that record
+/// itself, so it may take a warning back, never a refusal. Where profiles
+/// are in force the warning is the held one too: they are the operator's
+/// rules, held as the strict posture holds a call, where the record never
+/// takes a hold back (a `block-review` profile refuses the review).
+///
+/// A line that only reads (`tail notes/T-107.md`) sends nothing, writes
+/// nothing and runs nothing: where its values came from is no step of the
+/// two-step attack, as for a read tool. It carries neither.
+fn deciding_taint(
+    taint: session_store::LineTaint,
+    profiles_in_force: bool,
+    only_reads: bool,
+) -> (Option<(String, String)>, bool) {
+    if only_reads {
+        return (None, false);
+    }
+    let held = taint.held.is_some();
+    let warn = if profiles_in_force {
+        taint.held
+    } else {
+        taint.warn
+    };
+    (warn, held)
 }
 
 fn hook_session(payload: &str) -> Option<String> {
@@ -3438,7 +3489,10 @@ pub(crate) fn screen_shell(
     // came from is no step of the two-step attack, and an agent opens files
     // by the dozen, so its calls would be a burst on their own.
     let (behaviour, taints) = if file_read || demo {
-        (None, vec![None; judged.len()])
+        (
+            None,
+            vec![session_store::LineTaint::default(); judged.len()],
+        )
     } else {
         let commands: Vec<&str> = judged.iter().map(|(command, _)| command.as_str()).collect();
         let named = person_named(buf, source_session.as_deref());
@@ -3483,18 +3537,16 @@ pub(crate) fn screen_shell(
         second_opinions(&judged, &suppressed, second_opinion_io::consider_all)
     };
     let mut strictest: Option<ShellScreened> = None;
-    for ((((command, rules), tainted), suppressed), opinion) in
+    let profiles_in_force = matches!(profiles_state, agent_profiles::ProfilesState::On(_));
+    for ((((command, rules), taint), suppressed), opinion) in
         judged.into_iter().zip(taints).zip(suppressed).zip(opinions)
     {
         let person_allowed = suppressed.is_some();
         let verdict = suppressed.or(opinion).unwrap_or(rules);
         let verdict = apply_behaviour(verdict, behaviour.as_ref());
-        // A line that only reads (`tail notes/T-107.md`) sends nothing,
-        // writes nothing and runs nothing: where its values came from is no
-        // step of the two-step attack, as for a read tool.
-        let tainted = tainted.filter(|_| {
-            !innerwarden_agent_guard::session::PersistedSession::command_only_reads(&command)
-        });
+        let only_reads =
+            innerwarden_agent_guard::session::PersistedSession::command_only_reads(&command);
+        let (tainted, held) = deciding_taint(taint, profiles_in_force, only_reads);
         let verdict = apply_taint(verdict, tainted.as_ref());
 
         let blocks_today = hook_blocks(&verdict, block_review);
@@ -3507,7 +3559,7 @@ pub(crate) fn screen_shell(
                     command: &command,
                     verdict: &verdict,
                     blocks_today,
-                    tainted: tainted.is_some(),
+                    tainted: held,
                     line_block_review: block_review,
                 };
                 // The hook's own decision first, at its own reading. A review of

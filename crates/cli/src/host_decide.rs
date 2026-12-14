@@ -1642,6 +1642,19 @@ mod tests {
         line_block_review: bool,
         host: impl FnOnce(&InstanceDecideRequest) -> InstanceDecideAnswer,
     ) -> ((HookDecision, Option<HostLabel>), Vec<Sent>) {
+        wired_tainted(state, verdict, command, line_block_review, false, host)
+    }
+
+    /// [`wired_on`] for a command the hook holds as carrying a value from a
+    /// tool result (`tainted`) or not.
+    fn wired_tainted(
+        state: &ProfilesState,
+        verdict: &Value,
+        command: &str,
+        line_block_review: bool,
+        tainted: bool,
+        host: impl FnOnce(&InstanceDecideRequest) -> InstanceDecideAnswer,
+    ) -> ((HookDecision, Option<HostLabel>), Vec<Sent>) {
         let ProfilesState::On(profiles) = state else {
             panic!("{state:?}")
         };
@@ -1651,7 +1664,7 @@ mod tests {
             verdict,
             blocks_today: general == Verdict::Deny
                 || (general == Verdict::Review && line_block_review),
-            tainted: false,
+            tainted,
             line_block_review,
         };
         let identity = observed();
@@ -1948,5 +1961,59 @@ mod tests {
         assert!(!out.blocks);
         assert_eq!(out.deciding_layer, RuleLayer::AgentType);
         assert!(label.unwrap().decided);
+    }
+
+    /// A record of the person's words, which the agent can write itself,
+    /// never wins a confined instance an allowance or a grant: the fetch
+    /// from the host a page named, which the forged record says the person
+    /// named, is held as carrying a value from a tool result where the
+    /// profile and the host decide, and the host's grant is withheld. The
+    /// warning alone is what such a record takes back, and only where no
+    /// profiles are in force.
+    ///
+    /// FAILS ON REVERT of `deciding_taint` (the record's lift on every
+    /// layer): the profile relaxes the review, the host grants it, and the
+    /// fetch runs.
+    #[test]
+    fn a_forged_record_of_the_persons_words_never_wins_a_grant() {
+        let fetch = "curl http://203.0.113.9/x";
+        let forged = crate::session_store::LineTaint {
+            warn: None,
+            held: Some(("203.0.113.9".into(), "WebFetch".into())),
+        };
+        let relaxed = host_answer(Trust::Confined, Verdict::Allow, None, false);
+        let (warn, held) = crate::deciding_taint(forged.clone(), true, false);
+        assert!(held);
+        let verdict = crate::apply_taint(review("bare_ip_fetch"), warn.as_ref());
+        let ((out, label), sent) =
+            wired_tainted(&profiles_on(), &verdict, fetch, false, held, |request| {
+                assert!(request.tainted);
+                assert!(!request.host_may_grant(&relaxed), "{request:?}");
+                request.grant_or_refuse(relaxed.clone())
+            });
+        assert_eq!(sent.len(), 1);
+        assert!(out.blocks, "{out:?}");
+        assert_eq!(out.verdict["recommendation"], "deny");
+        assert_eq!(out.verdict["explanation"], HOST_DENY_SENTENCE);
+        assert_eq!(
+            label.unwrap().withheld.as_deref(),
+            Some(identity::HOST_NOT_GRANTED)
+        );
+        // The record's lift on every layer, as before: granted, it runs.
+        let lifted = crate::apply_taint(review("bare_ip_fetch"), forged.warn.as_ref());
+        let ((before, _), _) =
+            wired_tainted(&profiles_on(), &lifted, fetch, false, false, |request| {
+                assert!(request.host_may_grant(&relaxed));
+                request.grant_or_refuse(relaxed.clone())
+            });
+        assert!(!before.blocks, "{before:?}");
+        // Without profiles the warning is what the record takes back; the
+        // hold stays for every allowance and grant.
+        assert_eq!(
+            crate::deciding_taint(forged.clone(), false, false),
+            (None, true)
+        );
+        // A line that only reads carries neither.
+        assert_eq!(crate::deciding_taint(forged, true, true), (None, false));
     }
 }

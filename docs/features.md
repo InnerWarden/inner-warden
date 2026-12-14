@@ -978,7 +978,8 @@ Also not seen today, and not promised for any date:
   its own call, such as the path a write confirms or the command a stopped
   task ran, keeps the origin it had in the call; in the default posture a
   value the person named in a prompt of the session is theirs when a
-  result repeats it, and `/dev/null` and the other stream devices are never
+  result repeats it, for the warning only and not where agent profiles are
+  in force (an allowance or a host's grant never reads it), and `/dev/null` and the other stream devices are never
   a value from a result) and the place the call reads, so some
   verdicts depend on what a folder holds when the call is made, such as a
   read of the home. A download piped to a shell is refused by `check`

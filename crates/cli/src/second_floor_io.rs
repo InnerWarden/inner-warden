@@ -507,6 +507,11 @@ pub fn monitor_line(tool: &str, refusal: &Refusal) -> String {
     )
 }
 
+/// Whether Pro's second check is on on this host (its marker is there).
+pub fn is_on() -> bool {
+    marker_text().is_some()
+}
+
 /// The marker's text, when the second check is on.
 fn marker_text() -> Option<String> {
     #[cfg(debug_assertions)]
@@ -742,7 +747,7 @@ mod tests {
         }
     }
 
-    /// Item 4 of the card: what the hook pays per call with the check off
+    /// What the hook pays per call with the check off
     /// (no marker at [`MARKER`]): the agent's name looked up and one lstat
     /// that finds nothing, for every agent asked, OpenClaw's plugin
     /// included. Run by hand with `--ignored --nocapture`, in a release

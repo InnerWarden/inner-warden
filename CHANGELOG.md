@@ -9,7 +9,7 @@ The hook's warning about a value that came from a tool result now names
 what the result put in, not what you asked for, so your own file names do
 not hold up ordinary work. Four more ways an agent could switch off or
 step around the hook are refused in both postures. Where InnerWarden Pro
-runs its second check on the same host, the hooks of Claude Code, Codex,
+runs the guardian on the same host, the hooks of Claude Code, Codex,
 Gemini CLI, Hermes and OpenClaw ask it about the calls the rules let run;
 without Pro nothing changes.
 
@@ -19,8 +19,12 @@ What changes for you:
   an address you wrote) is yours when a tool result repeats it: in the
   default posture the hook does not hold the line as "did not come from
   you". A line that carries your file and a file a page slipped in names
-  the page's. In the strict posture and with `--block-review` the hold
-  stays; only the value the warning names changes.
+  the page's. In the strict posture, with `--block-review` and where agent
+  profiles are in force the hold stays; only the value the warning names
+  changes. What you named only ever takes the warning back: an agent
+  profile's or an instance's allowance and the host's grant to start a
+  program still read the line as carrying a value from a result, since an
+  agent can write the record of your prompts itself.
 - `/dev/null`, `/dev/stdin`, `/dev/stdout`, `/dev/stderr`, `/dev/tty` and
   `/dev/fd/<n>` are never a value from a result, and a file's name
   (`payments.env`, `build.tar.gz`) is read as a file, not as a host name.
@@ -50,7 +54,7 @@ Refused in both postures:
 
 With InnerWarden Pro on the same host:
 
-- While Pro's second check is on (Pro keeps
+- While Pro's guardian is on (Pro keeps
   `/run/innerwarden/second-floor.json`), the hooks of Claude Code, Codex,
   Gemini CLI and Hermes and the OpenClaw plugin ask it about every call
   the rules let run, with a bounded wait, and refuse a call it refuses,
@@ -61,6 +65,11 @@ With InnerWarden Pro on the same host:
   `innerwarden agents second-check` add the line Codex, Gemini CLI and
   Hermes run after a tool, which tells Pro the call ran; with it off the
   line is taken out. A host without Pro gets neither line nor request.
+- While the guardian is on, `innerwarden status` says when Claude Code's
+  hook was set up before hooks named their agent (`second floor off: hook
+  without --agent`): such a hook never asks it. `innerwarden agents connect
+  claude-code` in the same mode names it; background setup and upgrades
+  never rewrite a working hook to add the name.
 - The OpenClaw plugin passes the agent's and the session's id to the CLI;
   `innerwarden upgrade` replaces the plugin 1.6.19 installed.
 
