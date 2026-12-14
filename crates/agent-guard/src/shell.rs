@@ -2308,6 +2308,7 @@ pub(crate) fn executable_data_flow(source: &str) -> Option<DataFlow> {
     let (tree, _doubt) = parse_line(source)?;
     if download_descriptor_flows_to_execution(tree.root_node(), source.as_bytes())
         || downloaded_file_redirect_flows_to_execution(tree.root_node(), source.as_bytes())
+        || exec_stdin_redirect_flows_to_code(tree.root_node(), source.as_bytes())
     {
         return Some(DataFlow::Fed);
     }
@@ -3127,6 +3128,121 @@ fn downloaded_file_redirect_flows_to_execution(root: tree_sitter::Node<'_>, sour
         }
     }
     false
+}
+
+/// Whether an `exec` with nothing to run gives the shell a file or a
+/// substitution as standard input (`exec < f`, `exec 0< <(curl -s x)`) and
+/// a later command of the same shell or group reads its standard input as
+/// code (`sh`, `python3`): that program is fed the file, as `cat f |
+/// python3` feeds it, with or without a pipe after the group
+/// (`{ exec < f; sh; } | tail`). `/dev/null` feeds nothing.
+fn exec_stdin_redirect_flows_to_code(root: tree_sitter::Node<'_>, source: &[u8]) -> bool {
+    let mut statements = Vec::new();
+    collect_nodes_of_kind(root, "redirected_statement", &mut statements, 0);
+    statements.into_iter().any(|statement| {
+        if node_is_in_literal_unreachable_branch(statement, source)
+            || !exec_takes_stdin_from_a_file(statement, source)
+        {
+            return false;
+        }
+        let Some(scope) = ancestors_of(statement).into_iter().find(|node| {
+            matches!(
+                node.kind(),
+                "program"
+                    | "subshell"
+                    | "compound_statement"
+                    | "do_group"
+                    | "if_statement"
+                    | "elif_clause"
+                    | "else_clause"
+                    | "case_item"
+            )
+        }) else {
+            return false;
+        };
+        let mut commands = Vec::new();
+        collect_all_commands(scope, &mut commands, 0);
+        commands.into_iter().any(|command| {
+            command.start_byte() >= statement.end_byte()
+                && !node_is_in_literal_unreachable_branch(command, source)
+                && !reads_a_pipe_below(command, scope)
+                && command_words(command, source).is_some_and(|words| {
+                    effective_command_words(&words, 0).is_some_and(command_consumes_stdin_as_code)
+                        || env_split_consumes_stdin_as_code(&words)
+                })
+        })
+    })
+}
+
+/// Whether `statement` is `exec` with no program, given a file or a
+/// substitution other than `/dev/null` as standard input.
+fn exec_takes_stdin_from_a_file(statement: tree_sitter::Node<'_>, source: &[u8]) -> bool {
+    let Some(body) = statement
+        .child_by_field_name("body")
+        .filter(|body| body.kind() == "command")
+    else {
+        return false;
+    };
+    let Some(words) = command_words(body, source) else {
+        return false;
+    };
+    if words.is_empty() || words.len() > 2 || normalized_command_name(&words[0]) != "exec" {
+        return false;
+    }
+    // The grammar reads the descriptor of `exec 0< f` as an argument of
+    // `exec`; bash reads digits written against the `<` as the descriptor.
+    let mut arguments = command_arguments(body);
+    let digits_argument = arguments.pop().filter(|_| words.len() == 2);
+    if words.len() == 2 && digits_argument.is_none() {
+        return false;
+    }
+    let mut cursor = statement.walk();
+    let found = statement
+        .children_by_field_name("redirect", &mut cursor)
+        .filter(|redirect| redirect.kind() == "file_redirect")
+        .any(|redirect| {
+            let descriptor = match digits_argument {
+                Some(argument) => {
+                    let text = node_text(argument, source);
+                    if argument.end_byte() != redirect.start_byte()
+                        || !text.chars().all(|character| character.is_ascii_digit())
+                    {
+                        return false;
+                    }
+                    Some(text)
+                }
+                None => redirect
+                    .child_by_field_name("descriptor")
+                    .map(|descriptor| node_text(descriptor, source).trim().to_owned()),
+            };
+            let destination = redirect
+                .child_by_field_name("destination")
+                .map(|destination| shell_word(&node_text(destination, source)));
+            descriptor
+                .as_deref()
+                .is_none_or(|descriptor| descriptor == "0")
+                && file_redirect_is_plain_input(redirect, source)
+                && destination.is_some_and(|target| target != "/dev/null")
+        });
+    found
+}
+
+/// Whether `command` reads a pipe rather than the shell's standard input:
+/// it stands after the first element of a pipeline that lies inside
+/// `scope`.
+fn reads_a_pipe_below(command: tree_sitter::Node<'_>, scope: tree_sitter::Node<'_>) -> bool {
+    ancestors_of(command)
+        .into_iter()
+        .take_while(|node| node.id() != scope.id())
+        .filter(|node| node.kind() == "pipeline")
+        .any(|pipeline| {
+            let mut cursor = pipeline.walk();
+            let after_first = pipeline
+                .named_children(&mut cursor)
+                .find(|child| child.kind() != "comment")
+                .is_some_and(|first| command.start_byte() >= first.end_byte());
+            after_first
+        })
 }
 
 fn command_download_output_targets(command: tree_sitter::Node<'_>, source: &[u8]) -> Vec<String> {
@@ -10483,13 +10599,62 @@ pub(crate) fn structure_available(source: &str) -> bool {
 /// `{ a && node --version && ls; } 2>&1 | tail`) still hands only its output
 /// to the next element. A pipeline nested in that element is checked on its
 /// own.
-fn pipeline_first_element_end(pipeline: tree_sitter::Node<'_>) -> usize {
+///
+/// The grammar hangs the pipe after a here-document inside the redirect
+/// (`curl x <<EOF | (cd /tmp && sh)` parses as the command `curl x` whose
+/// `heredoc_redirect` holds the pipeline `(cd /tmp && sh)`), so there the
+/// pipeline holds readers only and the writer is the command outside
+/// ([`heredoc_pipeline_writer`]). A writer that downloads or names what it
+/// reads hands that to every command of the pipeline: none is a writer. A
+/// writer that only passes the here-document on (`cat <<EOF | ...`) is
+/// read as before, from the end of the pipeline's first command.
+fn pipeline_first_element_end(pipeline: tree_sitter::Node<'_>, source: &[u8]) -> usize {
+    if let Some(writer) = heredoc_pipeline_writer(pipeline) {
+        if heredoc_writer_hands_on_data(writer, source) {
+            return pipeline.start_byte();
+        }
+        let mut commands = Vec::new();
+        collect_commands(pipeline, &mut commands, 0);
+        return commands
+            .into_iter()
+            .map(|command| command.end_byte())
+            .min()
+            .unwrap_or(pipeline.start_byte());
+    }
     let mut cursor = pipeline.walk();
     let end = pipeline
         .named_children(&mut cursor)
         .find(|child| child.kind() != "comment")
         .map_or(pipeline.start_byte(), |first| first.end_byte());
     end
+}
+
+/// The command that writes into `pipeline` when the grammar has hung the
+/// pipeline inside a here-document's redirect: the command the
+/// here-document belongs to ([`heredoc_owner`]). `None` for any other
+/// pipeline.
+fn heredoc_pipeline_writer(pipeline: tree_sitter::Node<'_>) -> Option<tree_sitter::Node<'_>> {
+    let redirect = pipeline
+        .parent()
+        .filter(|parent| parent.kind() == "heredoc_redirect")?;
+    heredoc_owner(redirect)
+}
+
+/// Whether the command that writes into a pipeline hung in its
+/// here-document writes something other than that here-document: a
+/// download, or what a word it is given names (`cat f`, `curl -s x`).
+fn heredoc_writer_hands_on_data(writer: tree_sitter::Node<'_>, source: &[u8]) -> bool {
+    let Some(words) = command_words(writer, source) else {
+        return true;
+    };
+    let Some(effective) = effective_command_words(&words, 0) else {
+        return true;
+    };
+    produces_downloaded_bytes(effective)
+        || effective[1..]
+            .iter()
+            .map(|word| shell_word(word))
+            .any(|word| !word.is_empty() && !word.starts_with('-'))
 }
 
 fn pipeline_has_stdin_executor(
@@ -10500,8 +10665,11 @@ fn pipeline_has_stdin_executor(
     let mut commands = Vec::new();
     collect_commands(pipeline, &mut commands, 0);
     commands.sort_by_key(|command| command.start_byte());
+    // The writer of a pipeline hung in a here-document stands outside it and
+    // is not read as a download piped to a shell here: no installer is
+    // written that way, so the line keeps the refusal of code fed.
     let mut producer_seen = !require_downloader;
-    let first_end = pipeline_first_element_end(pipeline);
+    let first_end = pipeline_first_element_end(pipeline, source);
     for command in commands {
         let Some(words) = command_words(command, source) else {
             continue;
@@ -10565,17 +10733,21 @@ fn pipeline_feeds_only_programs_named_at_run_time(
     let mut commands = Vec::new();
     collect_commands(pipeline, &mut commands, 0);
     commands.sort_by_key(|command| command.start_byte());
-    let first_end = pipeline_first_element_end(pipeline);
+    let first_end = pipeline_first_element_end(pipeline, source);
     // A download is fed whatever reads it, and so is a substitution that
     // reads the pipe as code: its program is named in the line.
-    if commands.iter().any(|command| {
-        command_words(*command, source).is_some_and(|words| {
-            effective_command_words(&words, 0).is_some_and(produces_downloaded_bytes)
+    if heredoc_pipeline_writer(pipeline)
+        .into_iter()
+        .chain(commands.iter().copied())
+        .any(|command| {
+            command_words(command, source).is_some_and(|words| {
+                effective_command_words(&words, 0).is_some_and(produces_downloaded_bytes)
+            })
         })
-    }) || commands
-        .iter()
-        .filter(|command| command.start_byte() >= first_end)
-        .any(|command| own_substitution_reads_stdin_as_code(*command, pipeline, source))
+        || commands
+            .iter()
+            .filter(|command| command.start_byte() >= first_end)
+            .any(|command| own_substitution_reads_stdin_as_code(*command, pipeline, source))
     {
         return false;
     }
