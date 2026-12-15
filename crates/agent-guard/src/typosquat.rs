@@ -798,6 +798,50 @@ mod tests {
     }
 
     #[test]
+    fn popular_names_one_edit_from_each_other_are_both_listed() {
+        // Each pair is two real packages among the most installed of their
+        // registry (see the list's header for how that was measured). The
+        // first was missing, so installing it read as a look-alike of the
+        // second.
+        for (registry, missing, listed) in [
+            (Ecosystem::PyPi, "parse", "parso"),
+            (Ecosystem::PyPi, "parsy", "parso"),
+            (Ecosystem::PyPi, "authlib", "oauthlib"),
+            (Ecosystem::PyPi, "cattrs", "attrs"),
+            (Ecosystem::PyPi, "pycryptodomex", "pycryptodome"),
+            (Ecosystem::PyPi, "psycopg-binary", "psycopg2-binary"),
+            (Ecosystem::Npm, "safer-buffer", "safe-buffer"),
+            (Ecosystem::Npm, "enquirer", "inquirer"),
+            (Ecosystem::Npm, "gaxios", "axios"),
+            (Ecosystem::Npm, "npm-run-all2", "npm-run-all"),
+        ] {
+            assert!(one_edit_apart(missing, listed), "{missing} {listed}");
+            assert_eq!(look_alike(registry, missing), None, "{missing}");
+        }
+        for (command, typed, real) in [
+            (
+                "pip install parse requests numpy django fastapo",
+                "fastapo",
+                "fastapi",
+            ),
+            ("pip install djangoo", "djangoo", "django"),
+            (
+                "npm install enquirer recharts expresss",
+                "expresss",
+                "express",
+            ),
+            ("npm install safer-bufer", "safer-bufer", "safer-buffer"),
+        ] {
+            let (detail, _) = check_package_typosquat(command)
+                .unwrap_or_else(|| panic!("must surface the look-alike in: {command}"));
+            assert!(
+                detail.contains(&format!("`{typed}`")) && detail.contains(&format!("`{real}`")),
+                "{command}: {detail}"
+            );
+        }
+    }
+
+    #[test]
     fn the_shipped_list_parses_and_holds_both_registries() {
         let lists = popular();
         assert!(lists.pypi.len() >= 200, "pypi list {}", lists.pypi.len());

@@ -8,7 +8,12 @@
 # Two rules keep this list honest:
 # - A real package that sits one edit from a popular one belongs HERE too
 #   (scipy and scapy, react and preact, eslint and tslint), so installing it is
-#   an exact match and never a look-alike.
+#   an exact match and never a look-alike. To find them, rank the registry by
+#   downloads and take every unlisted name of five or more characters, one
+#   edit from a listed one, that ranks above where 95% of this section's own
+#   entries rank. Last done with the PyPI 30 day ranking of 2026-12-01 (bar:
+#   rank 2386, 14 names, parse among them) and the npm high-impact ranking
+#   (bar: rank 8856, 18 names, safer-buffer among them).
 # - Names shorter than five characters are never compared (one edit from `pg`,
 #   `ws` or `six` is half the registry), so listing them only documents intent.
 #
@@ -18,6 +23,7 @@
 [pypi]
 accelerate
 aiobotocore
+aiofile
 aiofiles
 aiohttp
 aioredis
@@ -31,6 +37,7 @@ argcomplete
 arrow
 async-timeout
 attrs
+authlib
 awscli
 azure-core
 azure-identity
@@ -46,6 +53,8 @@ botocore
 build
 cachetools
 catboost
+cattrs
+cchardet
 celery
 certifi
 cffi
@@ -100,13 +109,17 @@ gunicorn
 h11
 hatch
 hatchling
+hjson
 httpcore
+httpcore2
 httplib2
 httpretty
 httpx
+httpx2
 huggingface-hub
 hypothesis
 idna
+ijson
 imageio
 importlib-metadata
 iniconfig
@@ -135,6 +148,7 @@ loguru
 lxml
 mako
 markdown
+markdown2
 markupsafe
 marshmallow
 matplotlib
@@ -175,7 +189,9 @@ packaging
 paho-mqtt
 pandas
 paramiko
+parse
 parso
+parsy
 passlib
 pdm
 peewee
@@ -196,6 +212,7 @@ prompt-toolkit
 protobuf
 psutil
 psycopg
+psycopg-binary
 psycopg2
 psycopg2-binary
 ptyprocess
@@ -206,6 +223,7 @@ pyasn1
 pybind11
 pycparser
 pycryptodome
+pycryptodomex
 pycurl
 pydantic
 pydantic-core
@@ -217,6 +235,7 @@ pyinstaller
 pyjwt
 pylint
 pymongo
+pymssql
 pymysql
 pyodbc
 pyopenssl
@@ -357,6 +376,7 @@ apollo-server
 archiver
 async
 autoprefixer
+aws-cdk
 aws-sdk
 axios
 babel-jest
@@ -368,6 +388,7 @@ bluebird
 body-parser
 bootstrap
 buffer
+buffers
 bunyan
 busboy
 canvas
@@ -379,6 +400,7 @@ chokidar
 classnames
 cli-progress
 color
+colord
 colors
 commander
 compression
@@ -391,10 +413,13 @@ cors
 cross-env
 cross-fetch
 cross-spawn
+crypt
 crypto-js
 css-loader
 csv-parse
+csv-parser
 d3
+dargs
 date-fns
 dayjs
 debug
@@ -404,10 +429,12 @@ echarts
 ejs
 electron
 electron-builder
+enquirer
 esbuild
 eslint
 eslint-config-prettier
 eslint-plugin-react
+eventemitter2
 eventemitter3
 events
 execa
@@ -427,6 +454,7 @@ formik
 form-data
 forever
 fs-extra
+gaxios
 glob
 got
 graceful-fs
@@ -451,6 +479,7 @@ jimp
 joi
 jquery
 js-yaml
+jsdoc
 jsdom
 jsonwebtoken
 jszip
@@ -483,7 +512,9 @@ moment
 mongodb
 mongoose
 morgan
+mquery
 ms
+mssql
 multer
 mustache
 mysql
@@ -499,6 +530,7 @@ nodemailer
 nodemon
 npm
 npm-run-all
+npm-run-all2
 numeral
 nunjucks
 nuxt
@@ -534,6 +566,7 @@ pug
 puppeteer
 qs
 query-string
+querystring
 react
 react-dom
 react-native
@@ -542,6 +575,7 @@ react-redux
 react-router
 react-router-dom
 readable-stream
+recharts
 redis
 redux
 regenerator-runtime
@@ -550,6 +584,7 @@ rimraf
 rollup
 rxjs
 safe-buffer
+safer-buffer
 sass
 semver
 sequelize
@@ -580,6 +615,7 @@ telegraf
 terser
 terser-webpack-plugin
 three
+through
 through2
 toml
 ts-jest
@@ -611,6 +647,7 @@ which
 winston
 ws
 xlsx
+xml-js
 xml2js
 yaml
 yargs
