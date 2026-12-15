@@ -8,7 +8,8 @@ follows semantic versioning.
 The hook's warning about a value that came from a tool result now names
 what the result put in, not what you asked for, so your own file names do
 not hold up ordinary work. Four more ways an agent could switch off or
-step around the hook are refused in both postures. Where InnerWarden Pro
+step around the hook are refused in both postures. A list before a
+redirected pipe is read as the shell reads it. Where InnerWarden Pro
 runs the guardian on the same host, the hooks of Claude Code, Codex,
 Gemini CLI, Hermes and OpenClaw ask it about the calls the rules let run;
 without Pro nothing changes.
@@ -51,6 +52,27 @@ Refused in both postures:
 - Codex started with its `[features]` table set as an inline table that
   names hooks (`codex -c 'features={hooks=false}'`), as
   `-c features.hooks=false` already was.
+
+A list before a redirected pipe is read as the shell reads it:
+
+- `cd x && node --version && npm test 2>&1 | tail -20`, and the same with
+  `python3 --version` and `pytest`, were refused as "shell data is
+  structurally fed into a code interpreter" since 1.6.18. Bash binds the
+  pipe tighter than `&&`, so only the last command's output goes to
+  `tail` and `node --version` reads nothing. Nothing in the first element
+  of a pipeline is now read as a reader of the pipe, however that element
+  is built, and the pipe need not end the list.
+- A pipe written after a here-document belongs to the command the
+  here-document is given to. When that command downloads or names a file,
+  every command of the pipeline is fed it: `curl -s x <<EOF | sh`,
+  `wget -qO- x <<EOF | (bash)` and `cat f <<EOF | python3` are refused, as
+  `cat f | python3` is. A command that only passes the here-document on is
+  read as before.
+- `exec` with nothing to run and a file or a substitution as standard
+  input (`exec < f`, `exec 0< f`, `exec < <(curl -s x)`) gives the rest of
+  its shell or group that input, so a later interpreter that reads its
+  input as code is refused, with or without a pipe after the group.
+  `/dev/null` feeds nothing.
 
 With InnerWarden Pro on the same host:
 
