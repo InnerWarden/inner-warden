@@ -814,6 +814,11 @@ mod tests {
             (Ecosystem::Npm, "enquirer", "inquirer"),
             (Ecosystem::Npm, "gaxios", "axios"),
             (Ecosystem::Npm, "npm-run-all2", "npm-run-all"),
+            // A name added is an anchor too: the neighbours of the names
+            // above, found by a second round over the same rankings.
+            (Ecosystem::PyPi, "parsel", "parse"),
+            (Ecosystem::PyPi, "patsy", "parsy"),
+            (Ecosystem::Npm, "trough", "through"),
         ] {
             assert!(one_edit_apart(missing, listed), "{missing} {listed}");
             assert_eq!(look_alike(registry, missing), None, "{missing}");

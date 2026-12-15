@@ -92,6 +92,8 @@ fn a_popular_name_one_edit_from_another_popular_is_not_a_look_alike() {
         "npm install safer-buffer enquirer recharts through",
         "npm i -D jsdoc csv-parser npm-run-all2 aws-cdk",
         "npx gaxios",
+        "pip install parsel patsy",
+        "npm install trough",
     ] {
         let analysis = analyze_command(line, None);
         assert!(

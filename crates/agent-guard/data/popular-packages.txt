@@ -11,9 +11,12 @@
 #   an exact match and never a look-alike. To find them, rank the registry by
 #   downloads and take every unlisted name of five or more characters, one
 #   edit from a listed one, that ranks above where 95% of this section's own
-#   entries rank. Last done with the PyPI 30 day ranking of 2026-12-01 (bar:
-#   rank 2386, 14 names, parse among them) and the npm high-impact ranking
-#   (bar: rank 8856, 18 names, safer-buffer among them).
+#   entries rank. Each name added is an entry too, and may have neighbours
+#   of its own: repeat until a round finds no new name. Last done with the
+#   PyPI 30 day ranking of 2026-12-01 (bar: rank 2386, 14 names, parse among
+#   them, then parsel and patsy, neighbours of parse and parsy) and the npm
+#   high-impact ranking (bar: rank 8856, 18 names, safer-buffer among them,
+#   then trough, a neighbour of through); the round after found none.
 # - Names shorter than five characters are never compared (one edit from `pg`,
 #   `ws` or `six` is half the registry), so listing them only documents intent.
 #
@@ -190,9 +193,11 @@ paho-mqtt
 pandas
 paramiko
 parse
+parsel
 parso
 parsy
 passlib
+patsy
 pdm
 peewee
 pendulum
@@ -618,6 +623,7 @@ three
 through
 through2
 toml
+trough
 ts-jest
 ts-node
 tslib

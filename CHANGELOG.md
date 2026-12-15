@@ -74,6 +74,21 @@ A list before a redirected pipe is read as the shell reads it:
   input as code is refused, with or without a pipe after the group.
   `/dev/null` feeds nothing.
 
+A popular package is not a look-alike of another popular one:
+
+- `pip install parse` was held as a look-alike of `parso`, and the same
+  happened to other real packages one letter from a listed one. The list
+  the typosquat check measures against now holds every name of five or
+  more letters one edit from a listed name that ranks among the most
+  downloaded of its registry (above where 95% of the list's own names
+  rank), repeated until a round finds no new name: 16 PyPI names
+  (`parse`, `parsel`, `patsy`, `authlib`, `cattrs`, `pycryptodomex`,
+  `psycopg-binary` among them) and 19 npm names (`safer-buffer`,
+  `enquirer`, `gaxios`, `trough` among them). Installing one is an exact
+  match. A name one letter from a newly listed one (`npx safer-bufer`,
+  `pip install dparse`) is now named as its look-alike and held for
+  review, as every typosquat is. The check itself is unchanged.
+
 With InnerWarden Pro on the same host:
 
 - While Pro's guardian is on (Pro keeps
