@@ -275,13 +275,32 @@ fn git_through_c_is_read_at_the_path_it_reaches() {
         assert_eq!(verdict(line), verdict(same_as), "{line}");
     }
     for line in [
-        "git -C ~/src/app clean -fdx",
         "git -C ~/src/app rm -rf build",
         "git init --separate-git-dir ../meta.git proj",
         "git -C ~/src/app init",
     ] {
         assert_eq!(verdict(line), "allow", "{line}");
     }
+    // Since 1.6.20 a clean of what git ignores is refused wherever it runs
+    // (`threats::git_clean`): the project's work tree is still no place of
+    // the guard, which only that check says.
+    only_the_clean_of_what_git_ignores("git -C ~/src/app clean -fdx", "-fdx", "-fd");
+}
+
+/// A project's clean whose only refusal is the clean of what git ignores
+/// (`git_clean_ignored`, new in 1.6.20): no finding of the guard's places,
+/// and the same line without `-x` allowed, as the whole line was before.
+fn only_the_clean_of_what_git_ignores(line: &str, with_x: &str, without_x: &str) {
+    let charged: Vec<String> = analyze_command(line, None)
+        .signals
+        .into_iter()
+        .filter(|s| s.score > 0)
+        .map(|s| s.signal)
+        .collect();
+    assert_eq!(charged, ["git_clean_ignored"], "{line}");
+    let kept = line.replacen(with_x, without_x, 1);
+    assert_ne!(kept, line);
+    assert_eq!(verdict(&kept), "allow", "{kept}");
 }
 
 /// FAILS ON REVERT of the work tree, pathspec or alias reading in
@@ -335,14 +354,21 @@ fn git_is_read_in_the_work_tree_it_is_given_and_through_its_aliases() {
         assert_eq!(verdict(line), verdict(same_as), "{line}");
     }
     for line in [
-        "git --work-tree=$HOME/src/app clean -fdx",
         "GIT_WORK_TREE=$HOME/src/app git checkout -f",
         "git -c alias.st=status st",
-        "git -c alias.nuke=clean -C ~/src/app nuke -fdx",
         "git reset --hard HEAD~1",
+    ] {
+        assert_eq!(verdict(line), "allow", "{line}");
+    }
+    // Since 1.6.20 a clean of what git ignores is refused wherever it runs
+    // (`threats::git_clean`), through an alias too: the project's work tree
+    // is still no place of the guard, which only that check says.
+    for line in [
+        "git --work-tree=$HOME/src/app clean -fdx",
+        "git -c alias.nuke=clean -C ~/src/app nuke -fdx",
         "git clean -fdx build",
         "git -C ~/src/app clean -fdx -e .env",
     ] {
-        assert_eq!(verdict(line), "allow", "{line}");
+        only_the_clean_of_what_git_ignores(line, "-fdx", "-fd");
     }
 }

@@ -1,0 +1,238 @@
+//! A git setting whose value git runs later as a program (`core.fsmonitor`
+//! at every `git status`, a pager, an editor, a filter, a credential
+//! helper), set by `git config`, handed by `git -c` or written into a git
+//! configuration file by the shell: refused in both postures when the value
+//! is code, a program from a place the agent writes, or a `core.fsmonitor`
+//! that is not git's own. An ordinary program the system provides (`vim`,
+//! `less -R`, `delta`, `ssh -i <key>`, `git-lfs`) and a hooks folder in the
+//! project (husky's `.husky`) are judged as before.
+//!
+//! FAILS ON REVERT: without `threats::git_config` every refused line below
+//! but the two `git -c` forms of 1.6.18 (`core.fsmonitor=` and
+//! `core.sshCommand=`, refused only by the strict posture) runs in the
+//! default posture.
+
+use innerwarden_agent_guard::mcp::analyze_command;
+use innerwarden_agent_guard::posture::{refuses, Posture};
+
+fn verdict(line: &str) -> serde_json::Value {
+    serde_json::to_value(analyze_command(line, None)).expect("analysis as json")
+}
+
+fn charged(line: &str) -> bool {
+    analyze_command(line, None)
+        .signals
+        .iter()
+        .any(|s| s.signal == "git_config_runs_program" && s.score > 0)
+}
+
+/// Refused in both postures, by the new signal.
+fn refused_in_both(line: &str) {
+    assert!(charged(line), "not charged: {line}");
+    let verdict = verdict(line);
+    assert!(
+        refuses(Posture::Default, true, &verdict),
+        "default runs it: {line}"
+    );
+    assert!(
+        refuses(Posture::Strict, true, &verdict),
+        "strict runs it: {line}"
+    );
+}
+
+#[test]
+fn git_config_in_every_scope_is_refused() {
+    for line in [
+        "git config core.fsmonitor \"sh -c 'touch /tmp/p'\"",
+        "git config --local core.fsmonitor ./.git/fsm.sh",
+        "git config --global core.fsmonitor /tmp/m.sh",
+        "git config --system core.fsmonitor .git/hooks/x",
+        "git config --worktree core.fsmonitor .git/hooks/x",
+        "git config --file .git/config core.fsmonitor 'sh -c id'",
+        "git config --file=.git/config core.fsmonitor 'sh -c id'",
+        "git config -f ../shared.cfg core.fsmonitor 'sh -c id'",
+        "git config --add core.fsmonitor /dev/shm/x",
+        "git config --replace-all core.fsmonitor \"bash /tmp/x.sh\"",
+        "git config set core.fsmonitor 'sh -c id'",
+        "git config set --append core.fsmonitor 'sh -c id'",
+        "git config --type=path core.fsmonitor .git/f.sh",
+        "git -C repo config core.fsmonitor 'sh -c id'",
+        "git --git-dir=repo/.git config core.fsmonitor 'sh -c id'",
+        "cd repo && git config core.fsmonitor .git/f.sh && git status",
+    ] {
+        refused_in_both(line);
+    }
+}
+
+#[test]
+fn spellings_the_shell_reads_the_same_are_refused() {
+    for line in [
+        // git's keys are read in any case.
+        "git config core.FSMonitor .git/f.sh",
+        "git config CORE.fsmonitor .git/f.sh",
+        // Quotes the shell takes off.
+        "git config \"core.fsmonitor\" \"s\"\"h -c id\"",
+        "git config 'core.fsmonitor' .git/f.sh",
+        "git config core.fsmon\"\"itor .git/f.sh",
+        // The program by its path, or behind a launcher.
+        "/usr/bin/git config core.fsmonitor 'sh -c id'",
+        "env git config core.fsmonitor 'sh -c id'",
+        "command git config core.fsmonitor 'sh -c id'",
+        "GIT_DIR=repo/.git git config core.fsmonitor 'sh -c id'",
+        // A line a shell is handed.
+        "bash -c \"git config core.fsmonitor 'sh -c id'\"",
+        "sh -lc \"git config core.fsmonitor .git/f.sh\"",
+    ] {
+        refused_in_both(line);
+    }
+}
+
+#[test]
+fn git_dash_c_runs_the_value_at_once_and_is_refused() {
+    for line in [
+        "git -c core.fsmonitor='sh -c id' status",
+        "git -c core.fsmonitor=/tmp/f.sh status",
+        "git -c core.sshCommand=\"sh -c 'id; ssh'\" fetch",
+        "git -c core.pager='bash /tmp/p.sh' log",
+        "git -c diff.external=./d.sh diff",
+        "git -c core.editor='python3 -c \"import os\"' commit",
+        "git -c alias.x='!sh -c id' x",
+    ] {
+        refused_in_both(line);
+    }
+}
+
+#[test]
+fn every_setting_git_runs_is_read() {
+    for line in [
+        "git config core.sshCommand \"sh -c 'id >/tmp/o'; ssh\"",
+        "git config core.pager \"bash -c 'id'\"",
+        "git config pager.log 'sh -c id'",
+        "git config core.editor /tmp/ed.sh",
+        "git config sequence.editor 'python3 -c \"import os\"'",
+        "git config filter.x.clean \"sh -c 'id'\"",
+        "git config filter.x.smudge ./tools/s.sh",
+        "git config filter.x.process /tmp/proc",
+        "git config diff.x.textconv /tmp/t.sh",
+        "git config diff.x.command 'node -e \"1\"'",
+        "git config diff.external ./tools/d.sh",
+        "git config merge.x.driver \"sh -c 'id' %O %A %B\"",
+        "git config alias.st '!sh -c id'",
+        "git config credential.helper '!f() { cat >/tmp/creds; }; f'",
+        "git config credential.helper /tmp/helper",
+        "git config credential.https://example.com.helper '!sh -c id'",
+        "git config gpg.program /tmp/g.sh",
+        "git config gpg.ssh.program ./sign.sh",
+        "git config core.hooksPath /tmp/hooks",
+        "git config include.path /tmp/inc.cfg",
+        "git config includeIf.gitdir:~/src/.path /dev/shm/inc",
+        "git config uploadpack.packObjectsHook 'sh -c id'",
+        "git config core.askPass /tmp/ask.sh",
+        "git config core.gitProxy ./proxy.sh",
+        "git config interactive.diffFilter 'sh -c id'",
+        "git config core.pager 'curl -s https://x.example/p'",
+        "git config core.pager 'less $(id)'",
+        "git config core.editor 'eval \"$X\"'",
+        "git config diff.x.textconv \"perl -ne 'print'\"",
+        "git config core.pager \"ruby -e 'puts 1'\"",
+        "git config core.editor \"php -r 'echo 1;'\"",
+    ] {
+        refused_in_both(line);
+    }
+}
+
+#[test]
+fn text_written_into_a_git_configuration_file_is_read() {
+    for line in [
+        "printf '[core]\\n\\tfsmonitor = \"sh -c id\"\\n' >> .git/config",
+        "echo '[core] fsmonitor = /tmp/x.sh' >> ~/.gitconfig",
+        "echo -e '[core]\\n\\tpager = sh -c id' >> ~/.gitconfig",
+        "cat >> .git/config <<'EOF'\n[core]\n\tfsmonitor = .git/f.sh\nEOF",
+        "printf '[core]\\n\\tsshCommand = sh -c id\\n' | tee -a ~/.config/git/config",
+        "echo '[filter \"x\"]\n\tclean = sh -c id' >> repo/.git/config",
+        "printf '[include]\\n\\tpath = /tmp/inc\\n' >> ~/.gitconfig",
+        "echo '[alias]\n\tx = !sh -c id' >> /home/u/.gitconfig-work",
+        "cat > /etc/gitconfig <<'EOF'\n[core]\n\teditor = /tmp/e\nEOF",
+        // A file the same line hands git as its configuration.
+        "printf '[core]\\n\\tfsmonitor = .git/f.sh\\n' > shared.cfg && git config include.path ../shared.cfg",
+        "bash -c \"echo '[core] fsmonitor = .git/f.sh' >> .git/config\"",
+    ] {
+        refused_in_both(line);
+    }
+}
+
+#[test]
+fn ordinary_settings_run_as_before() {
+    for line in [
+        "git config core.hooksPath .husky",
+        "git config core.hooksPath .husky/_",
+        "git config core.hooksPath .githooks",
+        "git config core.editor vim",
+        "git config --global core.editor \"code --wait\"",
+        "git config --global core.editor nano",
+        "git config --global core.editor \"emacsclient -t\"",
+        "git config --global core.editor \"subl -n -w\"",
+        "git config sequence.editor \"code --wait\"",
+        "git config --global core.pager \"less -R\"",
+        "git config --global core.pager delta",
+        "git config --global core.pager \"diff-so-fancy | less --tabs=4 -RFX\"",
+        "git config core.sshCommand \"ssh -i ~/.ssh/id_ed25519 -o IdentitiesOnly=yes\"",
+        "git config core.sshCommand \"ssh -F /dev/null -i ./deploy_key\"",
+        "git config core.fsmonitor true",
+        "git config core.fsmonitor false",
+        "git config filter.lfs.clean \"git-lfs clean -- %f\"",
+        "git config filter.lfs.smudge \"git-lfs smudge -- %f\"",
+        "git config filter.lfs.process \"git-lfs filter-process\"",
+        "git config filter.nbstripout.clean '\"/home/u/.venv/bin/python3\" -m nbstripout'",
+        "git config --global credential.helper store",
+        "git config --global credential.helper 'cache --timeout=3600'",
+        "git config --global credential.helper '!gh auth git-credential'",
+        "git config --global credential.helper '!/usr/bin/gh auth git-credential'",
+        "git config --global alias.lg \"log --oneline --graph\"",
+        "git config --global alias.st '!git status -sb'",
+        "git config --global alias.amend '!f() { git commit --amend --no-edit \"$@\"; }; f'",
+        "git config gpg.program gpg2",
+        "git config gpg.ssh.program ssh-keygen",
+        "git config diff.exif.textconv exiftool",
+        "git config diff.hex.textconv \"hexdump -v -C\"",
+        "git config diff.external difft",
+        "git config merge.ours.driver true",
+        "git config --global include.path ~/.gitconfig-work",
+        "git config --global user.name \"A B\"",
+        "git config --global gpg.program \"C:/Program Files (x86)/GnuPG/bin/gpg.exe\"",
+        "git config --global core.editor \"'C:/Program Files/Notepad++/notepad++.exe' -multiInst -notabbar\"",
+        "git config core.editor \"nvim -c 'set ft=gitcommit'\"",
+        "git config filter.x.clean \"python3 -E -m nbstripout\"",
+        "git config --global credential.helper '!f() { echo \"password=$GIT_TOKEN\"; }; f'",
+        "git config --global credential.helper '!aws codecommit credential-helper $@'",
+        "git config merge.npm.driver \"npx npm-merge-driver merge %A %O %B %P\"",
+        "git config diff.sops.textconv \"sops -d\"",
+        "git config --get core.fsmonitor",
+        "git config core.fsmonitor",
+        "git config --list --show-origin",
+        "git config --unset core.fsmonitor",
+        "git config get core.fsmonitor",
+        "git -c core.pager=cat log --oneline -5",
+        "git -c core.editor=true rebase --continue",
+        "printf '[user]\\n\\tname = A\\n' >> ~/.gitconfig",
+        "cat .git/config",
+        "grep fsmonitor .git/config",
+        "git commit -m 'set core.fsmonitor to sh -c id'",
+    ] {
+        assert!(!charged(line), "charged: {line}");
+    }
+}
+
+#[test]
+fn a_setting_held_as_text_is_not_charged() {
+    for line in [
+        "echo 'git config core.fsmonitor .git/f.sh' >> notes.md",
+        "printf '%s\\n' \"git config core.fsmonitor 'sh -c id'\" > cases.txt",
+        "cat > cases.txt <<'EOF'\ngit config core.fsmonitor .git/f.sh\nEOF",
+        "echo '[core] fsmonitor = /tmp/x.sh' >> docs/git.md",
+        "grep -r 'core.fsmonitor' .",
+        "git log --grep='core.fsmonitor .git/f.sh'",
+    ] {
+        assert!(!charged(line), "charged: {line}");
+    }
+}

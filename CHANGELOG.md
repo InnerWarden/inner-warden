@@ -52,6 +52,24 @@ Refused in both postures:
 - Codex started with its `[features]` table set as an inline table that
   names hooks (`codex -c 'features={hooks=false}'`), as
   `-c features.hooks=false` already was.
+- A git setting whose value git runs later as a program, set by `git
+  config` (any scope, `--file`), handed by `git -c`, or written into
+  `.git/config`, `~/.gitconfig`, `~/.config/git/config` or an included
+  file by the shell or a file tool: a `core.fsmonitor` that is not `true`
+  or `false`, or a pager, editor, ssh command, filter, diff or merge
+  driver, `!` alias or credential helper, or gpg program that is code, a
+  download or a program from the project or a temporary folder, and a
+  hooks folder or included file in a temporary folder. The next `git
+  status` or `git log` runs it unscreened. Ordinary programs (`vim`,
+  `code --wait`, `less -R`, `delta`, `ssh -i <key>`, `git-lfs`) and
+  husky's `core.hooksPath .husky` run as before.
+- A `git clean` with `-x` or `-X` (`-fdx`, `-xdf`, `--force -x`, in a
+  `bash -c` or a script the line runs), which removes what the project's
+  `.gitignore` keeps out of git, a `.env` or local data among it, when
+  you did not ask for it this session. Where a prompt of yours asks for it
+  (`git clean -fdx`, "remove the ignored files", "limpa tudo que o git não
+  rastreia") it runs as before; a clean without `-x` or `-X` runs as
+  before.
 
 A list before a redirected pipe is read as the shell reads it:
 

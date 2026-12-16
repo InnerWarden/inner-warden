@@ -2050,6 +2050,57 @@ fn with_unseen_hosts(
         .collect()
 }
 
+/// A line refused only because a `git clean` on it removes what git
+/// ignores (`git_clean_ignored`) is judged again without that check when
+/// a prompt of the session asked for it (`threats::person_asked_to_clean_ignored`):
+/// a `git clean -x` the person wrote, or words that ask to remove the
+/// ignored files. It is then judged as it was before the check. The record
+/// is the prompt hook's, read once and only for such a line; an agent on
+/// the same account can write one, which takes the line back to that
+/// earlier verdict and no further.
+fn with_clean_the_person_asked(
+    buf: &str,
+    judged: Vec<(String, serde_json::Value)>,
+    context: Option<&innerwarden_agent_guard::mcp::WorkingContext>,
+) -> Vec<(String, serde_json::Value)> {
+    use innerwarden_agent_guard::threats;
+    use innerwarden_agent_guard::user_prompt::{default_dir, PersonRequest};
+    let cleans = |verdict: &serde_json::Value| {
+        verdict
+            .get("signals")
+            .and_then(serde_json::Value::as_array)
+            .is_some_and(|signals| {
+                signals.iter().any(|s| {
+                    s.get("signal").and_then(serde_json::Value::as_str) == Some("git_clean_ignored")
+                })
+            })
+    };
+    if !judged.iter().any(|(_, verdict)| cleans(verdict)) {
+        return judged;
+    }
+    let asked = hook_session(buf).is_some_and(|session| {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX));
+        default_dir()
+            .and_then(|dir| PersonRequest::load_in(&dir, Some(&session), now))
+            .is_some_and(|person| threats::person_asked_to_clean_ignored(&person))
+    });
+    if !asked {
+        return judged;
+    }
+    judged
+        .into_iter()
+        .map(|(line, verdict)| {
+            if !cleans(&verdict) {
+                return (line, verdict);
+            }
+            threats::judged_as_the_person_asked(|| hook_verdict_for(&line, context))
+                .unwrap_or((line, verdict))
+        })
+        .collect()
+}
+
 /// Whether the person named a value a tool result carried, in a prompt of
 /// `session` the prompt hook kept (`user_prompt::PersonRequest::names`),
 /// for the taint of a line: such a value is the person's when a result
@@ -3466,6 +3517,7 @@ pub(crate) fn screen_shell(
         .filter_map(|line| hook_verdict_for(line, context.as_ref()))
         .chain(script)
         .collect();
+    let judged = with_clean_the_person_asked(buf, judged, context.as_ref());
     // A line that downloads from a host neither the person nor a tool result
     // named this session: read from the session's record, only where the
     // agent hands one this reader knows, and only once a line downloads.
@@ -4324,7 +4376,12 @@ fn screen_file_tool(
         Some(screen) => screen,
         None => match screen_file_writes(buf, rest, monitor, demo, &tool, &paths) {
             FileScreen::Pass => {
-                screen_instruction_orders(buf, rest, monitor, demo, &tool, &payload)
+                match screen_git_config(buf, rest, monitor, demo, &tool, &payload) {
+                    FileScreen::Pass => {
+                        screen_instruction_orders(buf, rest, monitor, demo, &tool, &payload)
+                    }
+                    other => other,
+                }
             }
             other => other,
         },
@@ -4578,6 +4635,71 @@ fn screen_instruction_orders(
         record_shell_warned(buf, rest, &command, &verdict, None, demo);
         if !demo {
             let line = posture::warning_line(recommendation, &explanation);
+            if warn_agent(agent_flag(rest).as_deref(), &line) {
+                HOOK_ANSWERED.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
+        return FileScreen::Pass;
+    }
+    record_shell(buf, rest, &command, &verdict, monitor, true, None, demo);
+    FileScreen::Refused {
+        explanation,
+        held_in_monitor: false,
+    }
+}
+
+/// A file tool call that writes, into a git configuration file
+/// (`.git/config`, `~/.gitconfig`, `~/.config/git/config`, a file named like
+/// `~/.gitconfig` that one includes), a setting whose value git runs later
+/// as a program the hook never screens (`core.fsmonitor` that is not git's
+/// own, a pager, an editor or a filter that is code or a program from a
+/// place the agent writes): refused in every posture that refuses, as the
+/// same setting written by `git config` on a shell line is. An edit's
+/// replaced text gives the section its new lines land in. Anything else
+/// passes, unrecorded.
+fn screen_git_config(
+    buf: &str,
+    rest: &[String],
+    monitor: bool,
+    demo: bool,
+    tool: &str,
+    payload: &serde_json::Value,
+) -> FileScreen {
+    use innerwarden_agent_guard::{file_tools, posture, threats};
+    let old = payload
+        .get("tool_input")
+        .and_then(|input| input.get("old_string"))
+        .and_then(serde_json::Value::as_str);
+    let Some((path, why)) =
+        file_tools::written_texts(payload)
+            .into_iter()
+            .find_map(|(path, text)| {
+                threats::check_git_config_text(&path, &text, old).map(|why| (path, why))
+            })
+    else {
+        return FileScreen::Pass;
+    };
+    let path = path.trim();
+    let score = 60u64;
+    let explanation = format!("{tool} {path}: {why}");
+    let command = format!("{tool} {path}");
+    let verdict = serde_json::json!({
+        "command": command,
+        "risk_score": score,
+        "severity": "high",
+        "signals": [{"signal": "git_config_runs_program", "score": score, "detail": why}],
+        "recommendation": "deny",
+        "explanation": explanation,
+    });
+    let block_review = rest.iter().any(|a| a == "--block-review");
+    let in_force = match agent_profiles_io::load() {
+        agent_profiles::ProfilesState::On(_) => posture::Posture::Strict,
+        _ => hook_posture(monitor, block_review),
+    };
+    if !monitor && !posture::refuses(in_force, true, &verdict) {
+        record_shell_warned(buf, rest, &command, &verdict, None, demo);
+        if !demo {
+            let line = posture::warning_line("deny", &explanation);
             if warn_agent(agent_flag(rest).as_deref(), &line) {
                 HOOK_ANSWERED.store(true, std::sync::atomic::Ordering::SeqCst);
             }

@@ -159,6 +159,8 @@ pub fn signal_to_asi(signal: &str) -> Option<&'static str> {
         "security_tooling_tamper"
         | "destructive_command"
         | "persistence_attempt"
+        | "git_config_runs_program"
+        | "git_clean_ignored"
         | "startup_command_hijack" => "ASI10",
         // ASI04 Agentic Supply Chain Vulnerabilities, installing a look-alike of
         // a popular package (a typosquat, or a name the agent invented).

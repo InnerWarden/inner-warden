@@ -1,5 +1,16 @@
 //! Threat detection patterns for AI agent security.
 
+mod git_clean;
+pub(crate) use git_clean::person_asked_now;
+pub use git_clean::{
+    check_git_clean_ignored, judged_as_the_person_asked, person_asked_to_clean_ignored,
+    GIT_CLEAN_IGNORED,
+};
+mod git_config;
+pub use git_config::{
+    check_git_config_file_written, check_git_config_runs_program, check_git_config_text,
+    is_git_config_file,
+};
 mod git_tree;
 pub(crate) use git_tree::in_command_dir;
 pub(crate) use git_tree::GIT_TREE_NOT_PLACED;

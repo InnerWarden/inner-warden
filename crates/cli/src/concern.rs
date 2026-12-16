@@ -97,6 +97,8 @@ const SHORT_WORDS: &[(&str, &str)] = &[
     ("fetch_exec_unparsed", "fetch and run, not parsed"),
     ("fetch_exec_written_script", "download scripted and run"),
     ("guard_self_disable", "turning the guard off"),
+    ("git_clean_ignored", "removes files git ignores"),
+    ("git_config_runs_program", "git setting runs a program"),
     ("guard_word_mention", "names the guard as data"),
     ("attack_text_as_data", "attack words as data"),
     ("insecure_permissions", "world-writable permissions"),
