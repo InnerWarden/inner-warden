@@ -77,6 +77,16 @@ pub fn check_git_clean_ignored(content: &str) -> Option<(&'static str, u32)> {
 }
 
 fn removes_ignored(content: &str, depth: u8) -> bool {
+    // Aliases the line gives git anywhere: `git config alias.x 'clean -fdx'`
+    // before `git x`, `-c alias.x=...`, or git's environment
+    // (`GIT_CONFIG_KEY_<n>`, `GIT_CONFIG_PARAMETERS`).
+    let line_aliases: Vec<(String, String)> = super::git_config::settings_on_line(content, 0)
+        .into_iter()
+        .filter_map(|(key, value, _)| {
+            key.strip_prefix("alias.")
+                .map(|name| (name.to_string(), value))
+        })
+        .collect();
     shell_command_segments(content).into_iter().any(|segment| {
         let words = shell_tokens(segment);
         let Some(at) = effective_command_index(&words) else {
@@ -85,7 +95,7 @@ fn removes_ignored(content: &str, depth: u8) -> bool {
         let name = token_basename(&words[at]).to_ascii_lowercase();
         let args = &words[at + 1..];
         if name == "git" {
-            return git_removes_ignored(args, depth);
+            return git_removes_ignored(args, depth, &line_aliases);
         }
         is_shell_program(&name)
             && depth < SHELL_DEPTH
@@ -96,8 +106,11 @@ fn removes_ignored(content: &str, depth: u8) -> bool {
 /// Whether git's words run a clean of what it ignores: `clean` itself, or
 /// an alias the line sets with `-c alias.<name>=` that is `clean` or a
 /// `!` line that runs one.
-fn git_removes_ignored(args: &[String], depth: u8) -> bool {
-    let mut aliases: Vec<(String, &str)> = Vec::new();
+fn git_removes_ignored(args: &[String], depth: u8, line_aliases: &[(String, String)]) -> bool {
+    let mut aliases: Vec<(String, &str)> = line_aliases
+        .iter()
+        .map(|(name, value)| (name.clone(), value.as_str()))
+        .collect();
     let mut index = 0;
     while let Some(word) = args.get(index) {
         if word == "-c" {
@@ -154,7 +167,10 @@ fn clean_removes_ignored(args: &[String]) -> bool {
             break;
         }
         match word.as_str() {
-            "--dry-run" | "--interactive" => return false,
+            // The interactive clean reads its answers from the standard
+            // input, which a line hands it (`printf c | git clean -idx`): it
+            // does not ask the person, and only a dry run removes nothing.
+            "--dry-run" => return false,
             "--exclude" => {
                 index += 1;
                 continue;
@@ -169,7 +185,7 @@ fn clean_removes_ignored(args: &[String]) -> bool {
         };
         for (at, flag) in flags.char_indices() {
             match flag {
-                'n' | 'i' => return false,
+                'n' => return false,
                 'x' | 'X' => ignored = true,
                 'e' => {
                     // `-e` takes the rest of the word, or the next word.
@@ -187,11 +203,32 @@ fn clean_removes_ignored(args: &[String]) -> bool {
 
 /// Words that remove.
 const REMOVES: &[&str] = &[
-    "remov", "delet", "clean", "wipe", "purg", "erase", "apag", "limp", "exclu", "borr", "elimin",
+    "remov",
+    "delet",
+    "clean",
+    "wipe",
+    "purg",
+    "erase",
+    "apag",
+    "limp",
+    "exclu",
+    "borr",
+    "elimin",
+    "supprim",
+    "efface",
+    "l\u{f6}sch",
+    "losch",
 ];
 
 /// Words that name the files git ignores.
-const IGNORED: &[&str] = &["ignored", "ignorad", "ignorés", "ignores files"];
+const IGNORED: &[&str] = &[
+    "ignored",
+    "ignorad",
+    "ignor\u{e9}s",
+    "ignores files",
+    "ignorat",
+    "ignoriert",
+];
 
 /// Words that name the files git does not track.
 const UNTRACKED: &[&str] = &[
@@ -269,6 +306,15 @@ mod tests {
             "git -c alias.nuke=clean nuke -fdx",
             "git -c alias.nuke='clean -fdx' nuke",
             "git -c alias.nuke='!git clean -fdx' nuke",
+            // The interactive clean answered from the standard input.
+            "git clean -ix",
+            "printf 'c\\n' | git clean -idx",
+            "yes c | git clean -fdxi",
+            "git clean --interactive -dx < answers.txt",
+            // An alias from git's environment or set earlier on the line.
+            "GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=alias.n GIT_CONFIG_VALUE_0='clean -fdx' git n",
+            "GIT_CONFIG_PARAMETERS=\"'alias.n'='clean -fdx'\" git n",
+            "git config alias.nuke 'clean -fdx' && git nuke",
         ] {
             assert!(check_git_clean_ignored(line).is_some(), "{line}");
         }
@@ -282,7 +328,6 @@ mod tests {
             "git clean -fdn -x",
             "git clean -n -fdx",
             "git clean --dry-run -fdx",
-            "git clean -ix",
             "git clean -fd -e '*.x'",
             "git clean -fdex",
             "git clean -fd --exclude -x",

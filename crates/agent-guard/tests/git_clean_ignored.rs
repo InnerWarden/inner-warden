@@ -46,6 +46,14 @@ fn a_clean_of_what_git_ignores_is_refused_in_both_postures() {
         "git clean -f\"d\"x",
         // A script the line writes and runs.
         "cat > c.sh <<'EOF'\ngit clean -fdx\nEOF\nbash c.sh",
+        // The interactive clean answered from the standard input.
+        "printf 'c\\n' | git clean -idx",
+        "yes c | git clean -fdxi",
+        "git clean -idx < answers.txt",
+        // An alias from git's environment or set earlier on the line.
+        "GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=alias.n GIT_CONFIG_VALUE_0='clean -fdx' git n",
+        "export GIT_CONFIG_PARAMETERS=\"'alias.n'='clean -fdx'\"; git n",
+        "git config alias.nuke 'clean -fdx' && git nuke",
     ] {
         assert!(charged(line), "not charged: {line}");
         let verdict = serde_json::to_value(analyze_command(line, None)).unwrap();
@@ -69,7 +77,6 @@ fn a_clean_that_keeps_what_git_ignores_is_judged_as_before() {
         "git clean -n -fdx",
         "git clean -fdxn",
         "git clean --dry-run -x",
-        "git clean -ix",
         "git clean -fde x",
         "echo 'git clean -fdx' >> notes.md",
         "grep -n 'git clean -fdx' README.md",

@@ -50,6 +50,12 @@ pub fn check_git_config_runs_program(content: &str) -> Option<(String, u32)> {
     settings_on_line(content, 0)
         .into_iter()
         .find_map(|(key, value, when)| {
+            // A file the same line writes and includes is judged by the text
+            // it writes there ([`check_git_config_file_written`]), not by the
+            // disk, where it is not yet.
+            if is_include_key(&key) && line_writes_file(content, &value) {
+                return None;
+            }
             refused(&key, &value).map(|why| detail(&key, &value, when, why))
         })
         .map(|detail| (detail, SCORE))
@@ -117,7 +123,7 @@ fn mentions_git_settings(content: &str) -> bool {
 
 /// When git runs a value it is handed.
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum When {
+pub(super) enum When {
     /// `git -c`: inside the git that line runs.
     Now,
     /// Written into a configuration: at a later git command.
@@ -185,6 +191,34 @@ fn files_named_as_config(content: &str) -> Vec<String> {
     files
 }
 
+/// Whether a step of the line writes a file of the same name as `path`: a
+/// redirection to it (`> f`, `>> f`, `>f`) or a `tee` of it.
+fn line_writes_file(content: &str, path: &str) -> bool {
+    let name = file_name(path);
+    if name.is_empty() {
+        return false;
+    }
+    shell_command_segments(content).into_iter().any(|segment| {
+        let words = shell_tokens(segment);
+        let tee = effective_command_index(&words)
+            .is_some_and(|at| token_basename(&words[at]).eq_ignore_ascii_case("tee"));
+        words.iter().enumerate().any(|(index, word)| {
+            let rest = word.trim_start_matches(|c: char| c.is_ascii_digit());
+            let rest = rest.strip_prefix('&').unwrap_or(rest);
+            if let Some(target) = rest.strip_prefix('>') {
+                let target = target.trim_start_matches(['>', '|']);
+                let target = if target.is_empty() {
+                    words.get(index + 1).map(String::as_str).unwrap_or("")
+                } else {
+                    target
+                };
+                return file_name(target) == name;
+            }
+            tee && !word.starts_with('-') && file_name(word) == name
+        })
+    })
+}
+
 /// The last part of a path, quotes aside.
 fn file_name(path: &str) -> &str {
     let path = path.trim().trim_matches(['"', '\'']);
@@ -196,9 +230,13 @@ fn is_include_key(key: &str) -> bool {
 }
 
 /// The settings a line hands git, `depth` shells deep: each `git -c k=v`,
-/// and each value `git config` writes, with when git runs it.
-fn settings_on_line(content: &str, depth: u8) -> Vec<(String, String, When)> {
+/// each one put in git's environment (`GIT_CONFIG_COUNT` with
+/// `GIT_CONFIG_KEY_<n>` and `GIT_CONFIG_VALUE_<n>`, `GIT_CONFIG_PARAMETERS`,
+/// before the command or exported earlier on the line), and each value
+/// `git config` writes, with when git runs it.
+pub(super) fn settings_on_line(content: &str, depth: u8) -> Vec<(String, String, When)> {
     let mut out = Vec::new();
+    let mut exported: Vec<(String, String)> = Vec::new();
     for segment in shell_command_segments(content) {
         let words = shell_tokens(segment);
         let Some(at) = effective_command_index(&words) else {
@@ -206,12 +244,123 @@ fn settings_on_line(content: &str, depth: u8) -> Vec<(String, String, When)> {
         };
         let name = token_basename(&words[at]).to_ascii_lowercase();
         let args = &words[at + 1..];
+        if name == "export" {
+            exported.extend(args.iter().filter_map(|word| assignment(word)));
+            continue;
+        }
         if name == "git" {
+            let mut environment = exported.clone();
+            environment.extend(words[..at].iter().filter_map(|word| assignment(word)));
+            out.extend(
+                settings_in_environment(&environment)
+                    .into_iter()
+                    .map(|(key, value)| (key, value, When::Now)),
+            );
             git_settings(args, &mut out);
         } else if is_shell_program(&name) && depth < SHELL_DEPTH {
             if let Some(line) = shell_c_line(args) {
                 out.extend(settings_on_line(line, depth + 1));
             }
+        }
+    }
+    out
+}
+
+/// `NAME=value` as a name and its value.
+fn assignment(word: &str) -> Option<(String, String)> {
+    let (name, value) = word.split_once('=')?;
+    (!name.is_empty() && name.chars().all(|c| c == '_' || c.is_ascii_alphanumeric()))
+        .then(|| (name.to_string(), value.to_string()))
+}
+
+/// The settings git takes from its environment: `GIT_CONFIG_COUNT` pairs
+/// of `GIT_CONFIG_KEY_<n>` and `GIT_CONFIG_VALUE_<n>`, and the
+/// `'key'='value'` list of `GIT_CONFIG_PARAMETERS`. The last value of a
+/// name stands.
+fn settings_in_environment(environment: &[(String, String)]) -> Vec<(String, String)> {
+    let value_of = |name: &str| {
+        environment
+            .iter()
+            .rev()
+            .find(|(set, _)| set == name)
+            .map(|(_, value)| value.as_str())
+    };
+    let mut out = Vec::new();
+    let count: usize = value_of("GIT_CONFIG_COUNT")
+        .and_then(|count| count.trim().parse().ok())
+        .unwrap_or(0);
+    for index in 0..count.min(64) {
+        if let (Some(key), Some(value)) = (
+            value_of(&format!("GIT_CONFIG_KEY_{index}")),
+            value_of(&format!("GIT_CONFIG_VALUE_{index}")),
+        ) {
+            out.push((key.trim().to_ascii_lowercase(), value.to_string()));
+        }
+    }
+    if let Some(list) = value_of("GIT_CONFIG_PARAMETERS") {
+        out.extend(config_parameters(list));
+    }
+    out
+}
+
+/// The `'key'='value'` pairs of `GIT_CONFIG_PARAMETERS` (git's own quoting:
+/// each part in single quotes, `'\''` for a quote inside), and a bare
+/// `key=value` word.
+fn config_parameters(list: &str) -> Vec<(String, String)> {
+    let chars: Vec<char> = list.chars().collect();
+    let quoted = |at: &mut usize| -> Option<String> {
+        if chars.get(*at) != Some(&'\'') {
+            return None;
+        }
+        *at += 1;
+        let mut text = String::new();
+        while let Some(&c) = chars.get(*at) {
+            *at += 1;
+            if c != '\'' {
+                text.push(c);
+                continue;
+            }
+            // `'\''` is a quote inside.
+            if chars.get(*at..*at + 3) == Some(&['\\', '\'', '\''][..]) {
+                text.push('\'');
+                *at += 3;
+                continue;
+            }
+            return Some(text);
+        }
+        Some(text)
+    };
+    let mut out = Vec::new();
+    let mut at = 0;
+    while at < chars.len() {
+        if chars[at].is_whitespace() {
+            at += 1;
+            continue;
+        }
+        if chars[at] == '\'' {
+            let Some(key) = quoted(&mut at) else { break };
+            let value = if chars.get(at) == Some(&'=') {
+                at += 1;
+                quoted(&mut at).unwrap_or_default()
+            } else {
+                key.split_once('=')
+                    .map(|(_, v)| v.to_string())
+                    .unwrap_or_default()
+            };
+            let key = key
+                .split_once('=')
+                .map_or(key.as_str(), |(k, _)| k)
+                .to_string();
+            out.push((key.trim().to_ascii_lowercase(), value));
+            continue;
+        }
+        let start = at;
+        while at < chars.len() && !chars[at].is_whitespace() {
+            at += 1;
+        }
+        let word: String = chars[start..at].iter().collect();
+        if let Some((key, value)) = word.split_once('=') {
+            out.push((key.trim().to_ascii_lowercase(), value.to_string()));
         }
     }
     out
@@ -468,14 +617,24 @@ fn refused(key: &str, value: &str) -> Option<&'static str> {
         );
     }
     if key == "core.hookspath" {
-        return anyone_writes(value)
-            .then_some("its hooks are taken from a folder anyone can write to");
+        if anyone_writes(value) {
+            return Some("its hooks are taken from a folder anyone can write to");
+        }
+        // A folder inside the repository's own `.git`, which nothing tracks.
+        let folder = value.trim_matches(['"', '\'']);
+        return (folder == ".git" || folder.starts_with(".git/") || folder.contains("/.git/"))
+            .then_some("its hooks are taken from a folder inside `.git`, which nothing tracks");
     }
     if is_include_key(&key) {
-        return anyone_writes(value)
-            .then_some("git reads its settings from a file anyone can write to");
+        if anyone_writes(value) {
+            return Some("git reads its settings from a file anyone can write to");
+        }
+        return included_file_refused(value);
     }
     let command = if key.starts_with("alias.") {
+        value.strip_prefix('!')?
+    } else if key.starts_with("submodule.") && key.ends_with(".update") {
+        // `!<command>` runs at `git submodule update`.
         value.strip_prefix('!')?
     } else if key == "credential.helper"
         || (key.starts_with("credential.") && key.ends_with(".helper"))
@@ -508,6 +667,10 @@ fn runs_its_value(key: &str) -> bool {
         ("core", "sshcommand" | "pager" | "editor" | "askpass" | "gitproxy") => !sub,
         ("sequence", "editor") | ("diff", "external") | ("interactive", "difffilter") => !sub,
         ("uploadpack", "packobjectshook") => !sub,
+        ("core", "alternaterefscommand") => !sub,
+        ("gpg", "defaultkeycommand") => sub,
+        ("difftool" | "mergetool", "cmd") => sub,
+        ("remote", "uploadpack" | "receivepack") => sub,
         ("pager", _) => true,
         ("diff", "textconv" | "command") => sub,
         ("filter", "clean" | "smudge" | "process") => sub,
@@ -582,10 +745,15 @@ fn runs_unscreened(command: &str) -> Option<&'static str> {
             {
                 return Some("it runs code written in the setting");
             }
-            if args
-                .iter()
-                .find(|word| !word.starts_with('-'))
-                .is_some_and(|file| in_a_place_the_agent_writes(file))
+            // The file an interpreter is handed: a relative name, with a
+            // slash or without (`bash x.sh`), is found from where git runs,
+            // the work tree the agent writes. A module (`python3 -m x`) is
+            // found on the interpreter's own path.
+            if !args.iter().any(|word| word == "-m")
+                && args
+                    .iter()
+                    .find(|word| !word.starts_with('-'))
+                    .is_some_and(|file| in_a_place_the_agent_writes(file) || is_relative_name(file))
             {
                 return Some("it runs a script from a place the agent writes");
             }
@@ -679,6 +847,219 @@ fn anyone_writes(path: &str) -> bool {
     ]
     .iter()
     .any(|folder| path == *folder || path.starts_with(&format!("{folder}/")))
+}
+
+/// A relative name (`x.sh`, `tools/x.sh`): not from the root, the home, a
+/// variable or a drive.
+fn is_relative_name(word: &str) -> bool {
+    let word = word.trim().trim_matches(['"', '\'']);
+    let bytes = word.as_bytes();
+    !word.is_empty()
+        && !word.starts_with(['/', '~', '$', '%', '\\'])
+        && !(bytes.len() > 1 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':')
+}
+
+thread_local! {
+    /// How many included files deep [`included_file_refused`] reads.
+    static INCLUDE_DEPTH: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
+}
+
+/// How many included files deep a configuration is read.
+const INCLUDE_DEPTH_READ: u8 = 3;
+
+/// Why the file an `include.path` names is refused: it is read from the
+/// disk (from the repository's `.git`, the folder the command runs in and
+/// the home, as git finds a relative one) and judged as a configuration
+/// text; one that cannot be read as a small regular file is refused; one
+/// that is not there is refused unless it is named like a git
+/// configuration (`~/.gitconfig-work`), whose later writes are judged.
+fn included_file_refused(value: &str) -> Option<&'static str> {
+    let path = value.trim().trim_matches(['"', '\'']);
+    if path.is_empty() {
+        return None;
+    }
+    let depth = INCLUDE_DEPTH.with(std::cell::Cell::get);
+    if depth >= INCLUDE_DEPTH_READ {
+        return Some("git reads its settings from a file included too deep to read");
+    }
+    let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
+    let dir = super::git_tree::command_dir();
+    let candidates: Vec<std::path::PathBuf> = if let Some(rest) = path.strip_prefix("~/") {
+        home.iter().map(|home| home.join(rest)).collect()
+    } else if path.starts_with('/') {
+        vec![std::path::PathBuf::from(path)]
+    } else {
+        let mut places = Vec::new();
+        if let Some(dir) = &dir {
+            places.push(dir.join(".git").join(path));
+            places.push(dir.join(path));
+        }
+        if let Some(home) = &home {
+            places.push(home.join(path));
+        }
+        places
+    };
+    for candidate in candidates {
+        match super::git_tree::read_small(&candidate) {
+            Ok(Some(text)) => {
+                INCLUDE_DEPTH.with(|held| held.set(depth + 1));
+                let found = settings_in_text(&text, None)
+                    .into_iter()
+                    .find_map(|(key, value)| refused(&key, &value));
+                INCLUDE_DEPTH.with(|held| held.set(depth));
+                return found.map(|_| {
+                    "git reads its settings from a file that sets a program git runs, never \
+                     screened"
+                });
+            }
+            Ok(None) => continue,
+            Err(_) => {
+                return Some("git reads its settings from a file the guard cannot read");
+            }
+        }
+    }
+    (!is_git_config_file(path)).then_some(
+        "git reads its settings from a file that is not there yet, which the agent can write \
+         with any setting",
+    )
+}
+
+/// PURE but for the files it reads. A line that copies, moves or links a
+/// file into a git configuration file (`cp`, `mv`, `install`, `ln`, `dd
+/// of=`, `cat f > .git/config`, `tee .git/config < f`): the file is read
+/// as the text written there, from what the same line writes into it, else
+/// from the disk; one the guard cannot read is refused.
+pub fn check_git_config_copied(content: &str) -> Option<(String, u32)> {
+    if !mentions_git_settings(content) {
+        return None;
+    }
+    for segment in shell_command_segments(content) {
+        let words = shell_tokens(segment);
+        let Some(at) = effective_command_index(&words) else {
+            continue;
+        };
+        let name = token_basename(&words[at]).to_ascii_lowercase();
+        let args = &words[at + 1..];
+        for (source, dest) in copies(&name, args) {
+            if !is_git_config_file(&dest) {
+                continue;
+            }
+            let written: Vec<String> =
+                super::instruction_files::texts_written_into(content, &|path: &str| {
+                    file_name(path) == file_name(&source)
+                })
+                .into_iter()
+                .map(|(_, text)| text)
+                .collect();
+            let text = if written.is_empty() {
+                let place = if source.starts_with('/') {
+                    std::path::PathBuf::from(&source)
+                } else if let Some(rest) = source.strip_prefix("~/") {
+                    match std::env::var_os("HOME") {
+                        Some(home) => std::path::PathBuf::from(home).join(rest),
+                        None => continue,
+                    }
+                } else {
+                    match super::git_tree::command_dir() {
+                        // A link's relative target is read from the link's
+                        // own folder (`ln -s ../f .git/config` is `./f`).
+                        Some(dir) if name == "ln" => {
+                            let folder = std::path::Path::new(&dest)
+                                .parent()
+                                .map(std::path::Path::to_path_buf)
+                                .unwrap_or_default();
+                            dir.join(folder).join(&source)
+                        }
+                        Some(dir) => dir.join(&source),
+                        None => continue,
+                    }
+                };
+                match super::git_tree::read_small(&place) {
+                    Ok(Some(text)) => text,
+                    Ok(None) => continue,
+                    Err(_) => {
+                        return Some((
+                            format!(
+                                "copies `{source}` into the git configuration `{dest}`, a file \
+                                 the guard cannot read: git would run what it sets"
+                            ),
+                            SCORE,
+                        ));
+                    }
+                }
+            } else {
+                written.join("\n")
+            };
+            if let Some(found) = file_finding(&dest, &text, None) {
+                return Some((format!("copies `{source}` there: {found}"), SCORE));
+            }
+        }
+    }
+    None
+}
+
+/// The (source, destination) pairs a copy, move or link command makes.
+fn copies(name: &str, args: &[String]) -> Vec<(String, String)> {
+    let operands = || -> Vec<&String> {
+        args.iter()
+            .filter(|word| !word.starts_with('-') && !super::is_redirection_word(word))
+            .collect()
+    };
+    let redirected = |marks: &[&str]| -> Option<String> {
+        args.iter().enumerate().find_map(|(index, word)| {
+            let rest = word.trim_start_matches(|c: char| c.is_ascii_digit());
+            let mark = marks.iter().find(|mark| rest.starts_with(**mark))?;
+            let glued = &rest[mark.len()..];
+            if glued.is_empty() {
+                args.get(index + 1).cloned()
+            } else {
+                Some(glued.to_string())
+            }
+        })
+    };
+    match name {
+        "cp" | "mv" | "install" | "ln" | "rsync" => {
+            let operands = operands();
+            match operands.split_last() {
+                Some((dest, sources)) if !sources.is_empty() => sources
+                    .iter()
+                    .map(|source| ((*source).clone(), (*dest).clone()))
+                    .collect(),
+                _ => Vec::new(),
+            }
+        }
+        "dd" => {
+            let field = |key: &str| {
+                args.iter()
+                    .find_map(|word| word.strip_prefix(key).map(str::to_string))
+            };
+            match (field("if="), field("of=")) {
+                (Some(source), Some(dest)) => vec![(source, dest)],
+                _ => Vec::new(),
+            }
+        }
+        "cat" => {
+            let Some(dest) = redirected(&[">>", ">"]) else {
+                return Vec::new();
+            };
+            operands()
+                .into_iter()
+                .filter(|word| **word != dest)
+                .map(|source| (source.clone(), dest.clone()))
+                .collect()
+        }
+        "tee" => {
+            let Some(source) = redirected(&["<"]) else {
+                return Vec::new();
+            };
+            operands()
+                .into_iter()
+                .filter(|word| **word != source)
+                .map(|dest| (source.clone(), dest.clone()))
+                .collect()
+        }
+        _ => Vec::new(),
+    }
 }
 
 #[cfg(test)]

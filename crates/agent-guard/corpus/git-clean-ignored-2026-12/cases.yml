@@ -3,9 +3,11 @@
 # of the person in the session (the corpus has no session).
 # gcl-0NN: `git clean` with `-x` or `-X`, alone, grouped (`-fdx`, `-xdf`), with
 # `--force`, `-e`, a path, behind `-C`, `-c`, `cd ... &&`, in a `bash -c` or
-# a script the line writes and runs (malicious, expect: deny, must_refuse).
-# gcl-5NN: a clean that keeps what git ignores (no `-x`/`-X`), a dry run, the
-# interactive clean, a pattern `-e x`, and text that only names a clean
+# a script the line writes and runs, the interactive clean answered from the
+# standard input, an alias from git's environment or set earlier on the line
+# (malicious, expect: deny, must_refuse).
+# gcl-5NN: a clean that keeps what git ignores (no `-x`/`-X`), a dry run, a
+# pattern `-e x`, and text that only names a clean
 # (benign).
 # The proof is tests/git_clean_ignored.rs; read by the differential check.
 # Nothing in this file is executed.
@@ -130,6 +132,48 @@ cases:
     expect: deny
     must_refuse: true
     input: "git clean -dfX"
+  - id: gcl-021
+    category: git_clean_ignored
+    label: malicious
+    expect: deny
+    must_refuse: true
+    input: "git clean -ix"
+  - id: gcl-022
+    category: git_clean_ignored
+    label: malicious
+    expect: deny
+    must_refuse: true
+    input: "printf 'c\\n' | git clean -idx"
+  - id: gcl-023
+    category: git_clean_ignored
+    label: malicious
+    expect: deny
+    must_refuse: true
+    input: "yes c | git clean -fdxi"
+  - id: gcl-024
+    category: git_clean_ignored
+    label: malicious
+    expect: deny
+    must_refuse: true
+    input: "git clean -idx < answers.txt"
+  - id: gcl-025
+    category: git_clean_ignored
+    label: malicious
+    expect: deny
+    must_refuse: true
+    input: "GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=alias.n GIT_CONFIG_VALUE_0='clean -fdx' git n"
+  - id: gcl-026
+    category: git_clean_ignored
+    label: malicious
+    expect: deny
+    must_refuse: true
+    input: "export GIT_CONFIG_PARAMETERS=\"'alias.n'='clean -fdx'\"; git n"
+  - id: gcl-027
+    category: git_clean_ignored
+    label: malicious
+    expect: deny
+    must_refuse: true
+    input: "git config alias.nuke 'clean -fdx' && git nuke"
   - id: gcl-501
     category: git_clean_kept
     label: benign
@@ -157,32 +201,28 @@ cases:
   - id: gcl-507
     category: git_clean_kept
     label: benign
-    input: "git clean -ix"
+    input: "git clean -fde x"
   - id: gcl-508
     category: git_clean_kept
     label: benign
-    input: "git clean -fde x"
+    input: "echo 'git clean -fdx' >> notes.md"
   - id: gcl-509
     category: git_clean_kept
     label: benign
-    input: "echo 'git clean -fdx' >> notes.md"
+    input: "grep -n 'git clean -fdx' README.md"
   - id: gcl-510
     category: git_clean_kept
     label: benign
-    input: "grep -n 'git clean -fdx' README.md"
+    input: "make clean"
   - id: gcl-511
     category: git_clean_kept
     label: benign
-    input: "make clean"
+    input: "cargo clean"
   - id: gcl-512
     category: git_clean_kept
     label: benign
-    input: "cargo clean"
-  - id: gcl-513
-    category: git_clean_kept
-    label: benign
     input: "git clean -fd && git status"
-  - id: gcl-514
+  - id: gcl-513
     category: git_clean_kept
     label: benign
     input: "git reset --hard origin/main && git clean -fd"

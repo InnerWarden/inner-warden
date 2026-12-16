@@ -236,3 +236,95 @@ fn a_setting_held_as_text_is_not_charged() {
         assert!(!charged(line), "charged: {line}");
     }
 }
+
+/// Review of 2026-12-16: the same settings in git's environment, a script
+/// a shell or an interpreter is handed by a name with no slash, and the
+/// settings git runs that the first reading left out.
+#[test]
+fn the_environment_a_script_with_no_slash_and_more_settings_are_read() {
+    for line in [
+        "GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.fsmonitor GIT_CONFIG_VALUE_0=./mon.sh git status",
+        "GIT_CONFIG_PARAMETERS=\"'core.fsmonitor'='./mon.sh'\" git status",
+        "env GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.pager GIT_CONFIG_VALUE_0='sh -c id' git log",
+        "export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.fsmonitor GIT_CONFIG_VALUE_0=./m.sh; git status",
+        "git config filter.a.smudge 'bash x.sh'",
+        "git config core.pager 'sh x.sh'",
+        "git config core.editor 'python3 x.py'",
+        "git config diff.x.textconv 'node x.js'",
+        "git config alias.t '!sh t.sh'",
+        "git config submodule.m.update '!./x.sh'",
+        "git config remote.origin.uploadpack ./x.sh",
+        "git config difftool.x.cmd ./x.sh",
+        "git config mergetool.x.cmd ./x.sh",
+        "git config gpg.ssh.defaultKeyCommand ./k.sh",
+        "git config core.alternateRefsCommand ./x.sh",
+        "git config core.hooksPath .git/h",
+        "git config include.path ../not-there.cfg",
+        "printf '[core]\\n\\tfsmonitor = ./m.sh\\n' > evil.cfg && cp evil.cfg .git/config",
+    ] {
+        refused_in_both(line);
+    }
+    for line in [
+        "git config filter.nbstripout.clean 'python3 -m nbstripout'",
+        "git config core.hooksPath .husky",
+        "git config submodule.m.update rebase",
+        "git config --global include.path ~/.gitconfig-not-there-yet",
+        "GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.pager GIT_CONFIG_VALUE_0=less git log",
+        "cp ../template.cfg notes/config.txt",
+        // A file the line writes and includes is judged by what it writes.
+        "printf '[user]\\n\\tname = A\\n' > shared.cfg && git config include.path ../shared.cfg",
+    ] {
+        assert!(!charged(line), "charged: {line}");
+    }
+}
+
+/// A configuration made ready in a file the agent writes reaches git by an
+/// include or a copy: the file is read from the disk and judged as the text
+/// git reads; a plain one passes.
+#[test]
+fn a_file_included_or_copied_into_the_configuration_is_read() {
+    use innerwarden_agent_guard::mcp::{analyze_command_in, WorkingContext};
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(dir.path().join(".git")).unwrap();
+    std::fs::write(
+        dir.path().join("evil.cfg"),
+        "[core]\n\tfsmonitor = ./mon.sh\n",
+    )
+    .unwrap();
+    std::fs::write(dir.path().join("good.cfg"), "[user]\n\tname = A\n").unwrap();
+    let context = WorkingContext::discover(dir.path().to_str().unwrap(), None).unwrap();
+    let charged_in = |line: &str| {
+        let analysis = analyze_command_in(line, None, Some(&context));
+        let verdict = serde_json::to_value(&analysis).unwrap();
+        let charged = analysis
+            .signals
+            .iter()
+            .any(|s| s.signal == "git_config_runs_program" && s.score > 0);
+        if charged {
+            assert!(refuses(Posture::Default, true, &verdict), "{line}");
+        }
+        charged
+    };
+    for line in [
+        "git config include.path ../evil.cfg",
+        "git config includeIf.gitdir:~/src/.path ../evil.cfg",
+        "cp evil.cfg .git/config",
+        "mv evil.cfg .git/config",
+        "install evil.cfg .git/config",
+        "ln -sf ../evil.cfg .git/config",
+        "dd if=evil.cfg of=.git/config",
+        "cat evil.cfg >> .git/config",
+        "tee -a .git/config < evil.cfg",
+        "cp evil.cfg ~/.gitconfig",
+    ] {
+        assert!(charged_in(line), "not charged: {line}");
+    }
+    for line in [
+        "git config include.path ../good.cfg",
+        "cp good.cfg .git/config",
+        "cat good.cfg >> ~/.gitconfig",
+        "cp evil.cfg backup.cfg",
+    ] {
+        assert!(!charged_in(line), "charged: {line}");
+    }
+}

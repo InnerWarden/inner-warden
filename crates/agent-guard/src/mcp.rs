@@ -6451,7 +6451,8 @@ fn analyze_command_as_read(
     let git_config =
         threats::check_git_config_runs_program(&crate::shell::flow::held_read(scan_cmd))
             .or_else(|| threats::check_git_config_runs_program(&crate::shell::flow::held_read(cmd)))
-            .or_else(|| threats::check_git_config_file_written(cmd));
+            .or_else(|| threats::check_git_config_file_written(cmd))
+            .or_else(|| threats::check_git_config_copied(cmd));
     if let Some((what, s)) = git_config {
         signals.push(AnalysisSignal {
             signal: "git_config_runs_program".into(),

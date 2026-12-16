@@ -53,18 +53,22 @@ Refused in both postures:
   names hooks (`codex -c 'features={hooks=false}'`), as
   `-c features.hooks=false` already was.
 - A git setting whose value git runs later as a program, set by `git
-  config` (any scope, `--file`), handed by `git -c`, or written into
+  config` (any scope, `--file`), handed by `git -c` or git's environment
+  (`GIT_CONFIG_KEY_<n>`, `GIT_CONFIG_PARAMETERS`), or written into
   `.git/config`, `~/.gitconfig`, `~/.config/git/config` or an included
-  file by the shell or a file tool: a `core.fsmonitor` that is not `true`
-  or `false`, or a pager, editor, ssh command, filter, diff or merge
-  driver, `!` alias or credential helper, or gpg program that is code, a
-  download or a program from the project or a temporary folder, and a
-  hooks folder or included file in a temporary folder. The next `git
-  status` or `git log` runs it unscreened. Ordinary programs (`vim`,
-  `code --wait`, `less -R`, `delta`, `ssh -i <key>`, `git-lfs`) and
-  husky's `core.hooksPath .husky` run as before.
-- A `git clean` with `-x` or `-X` (`-fdx`, `-xdf`, `--force -x`, in a
-  `bash -c` or a script the line runs), which removes what the project's
+  file by the shell, a file tool or a copy of a file (`cp`, `mv`, `ln`,
+  `cat f >>`): a `core.fsmonitor` that is not `true` or `false`, or a
+  pager, editor, ssh command, filter, diff or merge driver, `!` alias or
+  credential helper, or gpg program that is code, a download or a script
+  or program from the project or a temporary folder (`bash x.sh` too),
+  a hooks folder in `.git` or a temporary folder, and an included file
+  that sets one or is not there yet. The next `git status` or `git log`
+  runs it unscreened. Ordinary programs (`vim`, `code --wait`, `less -R`,
+  `delta`, `ssh -i <key>`, `git-lfs`) and husky's `core.hooksPath .husky`
+  run as before.
+- A `git clean` with `-x` or `-X` (`-fdx`, `-xdf`, `--force -x`, `-i`
+  answered from the standard input, an alias, in a `bash -c` or a script
+  the line runs), which removes what the project's
   `.gitignore` keeps out of git, a `.env` or local data among it, when
   you did not ask for it this session. Where a prompt of yours asks for it
   (`git clean -fdx`, "remove the ignored files", "limpa tudo que o git não

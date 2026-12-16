@@ -8,8 +8,8 @@ pub use git_clean::{
 };
 mod git_config;
 pub use git_config::{
-    check_git_config_file_written, check_git_config_runs_program, check_git_config_text,
-    is_git_config_file,
+    check_git_config_copied, check_git_config_file_written, check_git_config_runs_program,
+    check_git_config_text, is_git_config_file,
 };
 mod git_tree;
 pub(crate) use git_tree::in_command_dir;
