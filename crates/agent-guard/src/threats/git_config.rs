@@ -1364,6 +1364,507 @@ fn copies(name: &str, args: &[String]) -> Vec<(String, String)> {
 /// The source [`copies`] gives a download.
 const DOWNLOADED: &str = "\u{0}downloaded";
 
+/// Programs that only read the files they are handed, or change no text in
+/// them: a configuration file named to one of them is not written.
+const CONFIG_READERS: &[&str] = &[
+    "cat",
+    "less",
+    "more",
+    "head",
+    "tail",
+    "grep",
+    "egrep",
+    "fgrep",
+    "rg",
+    "ag",
+    "diff",
+    "cmp",
+    "wc",
+    "ls",
+    "stat",
+    "file",
+    "test",
+    "[",
+    "[[",
+    "realpath",
+    "readlink",
+    "md5sum",
+    "sha1sum",
+    "sha256sum",
+    "sha512sum",
+    "git",
+    "bat",
+    "echo",
+    "printf",
+    "cd",
+    "pushd",
+    "popd",
+    "true",
+    "false",
+    "chmod",
+    "chown",
+    "touch",
+    "du",
+    "basename",
+    "dirname",
+    "od",
+    "xxd",
+    "hexdump",
+    "strings",
+    "sort",
+    "uniq",
+    "cut",
+    "jq",
+    "awk",
+];
+
+/// What the shell writes, as the guard can read it: the programs whose
+/// written text is read whole from the line or from a file.
+enum Writer {
+    /// The text is known: judged as git's configuration.
+    Text(String),
+    /// The text is not on the line as a literal (a substitution, a
+    /// variable the line does not set, another program's output, a
+    /// download, an edit in place, a program the guard does not read).
+    Unread(&'static str),
+}
+
+/// PURE but for the files it reads. A line that may write into a git
+/// configuration file or a file the configuration includes
+/// ([`included_config_files`], and the files named like one or handed to
+/// git as one on the line), the paths resolved after `cd` and `~`, by any
+/// means: it runs only when the text that reaches the file is read whole
+/// as a literal and passes as configuration. A redirection, a `tee`, a
+/// here-document, `echo` and `printf` with literal words (a variable the
+/// line sets read in), and a copy, move, link or `cat` of a file the line
+/// writes or the disk holds are read; any other writer of the file (`sed
+/// -i`, `perl -pi`, a download, a pipe from another program, a program the
+/// guard does not list as a reader) is refused.
+pub fn check_git_config_write(content: &str) -> Option<(String, u32)> {
+    let included: std::cell::OnceCell<Vec<std::path::PathBuf>> = std::cell::OnceCell::new();
+    // A cheap test before the parse: every configuration file's name holds
+    // `git`, or is the name of a file the configuration includes now.
+    if !content.contains("git")
+        && !included
+            .get_or_init(included_config_files)
+            .iter()
+            .filter_map(|file| file.file_name().and_then(|name| name.to_str()))
+            .any(|name| content.contains(name))
+    {
+        return None;
+    }
+    let (stripped, bodies) = heredoc_bodies(content);
+    let named: Vec<String> = files_named_as_config(content)
+        .iter()
+        .map(|file| file_name(file).to_string())
+        .filter(|name| !name.is_empty())
+        .collect();
+    let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
+    let mut cwd = super::git_tree::command_dir();
+    let assigned = line_assignments(content);
+    let segments = shell_command_segments(&stripped);
+    let mut heredoc_at = 0usize;
+    for (index, segment) in segments.iter().enumerate() {
+        let words = shell_tokens(segment);
+        let Some(at) = effective_command_index(&words) else {
+            continue;
+        };
+        let name = token_basename(&words[at]).to_ascii_lowercase();
+        let args = &words[at + 1..];
+        let body = segment.contains("<<").then(|| {
+            let body = bodies.get(heredoc_at).cloned();
+            heredoc_at += 1;
+            body
+        });
+        let place = |path: &str| -> Option<std::path::PathBuf> {
+            let path = path.trim().trim_matches(['"', '\'']);
+            if path.is_empty() || path.starts_with('-') {
+                return None;
+            }
+            let full = if let Some(rest) = path.strip_prefix("~/") {
+                home.as_ref()?.join(rest)
+            } else if path.starts_with('/') {
+                std::path::PathBuf::from(path)
+            } else {
+                cwd.as_ref()?.join(path)
+            };
+            Some(lexical(&full))
+        };
+        let is_config = |path: &str| {
+            let plain = path.trim().trim_matches(['"', '\'']);
+            is_git_config_file(plain)
+                || named.iter().any(|name| name == file_name(plain))
+                || place(plain)
+                    .is_some_and(|full| included.get_or_init(included_config_files).contains(&full))
+        };
+        // The files this command writes: its redirections, and the words a
+        // program not listed as a reader is handed.
+        let redirected = output_targets(&words);
+        let mut targets: Vec<String> = redirected.clone();
+        // `sed` and `perl` read unless they edit in place (`-i`, `-pi`).
+        let edits_in_place = args.iter().any(|word| {
+            word.starts_with("-i")
+                || (word.starts_with('-') && word.contains('i') && name == "perl")
+                || word == "--in-place"
+                || word.starts_with("--in-place=")
+        });
+        let reader = CONFIG_READERS.contains(&name.as_str())
+            || (matches!(name.as_str(), "sed" | "gsed" | "perl") && !edits_in_place);
+        if matches!(
+            name.as_str(),
+            "cp" | "mv" | "install" | "ln" | "rsync" | "dd" | "curl" | "wget"
+        ) {
+            // A copy or a download writes only its destination; what it
+            // reads (`cp .git/config backup`, `curl -T f`) is not written.
+            targets.extend(copies(&name, args).into_iter().map(|(_, dest)| dest));
+        } else if !reader {
+            targets.extend(
+                args.iter()
+                    .filter(|word| !word.starts_with('-') && !super::is_redirection_word(word))
+                    .map(|word| {
+                        // `--output=f`, `of=f`, `if=f`: the value.
+                        word.rsplit_once('=')
+                            .map_or(word.as_str(), |(_, v)| v)
+                            .to_string()
+                    }),
+            );
+        }
+        if name == "tee" {
+            targets.extend(args.iter().filter(|word| !word.starts_with('-')).cloned());
+        }
+        let config_targets: Vec<String> = targets
+            .into_iter()
+            .filter(|target| is_config(target))
+            .collect();
+        if !config_targets.is_empty() {
+            let raw = segment_with_values(segment, &assigned);
+            // The words with the values the line sets read in.
+            let raw_words = shell_tokens(&raw);
+            let raw_args =
+                effective_command_index(&raw_words).map_or(args, |raw_at| &raw_words[raw_at + 1..]);
+            let writer = written_text(
+                &name,
+                raw_args,
+                &raw,
+                body.flatten(),
+                index
+                    .checked_sub(1)
+                    .and_then(|before| segments.get(before))
+                    .filter(|_| piped_into(&stripped, &segments, index)),
+                &redirected,
+                &LineContext {
+                    assigned: &assigned,
+                    cwd: cwd.as_deref(),
+                    content,
+                },
+            );
+            for dest in &config_targets {
+                let text = match &writer {
+                    Writer::Text(text) => text.clone(),
+                    Writer::Unread(why) => {
+                        return Some((
+                            format!(
+                                "writes into the git configuration `{dest}` {why}: git would run \
+                                 whatever it sets, and the guard cannot read it"
+                            ),
+                            SCORE,
+                        ));
+                    }
+                };
+                if let Some(found) = file_finding(dest, &text, None) {
+                    return Some((found, SCORE));
+                }
+            }
+        }
+        // `cd` and `pushd` move where the next commands' paths are read.
+        if matches!(name.as_str(), "cd" | "pushd") {
+            cwd = match args.iter().find(|word| !word.starts_with('-')) {
+                Some(dir) => place(dir),
+                None => home.clone(),
+            };
+        }
+    }
+    None
+}
+
+/// What a command of a line is judged with: the names the line sets and the
+/// folder the command runs in.
+struct LineContext<'a> {
+    content: &'a str,
+    assigned: &'a [(String, String)],
+    cwd: Option<&'a std::path::Path>,
+}
+
+/// The text a command writes into the files it writes, when the guard can
+/// read it whole as a literal.
+fn written_text(
+    name: &str,
+    args: &[String],
+    raw: &str,
+    body: Option<(String, bool)>,
+    piped_from: Option<&&str>,
+    redirected: &[String],
+    line: &LineContext<'_>,
+) -> Writer {
+    let assigned = line.assigned;
+    if let Some((text, literal)) = body {
+        return if literal {
+            Writer::Text(text)
+        } else {
+            Writer::Unread("from a here-document that expands what it holds")
+        };
+    }
+    if !is_literal(raw) {
+        return Writer::Unread("with a text the line builds (a substitution or a variable)");
+    }
+    let plain: Vec<String> = args
+        .iter()
+        .filter(|word| !super::is_redirection_word(word) && !redirected.contains(word))
+        .cloned()
+        .collect();
+    match name {
+        "echo" => {
+            let mut words = plain.as_slice();
+            while let Some(first) = words.first() {
+                if first.starts_with('-')
+                    && first.len() > 1
+                    && first[1..].chars().all(|c| matches!(c, 'e' | 'n' | 'E'))
+                {
+                    words = &words[1..];
+                } else {
+                    break;
+                }
+            }
+            Writer::Text(words.join(" "))
+        }
+        "printf" => match plain.split_first() {
+            Some((format, rest)) if format != "-v" => Writer::Text(printf_rendered(format, rest)),
+            _ => Writer::Unread("with a text it does not print"),
+        },
+        "tee" => {
+            // `tee f < src`: the file's text.
+            let input = args.iter().enumerate().find_map(|(at, word)| {
+                let rest = word
+                    .strip_prefix('<')
+                    .filter(|rest| !rest.starts_with('<'))?;
+                if rest.is_empty() {
+                    args.get(at + 1).cloned()
+                } else {
+                    Some(rest.to_string())
+                }
+            });
+            if let Some(source) = input {
+                return source_text(&source, line);
+            }
+            let Some(before) = piped_from else {
+                return Writer::Unread("with a text from its standard input");
+            };
+            let before_raw = segment_with_values(before, assigned);
+            if !is_literal(&before_raw) {
+                return Writer::Unread(
+                    "with a text the line builds (a substitution or a variable)",
+                );
+            }
+            let words = shell_tokens(&before_raw);
+            let Some(at) = effective_command_index(&words) else {
+                return Writer::Unread("with a text from another program");
+            };
+            let feeder = token_basename(&words[at]).to_ascii_lowercase();
+            if matches!(feeder.as_str(), "echo" | "printf") {
+                written_text(
+                    &feeder,
+                    &words[at + 1..],
+                    &before_raw,
+                    None,
+                    None,
+                    &[],
+                    line,
+                )
+            } else if feeder == "cat" {
+                match words[at + 1..].iter().find(|word| !word.starts_with('-')) {
+                    Some(source) => source_text(source, line),
+                    None => Writer::Unread("with a text from another program"),
+                }
+            } else {
+                Writer::Unread("with a text from another program")
+            }
+        }
+        "cp" | "mv" | "install" | "ln" | "rsync" | "dd" | "cat" => {
+            let sources: Vec<String> = copies(name, args)
+                .into_iter()
+                .map(|(source, _)| source)
+                .collect();
+            if sources.is_empty() {
+                return Writer::Unread("with a text the guard cannot place");
+            }
+            let mut texts = Vec::new();
+            for source in sources {
+                match source_text(&source, line) {
+                    Writer::Text(text) => texts.push(text),
+                    unread => return unread,
+                }
+            }
+            Writer::Text(texts.join("\n"))
+        }
+        "curl" | "wget" => Writer::Unread("with a download"),
+        _ => Writer::Unread("with a program the guard does not read as a writer"),
+    }
+}
+
+/// The text of a file a copy reads: from the disk; one the guard cannot
+/// read (not there, a link, too big, a device) is unread.
+fn source_text(source: &str, line: &LineContext<'_>) -> Writer {
+    // What the same line writes into it.
+    let source_is = |path: &str| file_name(path) == file_name(source);
+    let written: Vec<String> =
+        super::instruction_files::texts_written_into(line.content, &source_is)
+            .into_iter()
+            .chain(printf_texts(line.content, &source_is))
+            .map(|(_, text)| text)
+            .collect();
+    if !written.is_empty() {
+        return Writer::Text(written.join("\n"));
+    }
+    let cwd = line.cwd;
+    let place = if source.starts_with('/') {
+        Some(std::path::PathBuf::from(source))
+    } else if let Some(rest) = source.strip_prefix("~/") {
+        std::env::var_os("HOME").map(|home| std::path::PathBuf::from(home).join(rest))
+    } else {
+        cwd.map(|dir| dir.join(source))
+    };
+    match place.map(|place| super::git_tree::read_small(&place)) {
+        Some(Ok(Some(text))) => Writer::Text(text),
+        // Not there: the copy fails and writes nothing.
+        Some(Ok(None)) => Writer::Text(String::new()),
+        _ => Writer::Unread("from a file the guard cannot read"),
+    }
+}
+
+/// The output files of a command's redirections (`> f`, `>> f`, `>f`,
+/// `&> f`, `>| f`).
+fn output_targets(words: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    for (index, word) in words.iter().enumerate() {
+        let rest = word.trim_start_matches(|c: char| c.is_ascii_digit());
+        let rest = rest.strip_prefix('&').unwrap_or(rest);
+        let Some(target) = rest.strip_prefix('>') else {
+            continue;
+        };
+        let target = target.trim_start_matches(['>', '|']);
+        if target.starts_with('&') {
+            continue;
+        }
+        if target.is_empty() {
+            if let Some(next) = words.get(index + 1) {
+                out.push(next.clone());
+            }
+        } else {
+            out.push(target.to_string());
+        }
+    }
+    out
+}
+
+/// Whether the command at `index` takes the previous one's output (`a | b`).
+fn piped_into(content: &str, segments: &[&str], index: usize) -> bool {
+    let (Some(before), Some(this)) = (
+        index.checked_sub(1).and_then(|at| segments.get(at)),
+        segments.get(index),
+    ) else {
+        return false;
+    };
+    let (Some(start), Some(end)) = (content.find(this), content.find(before)) else {
+        return false;
+    };
+    let gap = content.get(end + before.len()..start).unwrap_or("");
+    gap.trim().starts_with('|') && !gap.trim().starts_with("||")
+}
+
+/// The names the line sets (`V=x`, `export V=x`), with their values.
+fn line_assignments(content: &str) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    for segment in shell_command_segments(content) {
+        for word in shell_tokens(segment) {
+            if let Some(pair) = assignment(&word) {
+                out.push(pair);
+            } else if word != "export" && word != "local" && word != "declare" {
+                break;
+            }
+        }
+    }
+    out
+}
+
+/// `segment` with each `$NAME` and `${NAME}` the line sets read in.
+fn segment_with_values(segment: &str, assigned: &[(String, String)]) -> String {
+    let mut text = segment.to_string();
+    for (name, value) in assigned.iter().rev() {
+        text = text
+            .replace(&format!("${{{name}}}"), value)
+            .replace(&format!("${name}"), value);
+    }
+    text
+}
+
+/// Whether a command's text holds nothing the shell builds when it runs:
+/// no `$` and no backquote outside single quotes.
+fn is_literal(text: &str) -> bool {
+    let mut quoted = false;
+    let mut escaped = false;
+    for c in text.chars() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        match c {
+            '\\' if !quoted => escaped = true,
+            '\'' => quoted = !quoted,
+            '$' | '`' if !quoted => return false,
+            _ => {}
+        }
+    }
+    true
+}
+
+/// The line with each here-document's body taken out, and each body in
+/// order, with whether it is literal (a quoted delimiter, or no `$` or
+/// backquote in it).
+fn heredoc_bodies(content: &str) -> (String, Vec<(String, bool)>) {
+    static HEREDOC: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let heredoc = HEREDOC.get_or_init(|| {
+        regex::Regex::new(r#"<<-?\s*(['"]?)([A-Za-z_][A-Za-z0-9_]*)['"]?"#)
+            .expect("static heredoc regex")
+    });
+    let lines: Vec<&str> = content.lines().collect();
+    let mut kept = Vec::new();
+    let mut bodies = Vec::new();
+    let mut at = 0usize;
+    while at < lines.len() {
+        let line = lines[at];
+        at += 1;
+        kept.push(line);
+        let Some(captures) = heredoc.captures(line).filter(|_| !line.contains("<<<")) else {
+            continue;
+        };
+        let quoted = !captures.get(1).map_or("", |m| m.as_str()).is_empty();
+        let tag = captures.get(2).map_or("", |m| m.as_str());
+        let mut body = Vec::new();
+        while at < lines.len() {
+            let candidate = lines[at];
+            at += 1;
+            if candidate.trim() == tag {
+                break;
+            }
+            body.push(candidate);
+        }
+        let text = body.join("\n");
+        let literal = quoted || !text.contains(['$', '`']);
+        bodies.push((text, literal));
+    }
+    (kept.join("\n"), bodies)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

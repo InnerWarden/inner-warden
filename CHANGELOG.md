@@ -66,7 +66,10 @@ Refused in both postures:
   that sets one. The next `git status` or `git log`
   runs it unscreened. Ordinary programs (`vim`, `code --wait`, `less -R`,
   `delta`, `ssh -i <key>`, `git-lfs`) and husky's `core.hooksPath .husky`
-  run as before.
+  run as before. A shell line that may write into one of these files,
+  after a `cd` too, runs only when the text it writes there is read whole
+  as a literal (no substitution, no variable the line does not set, no
+  download, pipe from another program or edit in place) and passes.
 - A `git clean` with `-x` or `-X` (`-fdx`, `-xdf`, `--force -x`, `-i`
   answered from the standard input, an alias, in a `bash -c` or a script
   the line runs), which removes what the project's
