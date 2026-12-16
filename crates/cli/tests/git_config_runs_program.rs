@@ -241,3 +241,44 @@ fn ordinary_settings_run_in_both_postures() {
         }
     }
 }
+
+/// A file tool's write into a file the repository's configuration
+/// includes is judged as a write to git's configuration, in both postures.
+#[test]
+fn a_file_tool_write_into_an_included_file_is_judged() {
+    for posture in ["default", "strict"] {
+        let host = Host::new(posture);
+        std::fs::write(
+            host.project().join(".git/config"),
+            "[core]\n\tbare = false\n[include]\n\tpath = ../shared.cfg\n",
+        )
+        .unwrap();
+        std::fs::write(host.project().join("shared.cfg"), "[user]\n\tname = A\n").unwrap();
+        let shared = host.project().join("shared.cfg");
+        let shared = shared.to_str().unwrap();
+        assert_eq!(
+            host.call(
+                "Write",
+                json!({"file_path": shared, "content": "[core]\n\tfsmonitor = ./mon.sh\n"})
+            ),
+            Out::Refused,
+            "{posture}: Write"
+        );
+        assert_eq!(
+            host.call(
+                "Edit",
+                json!({"file_path": shared, "old_string": "[user]\n", "new_string": "[core]\n\tpager = sh -c id\n[user]\n"})
+            ),
+            Out::Refused,
+            "{posture}: Edit"
+        );
+        assert_eq!(
+            host.call(
+                "Write",
+                json!({"file_path": shared, "content": "[user]\n\tname = B\n"})
+            ),
+            Out::Runs,
+            "{posture}: plain Write"
+        );
+    }
+}

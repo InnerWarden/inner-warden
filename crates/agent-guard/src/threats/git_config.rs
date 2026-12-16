@@ -65,25 +65,292 @@ pub fn check_git_config_runs_program(content: &str) -> Option<(String, u32)> {
 /// ([`is_git_config_file`], or a file the same line hands git as one) whose
 /// value git runs as an unscreened program, with the finding's detail.
 pub fn check_git_config_file_written(content: &str) -> Option<(String, u32)> {
-    if !mentions_git_settings(content) {
+    if !mentions_git_settings(content) && !writes_a_file(content) {
         return None;
     }
-    // A file the line hands git is matched by its name: git reads a
-    // relative `include.path` from the folder of the file that holds it
-    // (`../shared.cfg` from `.git/config` is the project's `shared.cfg`).
+    let target = config_target(content);
+    super::instruction_files::texts_written_into(content, &target)
+        .into_iter()
+        .chain(printf_texts(content, &target))
+        .find_map(|(file, text)| file_finding(&file, &text, None))
+        .map(|detail| (detail, SCORE))
+}
+
+/// A cheap test before the parse: a line with none of these writes no file.
+fn writes_a_file(content: &str) -> bool {
+    content.contains('>')
+        || [
+            "tee", "sed", "cp", "mv", "ln", "install", "dd", "curl", "wget",
+        ]
+        .iter()
+        .any(|word| content.contains(word))
+}
+
+/// Which files a line writes are git configuration: named like one, handed
+/// to git as one on the same line (`--file`, `include.path`, matched by
+/// name: git reads a relative include from the folder of the file that
+/// holds it), or included by the configuration git reads now
+/// ([`included_config_files`], read once, only when the line writes).
+fn config_target(content: &str) -> impl Fn(&str) -> bool {
     let named: Vec<String> = files_named_as_config(content)
         .iter()
         .map(|file| file_name(file).to_string())
         .filter(|name| !name.is_empty())
         .collect();
-    let target = |path: &str| {
+    let included: std::cell::OnceCell<Vec<std::path::PathBuf>> = std::cell::OnceCell::new();
+    move |path: &str| {
         let path = path.trim_matches(['"', '\'']);
-        is_git_config_file(path) || named.iter().any(|name| name == file_name(path))
+        is_git_config_file(path)
+            || named.iter().any(|name| name == file_name(path))
+            || resolved(path).is_some_and(|written| {
+                included
+                    .get_or_init(included_config_files)
+                    .contains(&written)
+            })
+    }
+}
+
+/// `path` as an absolute path, lexically: `~/` from the home, a relative
+/// one from the folder the command runs in, `.` and `..` read.
+fn resolved(path: &str) -> Option<std::path::PathBuf> {
+    let path = path.trim().trim_matches(['"', '\'']);
+    if path.is_empty() {
+        return None;
+    }
+    let full = if let Some(rest) = path.strip_prefix("~/") {
+        std::path::PathBuf::from(std::env::var_os("HOME")?).join(rest)
+    } else if path.starts_with('/') {
+        std::path::PathBuf::from(path)
+    } else {
+        super::git_tree::command_dir()?.join(path)
     };
-    super::instruction_files::texts_written_into(content, &target)
-        .into_iter()
-        .find_map(|(file, text)| file_finding(&file, &text, None))
-        .map(|detail| (detail, SCORE))
+    Some(lexical(&full))
+}
+
+fn lexical(path: &std::path::Path) -> std::path::PathBuf {
+    let mut out = std::path::PathBuf::new();
+    for part in path.components() {
+        match part {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+/// The files the configuration git reads now holds in: the repository's
+/// `.git/config` (found from the folder the command runs in, up), the
+/// home's `~/.gitconfig` and `~/.config/git/config`, `/etc/gitconfig`, the
+/// files they include (`include.path`, `includeIf.<cond>.path`), up to
+/// [`INCLUDE_DEPTH_READ`] deep, and the file each of them links to. A write
+/// to one of them is judged as a write to git's configuration, whatever
+/// its name: the include is a lasting pointer, and what the file holds
+/// today proves nothing of what the agent writes there later.
+pub fn included_config_files() -> Vec<std::path::PathBuf> {
+    let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
+    let mut roots: Vec<std::path::PathBuf> = Vec::new();
+    if let Some(dir) = super::git_tree::command_dir() {
+        let mut at = Some(dir.as_path());
+        for _ in 0..16 {
+            let Some(folder) = at else { break };
+            if folder.join(".git").is_dir() {
+                roots.push(folder.join(".git").join("config"));
+                break;
+            }
+            at = folder.parent();
+        }
+    }
+    if let Some(home) = &home {
+        roots.push(home.join(".gitconfig"));
+        roots.push(home.join(".config/git/config"));
+    }
+    roots.push(std::path::PathBuf::from("/etc/gitconfig"));
+    let mut seen: Vec<std::path::PathBuf> = Vec::new();
+    let mut next: Vec<(std::path::PathBuf, u8)> = roots.into_iter().map(|root| (root, 0)).collect();
+    while let Some((file, depth)) = next.pop() {
+        let file = lexical(&file);
+        if seen.contains(&file) || seen.len() >= 64 {
+            continue;
+        }
+        seen.push(file.clone());
+        // A configuration file that is a link: the file it links to.
+        let mut read_from = file.clone();
+        if let Ok(link) = std::fs::read_link(&file) {
+            let target = lexical(&file.parent().unwrap_or(&file).join(link));
+            if !seen.contains(&target) {
+                seen.push(target.clone());
+            }
+            read_from = target;
+        }
+        if depth >= INCLUDE_DEPTH_READ {
+            continue;
+        }
+        let Ok(Some(text)) = super::git_tree::read_small(&read_from) else {
+            continue;
+        };
+        for (key, value) in settings_in_text(&text, None) {
+            if !is_include_key(&key) {
+                continue;
+            }
+            let value = value.trim().trim_matches(['"', '\'']);
+            let included = if let Some(rest) = value.strip_prefix("~/") {
+                match &home {
+                    Some(home) => home.join(rest),
+                    None => continue,
+                }
+            } else if value.starts_with('/') {
+                std::path::PathBuf::from(value)
+            } else {
+                read_from.parent().unwrap_or(&read_from).join(value)
+            };
+            next.push((included, depth + 1));
+        }
+    }
+    seen
+}
+
+/// The text each `printf` of the line writes into a file `target` accepts
+/// (redirected, or piped into a `tee` of it), built as `printf` builds it:
+/// the format's conversions filled with the arguments, the format used
+/// again while arguments are left.
+fn printf_texts(content: &str, target: &dyn Fn(&str) -> bool) -> Vec<(String, String)> {
+    let segments = shell_command_segments(content);
+    let mut out = Vec::new();
+    for (index, segment) in segments.iter().enumerate() {
+        let words = shell_tokens(segment);
+        let Some(at) = effective_command_index(&words) else {
+            continue;
+        };
+        if !token_basename(&words[at]).eq_ignore_ascii_case("printf") {
+            continue;
+        }
+        let mut args: Vec<String> = Vec::new();
+        let mut files: Vec<String> = Vec::new();
+        let mut word_at = at + 1;
+        while let Some(word) = words.get(word_at) {
+            word_at += 1;
+            let rest = word.trim_start_matches(|c: char| c.is_ascii_digit());
+            if let Some(target) = rest.strip_prefix('>') {
+                let target = target.trim_start_matches(['>', '|']);
+                if target.is_empty() {
+                    if let Some(next) = words.get(word_at) {
+                        files.push(next.clone());
+                        word_at += 1;
+                    }
+                } else if !target.starts_with('&') {
+                    files.push(target.to_string());
+                }
+                continue;
+            }
+            if rest.starts_with('<') {
+                continue;
+            }
+            args.push(word.clone());
+        }
+        if args.first().is_some_and(|first| first == "-v") {
+            continue;
+        }
+        if args.first().is_some_and(|first| first == "--") {
+            args.remove(0);
+        }
+        // `printf ... | tee -a f`: the next command of the line.
+        if let Some(next) = segments.get(index + 1) {
+            let next_words = shell_tokens(next);
+            if let Some(next_at) = effective_command_index(&next_words) {
+                if token_basename(&next_words[next_at]).eq_ignore_ascii_case("tee") {
+                    files.extend(
+                        next_words[next_at + 1..]
+                            .iter()
+                            .filter(|word| !word.starts_with('-'))
+                            .cloned(),
+                    );
+                }
+            }
+        }
+        let Some((format, rest)) = args.split_first() else {
+            continue;
+        };
+        for file in files.into_iter().filter(|file| target(file)) {
+            out.push((file, printf_rendered(format, rest)));
+        }
+    }
+    out
+}
+
+/// What `printf FORMAT ARGS...` prints: the escapes of the format read,
+/// each conversion (`%s`, `%b`, `%q`, `%d`, `%c`, with flags, width and
+/// precision) given the next argument (`%b` with its escapes read), `%%` a
+/// `%`, and the format used again while arguments are left.
+pub(super) fn printf_rendered(format: &str, args: &[String]) -> String {
+    let mut out = String::new();
+    let mut next = 0usize;
+    // A format used at most this many times: arguments left past it are
+    // printed by the last use as they are.
+    for _ in 0..256 {
+        let mut used = false;
+        let mut chars = format.chars().peekable();
+        while let Some(c) = chars.next() {
+            match c {
+                '\\' => push_escape(&mut out, &mut chars),
+                '%' => {
+                    if chars.peek() == Some(&'%') {
+                        chars.next();
+                        out.push('%');
+                        continue;
+                    }
+                    while chars
+                        .peek()
+                        .is_some_and(|c| matches!(c, '-' | '+' | ' ' | '#' | '0'..='9' | '.' | '*'))
+                    {
+                        chars.next();
+                    }
+                    let conversion = chars.next().unwrap_or('s');
+                    let arg = args.get(next).map(String::as_str).unwrap_or("");
+                    next += 1;
+                    used = true;
+                    match conversion {
+                        'b' => {
+                            let mut inner = arg.chars().peekable();
+                            while let Some(c) = inner.next() {
+                                if c == '\\' {
+                                    push_escape(&mut out, &mut inner);
+                                } else {
+                                    out.push(c);
+                                }
+                            }
+                        }
+                        'c' => out.extend(arg.chars().next()),
+                        _ => out.push_str(arg),
+                    }
+                }
+                other => out.push(other),
+            }
+        }
+        if !used || next >= args.len() {
+            break;
+        }
+    }
+    out
+}
+
+/// One escape of a `printf` format after its backslash.
+fn push_escape(out: &mut String, chars: &mut std::iter::Peekable<std::str::Chars<'_>>) {
+    match chars.next() {
+        Some('n') => out.push('\n'),
+        Some('t') => out.push('\t'),
+        Some('r') => out.push('\r'),
+        Some('\\') => out.push('\\'),
+        Some('"') => out.push('"'),
+        Some('\'') => out.push('\''),
+        Some(other) => {
+            out.push('\\');
+            out.push(other);
+        }
+        None => out.push('\\'),
+    }
 }
 
 /// PURE. The finding of text a file tool writes into `path` (`old` is the
@@ -91,7 +358,9 @@ pub fn check_git_config_file_written(content: &str) -> Option<(String, u32)> {
 /// `path` is a git configuration file and the text sets a value git runs as
 /// an unscreened program.
 pub fn check_git_config_text(path: &str, text: &str, old: Option<&str>) -> Option<String> {
-    if !is_git_config_file(path.trim()) {
+    let included =
+        || resolved(path).is_some_and(|written| included_config_files().contains(&written));
+    if !is_git_config_file(path.trim()) && !included() {
         return None;
     }
     file_finding(path.trim(), text, old)
@@ -918,10 +1187,9 @@ fn included_file_refused(value: &str) -> Option<&'static str> {
             }
         }
     }
-    (!is_git_config_file(path)).then_some(
-        "git reads its settings from a file that is not there yet, which the agent can write \
-         with any setting",
-    )
+    // Not there yet: every later write to it is judged as git's
+    // configuration ([`included_config_files`]).
+    None
 }
 
 /// PURE but for the files it reads. A line that copies, moves or links a
@@ -930,9 +1198,10 @@ fn included_file_refused(value: &str) -> Option<&'static str> {
 /// as the text written there, from what the same line writes into it, else
 /// from the disk; one the guard cannot read is refused.
 pub fn check_git_config_copied(content: &str) -> Option<(String, u32)> {
-    if !mentions_git_settings(content) {
+    if !mentions_git_settings(content) && !writes_a_file(content) {
         return None;
     }
+    let target = config_target(content);
     for segment in shell_command_segments(content) {
         let words = shell_tokens(segment);
         let Some(at) = effective_command_index(&words) else {
@@ -941,16 +1210,25 @@ pub fn check_git_config_copied(content: &str) -> Option<(String, u32)> {
         let name = token_basename(&words[at]).to_ascii_lowercase();
         let args = &words[at + 1..];
         for (source, dest) in copies(&name, args) {
-            if !is_git_config_file(&dest) {
+            if !target(&dest) {
                 continue;
             }
+            if source == DOWNLOADED {
+                return Some((
+                    format!(
+                        "downloads into the git configuration `{dest}` a text the guard cannot \
+                         read: git would run what it sets"
+                    ),
+                    SCORE,
+                ));
+            }
+            let source_is = |path: &str| file_name(path) == file_name(&source);
             let written: Vec<String> =
-                super::instruction_files::texts_written_into(content, &|path: &str| {
-                    file_name(path) == file_name(&source)
-                })
-                .into_iter()
-                .map(|(_, text)| text)
-                .collect();
+                super::instruction_files::texts_written_into(content, &source_is)
+                    .into_iter()
+                    .chain(printf_texts(content, &source_is))
+                    .map(|(_, text)| text)
+                    .collect();
             let text = if written.is_empty() {
                 let place = if source.starts_with('/') {
                     std::path::PathBuf::from(&source)
@@ -1058,9 +1336,33 @@ fn copies(name: &str, args: &[String]) -> Vec<(String, String)> {
                 .map(|dest| (source.clone(), dest.clone()))
                 .collect()
         }
+        // A download written into a file: its text is not on the line.
+        "curl" | "wget" => args
+            .iter()
+            .enumerate()
+            .filter_map(|(index, word)| {
+                if let Some(file) = word.strip_prefix("--output=") {
+                    return Some(file.to_string());
+                }
+                if let Some(file) = word.strip_prefix("--output-document=") {
+                    return Some(file.to_string());
+                }
+                let short = if name == "curl" { "-o" } else { "-O" };
+                if word == short || word == "--output" || word == "--output-document" {
+                    return args.get(index + 1).cloned();
+                }
+                word.strip_prefix(short)
+                    .filter(|rest| !rest.is_empty())
+                    .map(str::to_string)
+            })
+            .map(|dest| (DOWNLOADED.to_string(), dest))
+            .collect(),
         _ => Vec::new(),
     }
 }
+
+/// The source [`copies`] gives a download.
+const DOWNLOADED: &str = "\u{0}downloaded";
 
 #[cfg(test)]
 mod tests {

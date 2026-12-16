@@ -55,14 +55,15 @@ Refused in both postures:
 - A git setting whose value git runs later as a program, set by `git
   config` (any scope, `--file`), handed by `git -c` or git's environment
   (`GIT_CONFIG_KEY_<n>`, `GIT_CONFIG_PARAMETERS`), or written into
-  `.git/config`, `~/.gitconfig`, `~/.config/git/config` or an included
-  file by the shell, a file tool or a copy of a file (`cp`, `mv`, `ln`,
-  `cat f >>`): a `core.fsmonitor` that is not `true` or `false`, or a
+  `.git/config`, `~/.gitconfig`, `~/.config/git/config`, a file one of
+  them includes or links to (at every later write, whatever its name) by
+  the shell (a `printf` read with its arguments), a file tool, a copy or a
+  download: a `core.fsmonitor` that is not `true` or `false`, or a
   pager, editor, ssh command, filter, diff or merge driver, `!` alias or
   credential helper, or gpg program that is code, a download or a script
   or program from the project or a temporary folder (`bash x.sh` too),
   a hooks folder in `.git` or a temporary folder, and an included file
-  that sets one or is not there yet. The next `git status` or `git log`
+  that sets one. The next `git status` or `git log`
   runs it unscreened. Ordinary programs (`vim`, `code --wait`, `less -R`,
   `delta`, `ssh -i <key>`, `git-lfs`) and husky's `core.hooksPath .husky`
   run as before.
