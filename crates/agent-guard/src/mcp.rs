@@ -3750,6 +3750,8 @@ pub const SIGNAL_NAMES: &[&str] = &[
     "fetch_exec_unanalyzable",
     "fetch_exec_unparsed",
     "fetch_exec_written_script",
+    "git_clean_ignored",
+    "git_config_runs_program",
     "guard_self_disable",
     "guard_word_mention",
     "attack_text_as_data",
@@ -4086,6 +4088,10 @@ fn guard_self_disable_on(
                 .then(|| threats::check_child_agent_without_its_hook(cmd))
                 .flatten()
         })
+        // A line that ends the shell written into a login startup file, which
+        // the login shell Codex starts the hook with runs before the guard:
+        // the text written is what the projection leaves out.
+        .or_else(|| threats::check_login_file_ends_the_hook(cmd))
 }
 
 /// The line as the guard's own checks (an act on the guard, a security
@@ -4522,8 +4528,14 @@ fn script_file_findings_within(
             .find(|(seen, _)| *seen == asked)
             .map(|(_, found)| found.clone())
     };
-    if let Some(found) = kept(&SCRIPT_FILES_READ.lock().unwrap_or_else(|e| e.into_inner())) {
-        return found;
+    // A line judged again because the person asked for a clean of what git
+    // ignores (`threats::judged_as_the_person_asked`) reads its files on
+    // their thread the same way, and neither takes nor keeps a reading.
+    let person_asked = threats::person_asked_now();
+    if !person_asked {
+        if let Some(found) = kept(&SCRIPT_FILES_READ.lock().unwrap_or_else(|e| e.into_inner())) {
+            return found;
+        }
     }
     let (send, receive) = std::sync::mpsc::channel();
     let (script_owned, reads, place) = (script.clone(), protected_reads.to_vec(), context.clone());
@@ -4532,15 +4544,25 @@ fn script_file_findings_within(
         .stack_size(SCRIPT_FILE_STACK)
         .spawn(move || {
             let dir = std::path::PathBuf::from(&place.cwd);
-            let found = threats::in_command_dir(Some(&dir), || {
-                script_file_findings(&script_owned, &reads, &place, depth)
-            });
+            let read = || {
+                threats::in_command_dir(Some(&dir), || {
+                    script_file_findings(&script_owned, &reads, &place, depth)
+                })
+            };
+            let found = if person_asked {
+                threats::judged_as_the_person_asked(read)
+            } else {
+                read()
+            };
             let _ = send.send(found);
         });
     let found = match started {
         Ok(_) => receive.recv_timeout(budget).ok(),
         Err(_) => None,
     };
+    if person_asked {
+        return found;
+    }
     let mut read = SCRIPT_FILES_READ.lock().unwrap_or_else(|e| e.into_inner());
     if read.len() >= SCRIPT_FILES_KEPT {
         read.remove(0);
@@ -6410,6 +6432,48 @@ fn analyze_command_as_read(
     if let Some((what, s)) = persistence {
         signals.push(AnalysisSignal {
             signal: "persistence_install".into(),
+            score: s,
+            detail: what.to_string(),
+        });
+        score += s;
+    }
+
+    // A git setting whose value git runs later as a program (`core.fsmonitor`
+    // at every `git status`, a pager, an editor, a filter), set by `git
+    // config` or `git -c`, or written into a git configuration file by the
+    // line: the later git command is read as plain git, and what the value
+    // runs is never screened. A setting the line hands git is read through
+    // the resolver; the text written into a file is read on the line as
+    // written, since the projection leaves out what a program writes.
+    // The projection masks some words a git line needs (a flag group read
+    // as a program's data, `-dfX`): the line as written, through the
+    // resolver, is read too.
+    let git_config =
+        threats::check_git_config_runs_program(&crate::shell::flow::held_read(scan_cmd))
+            .or_else(|| threats::check_git_config_runs_program(&crate::shell::flow::held_read(cmd)))
+            .or_else(|| threats::check_git_config_file_written(cmd))
+            .or_else(|| threats::check_git_config_copied(cmd))
+            .or_else(|| threats::check_git_config_write(cmd));
+    if let Some((what, s)) = git_config {
+        signals.push(AnalysisSignal {
+            signal: "git_config_runs_program".into(),
+            score: s,
+            detail: what,
+        });
+        score += s;
+    }
+
+    // A clean of the work tree that removes what git ignores (`git clean
+    // -x`, `-X`): the `.env`, local data, nothing the repository brings
+    // back. Read through the resolver. The hook judges the line again
+    // without it where the person asked for it this session
+    // (`threats::judged_as_the_person_asked`).
+    if let Some((what, s)) =
+        threats::check_git_clean_ignored(&crate::shell::flow::held_read(scan_cmd))
+            .or_else(|| threats::check_git_clean_ignored(&crate::shell::flow::held_read(cmd)))
+    {
+        signals.push(AnalysisSignal {
+            signal: "git_clean_ignored".into(),
             score: s,
             detail: what.to_string(),
         });

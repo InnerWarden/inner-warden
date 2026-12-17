@@ -1,6 +1,6 @@
 {
   "schema": "innerwarden.dashboard.bundle.v1",
-  "source_digest": "sha256:00ed4f61e5344f7fa25252d0595861001817fd8c243dbd3e2a8f350d3b547f59",
+  "source_digest": "sha256:2e405feb6d8dafd222f78121edfc8c11e0710d688d9d6a0a162881f0ed0ebd01",
   "entrypoint": "index.html",
   "assets": [
     {

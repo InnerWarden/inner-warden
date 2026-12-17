@@ -944,7 +944,10 @@ fn land(staged: &Path, target: &Path) -> std::io::Result<()> {
 }
 
 fn fetch_bytes(url: &str) -> Result<Vec<u8>, String> {
-    let mut resp = ureq::get(url).call().map_err(|e| e.to_string())?;
+    let mut resp = crate::http_io::default_agent()
+        .get(url)
+        .call()
+        .map_err(|e| e.to_string())?;
     let mut buf = Vec::new();
     resp.body_mut()
         .as_reader()
@@ -959,7 +962,8 @@ fn fetch_bytes(url: &str) -> Result<Vec<u8>, String> {
 
 /// Fetch a small text sidecar over HTTPS.
 fn fetch_text(url: &str) -> Result<String, String> {
-    ureq::get(url)
+    crate::http_io::default_agent()
+        .get(url)
         .call()
         .map_err(|e| e.to_string())?
         .body_mut()

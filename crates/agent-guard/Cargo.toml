@@ -29,7 +29,7 @@ regex = "1"
 # only the forward automaton `is_match` needs (see `ForwardRegex` in
 # src/rules.rs). Already in the tree through `regex`; same version.
 regex-automata = { version = "0.4", default-features = false, features = ["std", "syntax", "perf", "unicode", "hybrid", "nfa-pikevm", "meta"] }
-fancy-regex = "0.20"
+fancy-regex = "0.21"
 # Read a pattern's syntax to find the literals every match of it contains
 # (`atr_corpus::required_literals`), so a rule whose literals are not in a
 # text is never compiled for it. Already in the tree through `regex`; same
@@ -50,15 +50,17 @@ tree-sitter = "0.27"
 tree-sitter-bash = "0.25"
 # The MCP proxy's HTTP(S) client for a server reached by URL
 # (`mcp_proxy::remote`). Already in the tree through the CLI; same version and
-# features (rustls, the system's roots).
-ureq = { version = "3", features = ["json"] }
+# features (rustls with the *ring* provider handed in by `tls`, the web roots).
+ureq = { version = "3", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots", "gzip", "json"] }
+# The provider `tls` hands every ureq agent: *ring*, pure Rust, no C toolchain.
+rustls = { version = "0.23", default-features = false, features = ["std", "tls12", "ring"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 xattr = "1"
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Storage_FileSystem"] }
+windows-sys = { version = "0.101", features = ["Win32_Foundation", "Win32_Storage_FileSystem"] }
 
 # build.rs reads the embedded ATR corpus once into a table the binary carries
 # (`src/atr_corpus.rs`), so a one-shot hook parses no YAML. The same crates

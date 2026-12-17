@@ -270,9 +270,15 @@ fn reads_message_from_stdin(head: &str) -> bool {
 }
 
 /// Whether a line mentions an instruction file at all: the cheap test
-/// before it is parsed.
+/// before it is parsed. Read with the quotes and backslashes the shell takes
+/// out of a word taken out first (and the `$` that opens a `$'...'`):
+/// `CLAU""DE.md`, `CLAU\DE.md` and `CLAU$'D'E.md` are `CLAUDE.md` to the
+/// shell, and the parse after this reads them so.
 pub(crate) fn mentions_one(content: &str) -> bool {
-    let lower = content.to_ascii_lowercase();
+    let lower = content
+        .replace("$'", "'")
+        .replace(['"', '\'', '\\'], "")
+        .to_ascii_lowercase();
     INSTRUCTION_NAMES
         .iter()
         .chain(INSTRUCTION_FOLDERS)

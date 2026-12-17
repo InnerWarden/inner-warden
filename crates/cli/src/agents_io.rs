@@ -185,6 +185,80 @@ fn cmd_rewire() -> std::process::ExitCode {
     }
 }
 
+/// The verb of [`cmd_second_check`].
+pub(crate) const SECOND_CHECK_VERB: &str = "second-check";
+
+/// `innerwarden agents second-check`: the line Codex, Gemini and Hermes run
+/// after a tool ran, brought in line with InnerWarden Pro's second check on
+/// this host. While its marker is there the line is written for each agent
+/// connected, and it tells the second check that a call ran; with no marker
+/// it is taken out, so a host with the Community guard alone never pays a
+/// process per call for it. Nothing else of the wiring changes. InnerWarden
+/// Pro runs it when its second check is switched on or off, and when it is
+/// installed or removed. 0 also when nothing changed; 1 when a file could
+/// not be written.
+fn cmd_second_check() -> std::process::ExitCode {
+    let Ok(home) = hook::home_dir() else {
+        eprintln!("innerwarden agents {SECOND_CHECK_VERB}: could not tell the home folder");
+        return std::process::ExitCode::from(1);
+    };
+    let on = agent_hooks::second_check_on();
+    let codex = on.then(|| agent_hooks::codex_to_ask(&home)).flatten();
+    let mut said = Vec::new();
+    let mut failed = false;
+    for spec in [&agent_hooks::CODEX, &agent_hooks::GEMINI] {
+        match agent_hooks::set_after(&home, spec, on, codex.as_deref()) {
+            Ok(after) => said.extend(agent_hooks::after_line(spec.agent, &after)),
+            Err(error) => {
+                eprintln!("{}: {error}", spec.agent);
+                failed = true;
+            }
+        }
+    }
+    match hermes_hook::set_after(&home, on) {
+        Ok(after) => said.extend(agent_hooks::after_line(hermes_hook::AGENT, &after)),
+        Err(error) => {
+            eprintln!("{}: {error}", hermes_hook::AGENT);
+            failed = true;
+        }
+    }
+    // Claude Code runs its hook only for the tools its entries name: its
+    // MCP tool calls reach the hook, and the second check through it, only
+    // with an entry of their own (`hook::mcp_half`).
+    match hook::set_mcp_half(&home, on) {
+        Ok(true) if on => said.push(
+            "claude-code: its MCP tool calls now go to the hook, which asks the second check \
+             about them."
+                .to_string(),
+        ),
+        Ok(true) => said.push(
+            "claude-code: its MCP tool calls no longer go to the hook (the second check is \
+             off)."
+                .to_string(),
+        ),
+        Ok(false) => {}
+        Err(error) => {
+            eprintln!("claude-code: {error}");
+            failed = true;
+        }
+    }
+    if said.is_empty() && !failed {
+        println!(
+            "Nothing to change: InnerWarden Pro's second check is {} on this host, and the \
+             connected agents' wiring already says so.",
+            if on { "on" } else { "not on" }
+        );
+    }
+    for line in said {
+        println!("{}", line.trim_start());
+    }
+    if failed {
+        std::process::ExitCode::from(1)
+    } else {
+        std::process::ExitCode::SUCCESS
+    }
+}
+
 /// Once per version of this binary at its path: [`agent_policy::rewire_existing`],
 /// from the hook.
 ///
@@ -234,6 +308,9 @@ pub fn cmd(rest: &[String]) -> std::process::ExitCode {
     }
     if rest.first().map(String::as_str) == Some("rewire") {
         return cmd_rewire();
+    }
+    if rest.first().map(String::as_str) == Some(SECOND_CHECK_VERB) {
+        return cmd_second_check();
     }
     // The operator's flag ([`crate::suppress_io::may_widen`]) is no word of
     // the wiring engine's.

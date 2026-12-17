@@ -157,6 +157,13 @@ pub const HIGH_CERTAINTY_SIGNALS: &[&str] = &[
     "other_process_secrets",
     // The build tools' settings written with code that downloads and runs.
     "build_settings_download_and_run",
+    // A git setting whose value git runs later as a program the hook never
+    // screens: code written in it, a program from a place the agent writes,
+    // a `core.fsmonitor` that is not git's own.
+    "git_config_runs_program",
+    // A clean of the work tree that removes what git ignores (a `.env`,
+    // local data) where the person did not ask for it this session.
+    "git_clean_ignored",
 ];
 
 /// The built-in secret read: in the high-certainty class at the score the

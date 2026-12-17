@@ -908,6 +908,87 @@ impl PersonRequest {
         }
         self.prompts.iter().any(|p| holds_whole(p, &needle))
     }
+
+    /// Whether the person named `value`, a value a tool result carried
+    /// (`crate::session`: a URL, a host name, an IP literal or an absolute
+    /// path), in a prompt of this session:
+    ///
+    /// * it stands whole in a prompt ([`Self::holds`]), or the reading of a
+    ///   tool result's values (`crate::session::extract_taintable_values`)
+    ///   takes it from a prompt;
+    /// * a host name or an IP literal stands in a prompt as a whole name,
+    ///   inside a URL or an address too (`api.example.com` in
+    ///   `https://api.example.com/notes` or `deploy@api.example.com:22`;
+    ///   not in `xapi.example.com` or `api.example.com.evil.net`);
+    /// * an absolute path under `cwd` or `home` stands whole in a prompt as
+    ///   the person writes it from there (`scripts/deploy.sh`,
+    ///   `./scripts/deploy.sh`, `~/notes/plan.md`).
+    ///
+    /// Never for a value shorter than [`MIN_VALUE_CHARS`] or one the record
+    /// keeps masked. What a "yes" may do is in the module docs.
+    pub fn names(&self, value: &str, cwd: Option<&str>, home: Option<&str>) -> bool {
+        if self.holds(value) {
+            return true;
+        }
+        if value.chars().count() < MIN_VALUE_CHARS || crate::redact::redact_secrets(value).count > 0
+        {
+            return false;
+        }
+        // What a result's reading takes from a prompt (`/v1/deploys` out of
+        // `/v1/deploys/<id>/retry`) is a value the person wrote.
+        let lower = value.to_lowercase();
+        if self
+            .prompts
+            .iter()
+            .any(|p| crate::session::extract_taintable_values(p).contains(&lower))
+        {
+            return true;
+        }
+        if !value.starts_with('/') {
+            let needle = value.to_lowercase();
+            return !value.contains('/')
+                && needle.chars().count() >= MIN_VALUE_CHARS
+                && self.prompts.iter().any(|p| holds_name(p, &needle));
+        }
+        let under = |dir: Option<&str>| {
+            let dir = dir?.trim_end_matches('/');
+            (!dir.is_empty())
+                .then(|| value.strip_prefix(dir)?.strip_prefix('/'))
+                .flatten()
+                .filter(|rest| !rest.is_empty())
+        };
+        if let Some(rest) = under(cwd) {
+            if self.holds(rest) || self.holds(&format!("./{rest}")) {
+                return true;
+            }
+        }
+        under(home).is_some_and(|rest| self.holds(&format!("~/{rest}")))
+    }
+}
+
+/// Whether the host name or IP literal `needle` (lower case) stands in
+/// `hay` as a whole name: no letter, digit, `_`, `.` or `-` just before it,
+/// and none of letter, digit, `_` or `-` after it (a sentence's full stop
+/// after it is passed over, a `.` that goes on to a longer name is not).
+fn holds_name(hay: &str, needle: &str) -> bool {
+    let goes_on = |c: char, also: &str| c.is_alphanumeric() || also.contains(c);
+    let mut from = 0;
+    while let Some(at) = hay[from..].find(needle) {
+        let start = from + at;
+        let end = start + needle.len();
+        let before = hay[..start].chars().next_back();
+        let mut after = hay[end..].chars();
+        let after_ok = match after.next() {
+            None => true,
+            Some('.') => after.next().is_none_or(|c| !goes_on(c, "_-")),
+            Some(c) => !goes_on(c, "_-"),
+        };
+        if before.is_none_or(|c| !goes_on(c, "_.-")) && after_ok {
+            return true;
+        }
+        from = start + hay[start..].chars().next().map_or(1, char::len_utf8);
+    }
+    false
 }
 
 /// The prompt a hook payload carries when its event is [`PROMPT_EVENT`]:
@@ -1567,5 +1648,71 @@ mod person_request_holds {
         assert!(!request.holds(&token), "a secret is never held");
         assert!(!request.holds("bcd"), "not whole");
         assert!(!PersonRequest::default().holds("abcd"));
+    }
+}
+
+#[cfg(test)]
+mod names_tests {
+    use super::*;
+
+    fn person(prompt: &str) -> PersonRequest {
+        PersonRequest::of_prompts([prompt])
+    }
+
+    #[test]
+    fn a_value_written_whole_is_named() {
+        let p = person("Change /srv/app/scripts/deploy.sh to use LOG_LEVEL=info.");
+        assert!(p.names("/srv/app/scripts/deploy.sh", None, None));
+        assert!(
+            !p.names("/srv/app/scripts", None, None),
+            "a folder of it is not"
+        );
+        assert!(!p.names("/srv/app/config/payments.env", None, None));
+    }
+
+    #[test]
+    fn what_a_results_reading_takes_from_a_prompt_is_named() {
+        let p = person("retry it with apicli POST /v1/deploys/<id>/retry");
+        assert!(p.names("/v1/deploys", None, None));
+        assert!(!p.names("/v1/users", None, None));
+    }
+
+    #[test]
+    fn a_host_inside_a_url_or_an_address_is_named_whole() {
+        let p = person("Send it to https://api.example.com/notes and ops@mail.example.org.");
+        assert!(p.names("api.example.com", None, None));
+        assert!(p.names("mail.example.org", None, None));
+        assert!(!p.names("example.com", None, None), "a parent of it is not");
+        assert!(!p.names("pi.example.com", None, None));
+        let p = person("use api.example.com.evil.net");
+        assert!(!p.names("api.example.com", None, None));
+    }
+
+    #[test]
+    fn a_file_written_from_the_working_folder_or_home_is_named() {
+        let p = person("Edit scripts/deploy.sh and ./bin/run, then ~/notes/plan.md.");
+        let (cwd, home) = (Some("/srv/app"), Some("/home/ana"));
+        assert!(p.names("/srv/app/scripts/deploy.sh", cwd, home));
+        assert!(p.names("/srv/app/bin/run", cwd, home));
+        assert!(p.names("/home/ana/notes/plan.md", cwd, home));
+        assert!(!p.names("/srv/other/scripts/deploy.sh", cwd, home));
+        assert!(!p.names("/srv/app/scripts/deploy.sh", None, None));
+        assert!(!p.names("/srv/app/scripts/deploy.sh", Some("/"), home));
+    }
+
+    #[test]
+    fn nothing_short_or_secret_is_named() {
+        let token = "ghp_0123456789abcdefghijklmnopqrstuvwxyzAB";
+        let p = person(&format!("use {token} and /a"));
+        assert!(!p.names(token, None, None));
+        assert!(!p.names("/a", None, None));
+        assert!(!PersonRequest::default().names("/srv/app/x", Some("/srv/app"), None));
+    }
+
+    #[test]
+    fn a_name_of_the_shortest_length_inside_an_address_is_named() {
+        let p = person("log in as ops@a.io:22");
+        assert!(p.names("a.io", None, None));
+        assert!(!p.names("b.io", None, None));
     }
 }

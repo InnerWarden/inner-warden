@@ -1952,13 +1952,13 @@ impl Line<'_> {
 
 /// A file of a repository that could not be read as a small regular file.
 #[derive(Clone)]
-struct Unread;
+pub(super) struct Unread;
 
 /// The text of `path` when it is a regular file, not a link, of at most
 /// [`READ_BYTES`]; `Ok(None)` when it is not there. Opened without
 /// following a link and without waiting (a FIFO, a device), then checked
 /// on the open file.
-fn read_small(path: &Path) -> Result<Option<String>, Unread> {
+pub(super) fn read_small(path: &Path) -> Result<Option<String>, Unread> {
     use std::io::Read;
     let missing = |error: &std::io::Error| {
         matches!(

@@ -99,6 +99,8 @@ pub mod session_hosts;
 // line, so the hook judges them as it judges the patch tool's.
 pub mod shell_patch;
 pub mod threats;
+// The TLS crypto provider every HTTP client in this workspace is built with.
+pub mod tls;
 // What the person asked for, kept per agent session by the prompt hook, and
 // read by the MCP proxy to tell a value the person typed from one the model
 // wrote.

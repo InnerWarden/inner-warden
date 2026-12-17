@@ -30,8 +30,21 @@
 //!
 //! The secret values are synthetic and are assembled from pieces at runtime,
 //! so no provider-shaped literal lives in the source.
+//!
+//! # A binary of its own
+//!
+//! In `guard` the proxy leaves in place a secret a prompt of the person asks
+//! to see, read from the prompt record under `$HOME` of the session its
+//! environment names (`CLAUDE_CODE_SESSION_ID`). Run from inside an agent's
+//! session, this binary inherits both, and the person's own prompts there
+//! ("the API key", "the session token") left the secrets they name in
+//! place: the masking proved here failed on such a host and passed with an
+//! empty home. So every proxy here runs with a home of its own that holds
+//! no record and no session named ([`isolated`]), set once before the first
+//! one; this file sets the process's environment, so it is not a module of
+//! the shared `mcp` binary.
 
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Once};
 
 use innerwarden_agent_guard::mcp_proxy::enforce::ProxyMode;
 use innerwarden_agent_guard::mcp_proxy::transport::{run_proxy_with_io, ProxyConfig};
@@ -96,9 +109,27 @@ impl Run {
     }
 }
 
+/// The home every proxy of this binary reads: empty, kept for the run.
+static HOME: std::sync::OnceLock<tempfile::TempDir> = std::sync::OnceLock::new();
+
+/// Give the process a home with no prompt record and name no session, once,
+/// before any proxy reads either: what a prompt of the person asks to see
+/// is proved where it is decided (`content::keep_asked`), never by what the
+/// host this runs on happens to hold.
+fn isolated() {
+    static ONCE: Once = Once::new();
+    ONCE.call_once(|| {
+        let home = HOME.get_or_init(|| tempfile::TempDir::new().expect("an empty home"));
+        std::env::set_var("HOME", home.path());
+        std::env::remove_var("XDG_CONFIG_HOME");
+        std::env::remove_var(innerwarden_agent_guard::user_prompt::CLAUDE_CODE_SESSION_ENV);
+    });
+}
+
 /// Drive the proxy, with the rules `innerwarden proxy` loads, in front of the
 /// scripted server.
 fn run(table: &Value, requests: &[Value], mode: ProxyMode) -> Run {
+    isolated();
     let input = requests
         .iter()
         .map(Value::to_string)

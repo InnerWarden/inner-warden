@@ -127,6 +127,18 @@ const INVENTORY: &[NewCheck] = &[
         detail: "in a line handed to a shell to run",
         line: "eval 'cat ~/.aws/credentials'",
     },
+    NewCheck {
+        name: "a git setting git runs later as a program",
+        signal: "git_config_runs_program",
+        detail: "core.fsmonitor",
+        line: "git config core.fsmonitor .git/fsm.sh",
+    },
+    NewCheck {
+        name: "a clean that removes what git ignores",
+        signal: "git_clean_ignored",
+        detail: "`-x` or `-X`",
+        line: "git clean -fdx",
+    },
 ];
 
 /// The signal names of 1.6.18 (`mcp::SIGNAL_NAMES` at `guard-v1.6.18`).

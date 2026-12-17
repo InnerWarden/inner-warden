@@ -28,12 +28,16 @@ const MANIFEST: &str = include_str!("../assets/openclaw-guard/openclaw.plugin.js
 const PACKAGE: &str = include_str!("../assets/openclaw-guard/package.json");
 
 /// The plugin's files, its entry first. `earlier`: what 1.6.15 to 1.6.18
-/// shipped (monitor and enforce only), so an upgrade replaces it.
+/// shipped (monitor and enforce only), and the entry 1.6.19 shipped
+/// (without the agent's id), so an upgrade replaces it.
 pub(crate) const FILES: [ShippedFile; 3] = [
     ShippedFile {
         name: "index.js",
         body: ENTRY,
-        earlier: &["9921d7a1583b21c54fa9f87e3418addd856cf2526a68b567fd5c11075203272a"],
+        earlier: &[
+            "9921d7a1583b21c54fa9f87e3418addd856cf2526a68b567fd5c11075203272a",
+            "892942b314e32c6b9be525aed9d51d14cec01ab7335a9c115d6f92149f2ceef3",
+        ],
     },
     ShippedFile {
         name: "openclaw.plugin.json",
@@ -79,6 +83,7 @@ pub fn cmd(rest: &[String]) -> std::process::ExitCode {
         Some("screen") => cmd_screen(&rest[1..]),
         Some("resolved") => cmd_resolved(&rest[1..]),
         Some("ran") => cmd_ran(),
+        Some("observed") => cmd_observed(),
         None | Some("status") => cmd_status(),
         Some("help") => {
             println!("{}", help_text());
@@ -112,7 +117,7 @@ pub(crate) fn help_text() -> String {
          {prog} openclaw [status]      is the plugin installed, in which mode, and\n  \
          \x20                             what InnerWarden's host install says about this host\n\
          \n\
-         The plugin itself runs `{prog} openclaw screen|resolved|ran`; they read\n\
+         The plugin itself runs `{prog} openclaw screen|resolved|ran|observed`; they read\n\
          one call as JSON on stdin and are not meant to be typed.",
         reason = guard::MODEL_REASON,
     )
@@ -212,14 +217,24 @@ fn cmd_screen(rest: &[String]) -> std::process::ExitCode {
     let buf = guard::hook_payload(&call, &screen);
     let rest = agent_args();
     match &screen {
-        Screen::Nothing => answer_line(&guard::answer(Decision::Allow, None, None)),
+        Screen::Nothing => allowed(
+            &call,
+            "allow",
+            monitor,
+            guard::answer(Decision::Allow, None, None),
+        ),
         Screen::Unreadable(_) => answer_line(&json!({
             "decision": (if monitor { "allow" } else { "deny" }),
             "unreadable": true,
         })),
         Screen::Files { tool, paths } => {
             match crate::screen_file_writes(&buf, &rest, monitor, false, tool, paths) {
-                crate::FileScreen::Pass => answer_line(&guard::answer(Decision::Allow, None, None)),
+                crate::FileScreen::Pass => allowed(
+                    &call,
+                    "allow",
+                    monitor,
+                    guard::answer(Decision::Allow, None, None),
+                ),
                 crate::FileScreen::Refused { .. } => {
                     answer_line(&guard::answer(Decision::Deny, None, None))
                 }
@@ -243,7 +258,7 @@ fn screen_command(
     mode: Mode,
 ) -> std::process::ExitCode {
     if matches!(mode, Mode::Default | Mode::Strict) {
-        return screen_command_unattended(buf, rest, mode);
+        return screen_command_unattended(call, buf, rest, mode);
     }
     let monitor = mode == Mode::Monitor;
     let pro_installed = crate::upsell_io::active_defence_installed();
@@ -259,7 +274,12 @@ fn screen_command(
     };
     let screened = match crate::screen_shell(buf, rest, &options) {
         crate::ShellScreen::Nothing => {
-            return answer_line(&guard::answer(Decision::Allow, None, None))
+            return allowed(
+                call,
+                "allow",
+                monitor,
+                guard::answer(Decision::Allow, None, None),
+            )
         }
         crate::ShellScreen::Unreadable(_) | crate::ShellScreen::ProfilesInvalid(_) => {
             return answer_line(&json!({
@@ -295,7 +315,13 @@ fn screen_command(
             screened.layer.clone(),
             false,
         );
-        return answer_line(&with_host(guard::answer(decision, None, None)));
+        let answer = with_host(guard::answer(decision, None, None));
+        // A call the rules let run is asked about; one they refuse (a
+        // `would_block` in monitor) never is.
+        if decision == Decision::Allow {
+            return allowed(call, "allow", monitor, answer);
+        }
+        return answer_line(&answer);
     }
     // Enforce, review: the person is asked; recorded once they answer.
     let pro = pro_installed.then(pro_status).flatten();
@@ -328,7 +354,12 @@ fn screen_command(
 /// wires, which refuses every review), and is recorded as that hook records
 /// it: a refusal the posture lets run is a `would_block`. Nobody is asked,
 /// so no card: an agent nobody watches never waits for a person.
-fn screen_command_unattended(buf: &str, rest: &[String], mode: Mode) -> std::process::ExitCode {
+fn screen_command_unattended(
+    call: &ToolCall,
+    buf: &str,
+    rest: &[String],
+    mode: Mode,
+) -> std::process::ExitCode {
     use innerwarden_agent_guard::posture::Posture;
     let strict = mode == Mode::Strict;
     let pro_installed = crate::upsell_io::active_defence_installed();
@@ -347,7 +378,12 @@ fn screen_command_unattended(buf: &str, rest: &[String], mode: Mode) -> std::pro
     };
     let screened = match crate::screen_shell(buf, rest, &options) {
         crate::ShellScreen::Nothing => {
-            return answer_line(&guard::answer(Decision::Allow, None, None))
+            return allowed(
+                call,
+                "allow",
+                false,
+                guard::answer(Decision::Allow, None, None),
+            )
         }
         crate::ShellScreen::Unreadable(_) | crate::ShellScreen::ProfilesInvalid(_) => {
             return answer_line(&json!({ "decision": "deny", "unreadable": true }))
@@ -371,7 +407,48 @@ fn screen_command_unattended(buf: &str, rest: &[String], mode: Mode) -> std::pro
     if let Some(host) = screened.verdict.get("host_recommendation") {
         answer["host"] = host.clone();
     }
-    answer_line(&answer)
+    if refused {
+        return answer_line(&answer);
+    }
+    let rules = if screened.warned { "warn" } else { "allow" };
+    allowed(call, rules, false, answer)
+}
+
+/// The answer to a call the rules let run (`rules`: `"allow"`, or `"warn"`
+/// for one the default posture runs with a warning), once InnerWarden Pro's
+/// second check is heard: `answer` as it was, but for a refusal of the
+/// second check outside monitor, which is a `deny`. The model hears only
+/// [`guard::MODEL_REASON`] about it, as about any refusal of the guard; the
+/// second check's reason is in the record. In monitor nothing is refused:
+/// the refusal is recorded as one that would have been made. No marker, no
+/// host install, no answer in time, or any answer but a refusal: `answer`.
+fn allowed(call: &ToolCall, rules: &str, monitor: bool, answer: Value) -> std::process::ExitCode {
+    let state_dir = crate::second_floor_io::openclaw_state_dir();
+    let request = guard::second_floor_request(call, rules, state_dir.as_deref());
+    let Some(refusal) = crate::second_floor_io::ask_openclaw(&request) else {
+        return answer_line(&answer);
+    };
+    let buf = json!({
+        "session_id": call.session,
+        "tool_name": call.tool,
+        "tool_use_id": call.tool_call_id,
+    })
+    .to_string();
+    crate::second_floor_io::record(&buf, Some(AGENT), &refusal, monitor);
+    if monitor {
+        eprintln!(
+            "{}",
+            crate::second_floor_io::monitor_line(&call.tool, &refusal)
+        );
+        return answer_line(&answer);
+    }
+    eprintln!(
+        "{}",
+        crate::second_floor_io::refusal_line(&call.tool, &refusal)
+    );
+    let mut refused = guard::answer(Decision::Deny, None, None);
+    refused["second_floor"] = json!(true);
+    answer_line(&refused)
 }
 
 // ── resolved ─────────────────────────────────────────────────────────────────
@@ -488,6 +565,27 @@ fn cmd_ran() -> std::process::ExitCode {
                 "program": refusal.program,
             }),
         );
+    }
+    std::process::ExitCode::SUCCESS
+}
+
+// ── observed ─────────────────────────────────────────────────────────────────
+
+/// `innerwarden openclaw observed`: a call ran (the plugin's
+/// `after_tool_call`, only while InnerWarden Pro's second check is on).
+/// Pro is told which session and which call, never what it returned, so
+/// its local judge reads the result before the next call. Nothing waits on
+/// it and every failure is nothing ([`crate::second_floor_io::observe`]).
+fn cmd_observed() -> std::process::ExitCode {
+    let Some(text) = read_stdin().text("observed") else {
+        return std::process::ExitCode::SUCCESS;
+    };
+    let Ok(call) = serde_json::from_str::<ToolCall>(&text) else {
+        return std::process::ExitCode::SUCCESS;
+    };
+    let state_dir = crate::second_floor_io::openclaw_state_dir();
+    if let Some(body) = guard::observed_notice(&call, state_dir.as_deref()) {
+        crate::second_floor_io::observe_openclaw(&body);
     }
     std::process::ExitCode::SUCCESS
 }

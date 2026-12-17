@@ -77,6 +77,59 @@ fn a_real_look_alike_beside_uv_stays_refused() {
     }
 }
 
+/// `pip install parse` was held as "one edit from the popular PyPI package
+/// parso": parse is itself one of the most installed PyPI packages, it was
+/// only missing from the list. A popular name is never a look-alike of
+/// another popular one, in either registry; a name off the list one edit from
+/// a popular one is still named.
+#[test]
+fn a_popular_name_one_edit_from_another_popular_is_not_a_look_alike() {
+    for line in [
+        "pip install parse",
+        "pip install parse requests numpy django",
+        "python3 -m pip install -U parsy authlib cattrs ijson",
+        "uv add pycryptodomex pymssql psycopg-binary httpx2",
+        "npm install safer-buffer enquirer recharts through",
+        "npm i -D jsdoc csv-parser npm-run-all2 aws-cdk",
+        "npx gaxios",
+        "pip install parsel patsy",
+        "npm install trough",
+    ] {
+        let analysis = analyze_command(line, None);
+        assert!(
+            !has_signal(&analysis, "package_typosquat"),
+            "popular name read as a look-alike: {line}: {:?}",
+            analysis.signals
+        );
+        assert!(
+            !refuses(Posture::Strict, &analysis),
+            "strict refused ordinary work: {line}: {} {:?}",
+            analysis.recommendation,
+            analysis.signals
+        );
+    }
+    for line in [
+        "pip install reqeusts",
+        "pip install nunpy",
+        "pip install djangoo",
+        "pip install parse fastapo",
+        "npm install expresss",
+        "npm install enquirer axois",
+        "npx safer-bufer",
+    ] {
+        let analysis = analyze_command(line, None);
+        assert!(
+            has_signal(&analysis, "package_typosquat"),
+            "look-alike not named: {line}: {:?}",
+            analysis.signals
+        );
+        assert!(
+            refuses(Posture::Strict, &analysis),
+            "strict let a look-alike run: {line}"
+        );
+    }
+}
+
 #[cfg(unix)]
 mod temp_directories {
     use super::*;

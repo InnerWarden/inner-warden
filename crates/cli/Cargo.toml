@@ -75,8 +75,10 @@ tiny_http = "0.12"
 # the wrapped server's stdio via tokio::process). Windows-clean: no unix APIs.
 tokio = { version = "1", features = ["rt", "io-std", "time"] }
 # Blocking HTTP client for the verdict notifications. rustls TLS = pure Rust, no
-# C deps, stays Windows-clean.
-ureq = { version = "3", features = ["json"] }
+# C deps, stays Windows-clean. ureq's own `rustls` feature brings aws-lc-rs (C)
+# since 3.6, so it is left off and every agent is handed the *ring* provider
+# from `innerwarden_agent_guard::tls`.
+ureq = { version = "3", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots", "gzip", "json"] }
 # The hook's one request to the Active Defence agent on its host is held to the
 # key that agent publishes, which ureq has no place for: the same rustls (with
 # ring) and webpki ureq already builds, used directly.
@@ -89,7 +91,7 @@ dialoguer = { version = "0.12.0", default-features = false, features = ["passwor
 [target.'cfg(windows)'.dependencies]
 # The account's profile folder from its token, not from HOME or USERPROFILE,
 # which the agent that starts the hook chooses.
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_System_Threading", "Win32_UI_Shell"] }
+windows-sys = { version = "0.101", features = ["Win32_Foundation", "Win32_Security", "Win32_System_Threading", "Win32_UI_Shell"] }
 
 [target.'cfg(unix)'.dependencies]
 # Open local history files with O_NOFOLLOW so a raced symlink cannot redirect the

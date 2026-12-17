@@ -61,6 +61,7 @@ mod record_health;
 mod record_pending;
 mod release_verify;
 mod safer_alternative;
+mod second_floor_io;
 mod second_opinion;
 mod second_opinion_io;
 mod serve_owner;
@@ -405,6 +406,26 @@ fn status_io_cmd_rest(
                 .collect()
         })
         .unwrap_or_default();
+    // Claude Code's wiring as Pro's second check needs it, said only while
+    // that check is on: a hook from before hooks named their agent never
+    // asks it, and with no hook on its MCP tools no MCP call reaches it.
+    let claude_settings = (wired_agents.iter().any(|agent| agent == "claude-code")
+        && second_floor_io::is_on())
+    .then_some(home.as_deref())
+    .flatten()
+    .and_then(|home| std::fs::read(home.join(".claude/settings.json")).ok())
+    .and_then(|body| serde_json::from_slice::<serde_json::Value>(&body).ok());
+    let second_floor_unnamed = claude_settings
+        .as_ref()
+        .filter(|settings| innerwarden_agent_guard::hook::hook_names_no_agent(settings))
+        .map(|settings| {
+            let flag =
+                innerwarden_agent_guard::hook::unnamed_hook_reconnect_flag(settings).unwrap_or("");
+            format!("innerwarden agents connect claude-code{flag}")
+        });
+    let second_floor_mcp_unhooked = claude_settings
+        .as_ref()
+        .is_some_and(|settings| !innerwarden_agent_guard::hook::iwguard_on_mcp_tools(settings));
     let facts = status::Facts {
         posture: home
             .as_deref()
@@ -417,6 +438,8 @@ fn status_io_cmd_rest(
         unread_hook_lines,
         tool_classes,
         hook_timeouts,
+        second_floor_unnamed,
+        second_floor_mcp_unhooked,
         any_agent_seen,
         decisions_recorded,
         newest_decision_age_secs,
@@ -1403,6 +1426,11 @@ pub(crate) struct TooLongCall {
     /// head: the call's own text, which its result past the cap may give
     /// back (a large file written whole comes back whole).
     pub(crate) strings: Vec<String>,
+    /// The session's transcript (`transcript_path`), when it is in the
+    /// head: what the second check reads.
+    pub(crate) transcript: Option<String>,
+    /// The call's id (`tool_use_id`), when it is in the head.
+    pub(crate) tool_use_id: Option<String>,
 }
 
 impl TooLongCall {
@@ -1417,6 +1445,8 @@ impl TooLongCall {
                 ("tool_name" | "toolName", json_head::Value::Str(s)) => call.tool = Some(s),
                 ("session_id" | "sessionId", json_head::Value::Str(s)) => call.session = Some(s),
                 ("cwd", json_head::Value::Str(s)) => call.cwd = Some(s),
+                ("transcript_path", json_head::Value::Str(s)) => call.transcript = Some(s),
+                ("tool_use_id", json_head::Value::Str(s)) => call.tool_use_id = Some(s),
                 ("tool_input" | "toolInput", json_head::Value::Object) => {
                     let mut paths = Vec::new();
                     let mut strings = Vec::new();
@@ -1769,6 +1799,19 @@ fn large_file_write(
     record_shell(
         &buf, rest, &command, &verdict, monitor, refused, None, false,
     );
+    // The content was not read, so the host's second check is asked with
+    // what the head holds, the request marked cut: making a write big
+    // never skips it. A refusal of the rules (`--block-review`) is never
+    // asked.
+    if !refused {
+        if let Some(exit) = second_floor_refuses_cut(
+            &large_write_request(call, tool, written, &path),
+            rest,
+            monitor,
+        ) {
+            return Some(exit);
+        }
+    }
     if monitor {
         eprintln!(
             "InnerWarden hook: {explanation}; it was NOT screened (monitor mode never blocks)."
@@ -2005,6 +2048,139 @@ fn with_unseen_hosts(
             (line, raised.unwrap_or(verdict))
         })
         .collect()
+}
+
+/// A line refused only because a `git clean` on it removes what git
+/// ignores (`git_clean_ignored`) is judged again without that check when
+/// a prompt of the session asked for it (`threats::person_asked_to_clean_ignored`):
+/// a `git clean -x` the person wrote, or words that ask to remove the
+/// ignored files. It is then judged as it was before the check. The record
+/// is the prompt hook's, read once and only for such a line; an agent on
+/// the same account can write one, which takes the line back to that
+/// earlier verdict and no further.
+fn with_clean_the_person_asked(
+    buf: &str,
+    judged: Vec<(String, serde_json::Value)>,
+    context: Option<&innerwarden_agent_guard::mcp::WorkingContext>,
+) -> Vec<(String, serde_json::Value)> {
+    use innerwarden_agent_guard::threats;
+    use innerwarden_agent_guard::user_prompt::{default_dir, PersonRequest};
+    let cleans = |verdict: &serde_json::Value| {
+        verdict
+            .get("signals")
+            .and_then(serde_json::Value::as_array)
+            .is_some_and(|signals| {
+                signals.iter().any(|s| {
+                    s.get("signal").and_then(serde_json::Value::as_str) == Some("git_clean_ignored")
+                })
+            })
+    };
+    if !judged.iter().any(|(_, verdict)| cleans(verdict)) {
+        return judged;
+    }
+    let asked = hook_session(buf).is_some_and(|session| {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX));
+        default_dir()
+            .and_then(|dir| PersonRequest::load_in(&dir, Some(&session), now))
+            .is_some_and(|person| threats::person_asked_to_clean_ignored(&person))
+    });
+    if !asked {
+        return judged;
+    }
+    judged
+        .into_iter()
+        .map(|(line, verdict)| {
+            if !cleans(&verdict) {
+                return (line, verdict);
+            }
+            threats::judged_as_the_person_asked(|| hook_verdict_for(&line, context))
+                .unwrap_or((line, verdict))
+        })
+        .collect()
+}
+
+/// Whether the person named a value a tool result carried, in a prompt of
+/// `session` the prompt hook kept (`user_prompt::PersonRequest::names`),
+/// for the taint of a line: such a value is the person's when a result
+/// repeats it (the file the request names, which the change note names
+/// again), as the MCP proxy reads it.
+///
+/// The record is read once, on the first value asked. What a "yes" may do
+/// is [`person_named_lifts`]'s.
+fn person_named(buf: &str, session: Option<&str>) -> impl Fn(&str) -> bool {
+    use innerwarden_agent_guard::user_prompt::{default_dir, PersonRequest};
+    let session = session.map(str::to_string);
+    let cwd = hook_cwd(buf);
+    let home = hook::home_dir()
+        .ok()
+        .map(|home| home.to_string_lossy().into_owned());
+    let person: std::cell::OnceCell<Option<PersonRequest>> = std::cell::OnceCell::new();
+    move |value: &str| {
+        let Some(session) = session.as_deref() else {
+            return false;
+        };
+        person
+            .get_or_init(|| {
+                let now = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX));
+                PersonRequest::load_in(&default_dir()?, Some(session), now)
+            })
+            .as_ref()
+            .is_some_and(|person| person.names(value, cwd.as_deref(), home.as_deref()))
+    }
+}
+
+/// Whether a value the person named takes the warning off a line
+/// ([`person_named`]): only in the default posture, which runs a taint's
+/// review with a warning. An agent on the same account can write a record
+/// of its own, and a forged one there takes back a warning, never a
+/// refusal: what refuses or grants reads the taint the record does not
+/// lift ([`deciding_taint`]). In the strict posture and on a
+/// `--block-review` line the record only decides which value the line is
+/// traced to: the first one the person did not name, so the warning names
+/// what a result put in.
+fn person_named_lifts(
+    posture: innerwarden_agent_guard::posture::Posture,
+    block_review: bool,
+) -> bool {
+    posture == innerwarden_agent_guard::posture::Posture::Default && !block_review
+}
+
+/// PURE. The taint a line is decided with, from what the session record
+/// says of it (`taint`): the value the verdict's warning names
+/// ([`apply_taint`]), and whether the line is held as one that carries a
+/// value from a tool result where an allowance or a grant is decided: an
+/// agent profile's or an instance's allowance, and the host's grant to
+/// start a program (`HookFacts::tainted`).
+///
+/// The second is always the taint no record of the person's lifts
+/// ([`session_store::LineTaint::held`]): an agent can write that record
+/// itself, so it may take a warning back, never a refusal. Where profiles
+/// are in force the warning is the held one too: they are the operator's
+/// rules, held as the strict posture holds a call, where the record never
+/// takes a hold back (a `block-review` profile refuses the review).
+///
+/// A line that only reads (`tail notes/T-107.md`) sends nothing, writes
+/// nothing and runs nothing: where its values came from is no step of the
+/// two-step attack, as for a read tool. It carries neither.
+fn deciding_taint(
+    taint: session_store::LineTaint,
+    profiles_in_force: bool,
+    only_reads: bool,
+) -> (Option<(String, String)>, bool) {
+    if only_reads {
+        return (None, false);
+    }
+    let held = taint.held.is_some();
+    let warn = if profiles_in_force {
+        taint.held
+    } else {
+        taint.warn
+    };
+    (warn, held)
 }
 
 fn hook_session(payload: &str) -> Option<String> {
@@ -2843,6 +3019,14 @@ fn cmd_hook_screen(rest: &[String]) -> std::process::ExitCode {
     // environment: a payload alone, whatever it carries, is never a demo call.
     let demo_nonce = std::env::var(demo::DEMO_NONCE_ENV).ok();
     let demo = demo::is_demo_payload(&buf, demo_nonce.as_deref());
+    // The line of Codex, Gemini or Hermes after a tool ran: the call already
+    // ran, so nothing is screened or recorded here. Pro's second check is
+    // told (never waited for) and the hook ends with 0, silent.
+    if second_floor_io::only_observed(&buf, agent_flag(rest).as_deref()) {
+        hook_net::already_ran(false);
+        second_floor_io::observe(&buf, agent_flag(rest).as_deref());
+        return std::process::ExitCode::SUCCESS;
+    }
     // PostToolUse: the tool already ran, so there is nothing to permit or
     // refuse. Record what its result carried and exit 0. Doing this BEFORE the
     // command extraction matters: a PostToolUse payload also carries the
@@ -2867,6 +3051,9 @@ fn cmd_hook_screen(rest: &[String]) -> std::process::ExitCode {
             &call,
             &result,
         );
+        // Pro's second check reads the result before the next call: told,
+        // never waited for (`second_floor_io::observe`).
+        second_floor_io::observe(&buf, agent_flag(rest).as_deref());
         return std::process::ExitCode::SUCCESS;
     }
 
@@ -2902,7 +3089,12 @@ fn cmd_hook_screen(rest: &[String]) -> std::process::ExitCode {
         posture: hook_posture(monitor, block_review),
     };
     let screened = match screen_shell(&buf, rest, &options) {
-        ShellScreen::Nothing => return std::process::ExitCode::SUCCESS,
+        // A tool with no command the rules read: Pro's second check may
+        // still refuse it.
+        ShellScreen::Nothing => {
+            return second_floor_refuses(&buf, rest, monitor, demo, "allow")
+                .unwrap_or(std::process::ExitCode::SUCCESS)
+        }
         ShellScreen::Unreadable(why) => return hook_unreadable(&buf, rest, why, monitor),
         ShellScreen::ProfilesInvalid(why) => return hook_profiles_invalid(&why),
         ShellScreen::Screened(screened) => screened,
@@ -2971,7 +3163,12 @@ fn cmd_hook_screen(rest: &[String]) -> std::process::ExitCode {
         // A refusal the default posture does not hold, or a review outside
         // the high-certainty class in either posture, runs. It is in the
         // record, and the agent shows the person one line. No ask and no
-        // exit 2: an agent never waits for a person.
+        // exit 2: an agent never waits for a person. Pro's second check is
+        // asked first, after the posture: a refusal of its own is not one
+        // the posture lowers.
+        if let Some(exit) = second_floor_refuses(&buf, rest, monitor, demo, "warn") {
+            return exit;
+        }
         let line = innerwarden_agent_guard::posture::warning_line_for(&verdict);
         if warn_agent(agent_flag(rest).as_deref(), &line) {
             HOOK_ANSWERED.store(true, std::sync::atomic::Ordering::SeqCst);
@@ -2991,9 +3188,99 @@ fn cmd_hook_screen(rest: &[String]) -> std::process::ExitCode {
         eprintln!("{}", review_refusal_line(expl));
         eprintln!("{}", hook_block_remedy(&verdict));
         std::process::ExitCode::from(2)
-    } else {
+    } else if monitor && would_block_under_policy {
+        // Monitor runs what the rules refuse: never asked about, as in
+        // enforce.
         std::process::ExitCode::SUCCESS
+    } else {
+        second_floor_refuses(&buf, rest, monitor, demo, "allow")
+            .unwrap_or(std::process::ExitCode::SUCCESS)
     }
+}
+
+/// Pro's second check of a call the rules let run (`rules`: `"allow"`, or
+/// `"warn"` for one that runs with a warning): `Some(2)` when it refuses it,
+/// with its reason on stderr for the agent. In monitor a refusal is said and
+/// recorded, and the call runs. A `demo` call is not asked. Every other end
+/// is `None`: the hook answers as it would have
+/// ([`second_floor_io`]).
+fn second_floor_refuses(
+    buf: &str,
+    rest: &[String],
+    monitor: bool,
+    demo: bool,
+    rules: &str,
+) -> Option<std::process::ExitCode> {
+    if demo {
+        return None;
+    }
+    let refusal = second_floor_io::ask(buf, agent_flag(rest).as_deref(), rules)?;
+    let tool = serde_json::from_str::<serde_json::Value>(buf)
+        .ok()
+        .and_then(|p| {
+            p.get("tool_name")
+                .and_then(|t| t.as_str())
+                .map(str::to_string)
+        })
+        .unwrap_or_else(|| "tool".to_string());
+    second_floor_io::record(buf, agent_flag(rest).as_deref(), &refusal, monitor);
+    if monitor {
+        eprintln!("{}", second_floor_io::monitor_line(&tool, &refusal));
+        return None;
+    }
+    let line = second_floor_io::refusal_line(&tool, &refusal);
+    eprintln!("{line}");
+    note_refusal(line);
+    Some(std::process::ExitCode::from(2))
+}
+
+/// [`second_floor_refuses`] for a call the hook could not read whole: the
+/// request says `truncated` ([`second_floor_io::ask_cut`]).
+fn second_floor_refuses_cut(
+    buf: &str,
+    rest: &[String],
+    monitor: bool,
+) -> Option<std::process::ExitCode> {
+    let refusal = second_floor_io::ask_cut(buf, agent_flag(rest).as_deref(), "warn")?;
+    let tool = serde_json::from_str::<serde_json::Value>(buf)
+        .ok()
+        .and_then(|p| {
+            p.get("tool_name")
+                .and_then(|t| t.as_str())
+                .map(str::to_string)
+        })
+        .unwrap_or_else(|| "tool".to_string());
+    second_floor_io::record(buf, agent_flag(rest).as_deref(), &refusal, monitor);
+    if monitor {
+        eprintln!("{}", second_floor_io::monitor_line(&tool, &refusal));
+        return None;
+    }
+    let line = second_floor_io::refusal_line(&tool, &refusal);
+    eprintln!("{line}");
+    note_refusal(line);
+    Some(std::process::ExitCode::from(2))
+}
+
+/// PURE. The hook input of a file write past the cap, from its head: the
+/// path it writes, the session, the transcript and the call's id when the
+/// head has them; the content is not there.
+fn large_write_request(call: &TooLongCall, tool: &str, written: &str, path: &str) -> String {
+    let mut payload = serde_json::json!({
+        "hook_event_name": "PreToolUse",
+        "tool_name": tool,
+        "tool_input": { written: path },
+    });
+    for (key, value) in [
+        ("session_id", &call.session),
+        ("cwd", &call.cwd),
+        ("transcript_path", &call.transcript),
+        ("tool_use_id", &call.tool_use_id),
+    ] {
+        if let Some(value) = value {
+            payload[key] = value.clone().into();
+        }
+    }
+    payload.to_string()
 }
 
 /// PURE. Whether an enforcing line lets a screened call run with a
@@ -3230,6 +3517,7 @@ pub(crate) fn screen_shell(
         .filter_map(|line| hook_verdict_for(line, context.as_ref()))
         .chain(script)
         .collect();
+    let judged = with_clean_the_person_asked(buf, judged, context.as_ref());
     // A line that downloads from a host neither the person nor a tool result
     // named this session: read from the session's record, only where the
     // agent hands one this reader knows, and only once a line downloads.
@@ -3260,10 +3548,18 @@ pub(crate) fn screen_shell(
     // came from is no step of the two-step attack, and an agent opens files
     // by the dozen, so its calls would be a burst on their own.
     let (behaviour, taints) = if file_read || demo {
-        (None, vec![None; judged.len()])
+        (
+            None,
+            vec![session_store::LineTaint::default(); judged.len()],
+        )
     } else {
         let commands: Vec<&str> = judged.iter().map(|(command, _)| command.as_str()).collect();
-        session_store::record_call_and_taint(window_key.as_deref(), &commands)
+        let named = person_named(buf, source_session.as_deref());
+        let named = session_store::PersonNamed {
+            named: &named,
+            lifts: person_named_lifts(posture, block_review),
+        };
+        session_store::record_call_and_taint(window_key.as_deref(), &commands, &named)
     };
     hook_net::mark("session");
 
@@ -3300,18 +3596,16 @@ pub(crate) fn screen_shell(
         second_opinions(&judged, &suppressed, second_opinion_io::consider_all)
     };
     let mut strictest: Option<ShellScreened> = None;
-    for ((((command, rules), tainted), suppressed), opinion) in
+    let profiles_in_force = matches!(profiles_state, agent_profiles::ProfilesState::On(_));
+    for ((((command, rules), taint), suppressed), opinion) in
         judged.into_iter().zip(taints).zip(suppressed).zip(opinions)
     {
         let person_allowed = suppressed.is_some();
         let verdict = suppressed.or(opinion).unwrap_or(rules);
         let verdict = apply_behaviour(verdict, behaviour.as_ref());
-        // A line that only reads (`tail notes/T-107.md`) sends nothing,
-        // writes nothing and runs nothing: where its values came from is no
-        // step of the two-step attack, as for a read tool.
-        let tainted = tainted.filter(|_| {
-            !innerwarden_agent_guard::session::PersistedSession::command_only_reads(&command)
-        });
+        let only_reads =
+            innerwarden_agent_guard::session::PersistedSession::command_only_reads(&command);
+        let (tainted, held) = deciding_taint(taint, profiles_in_force, only_reads);
         let verdict = apply_taint(verdict, tainted.as_ref());
 
         let blocks_today = hook_blocks(&verdict, block_review);
@@ -3324,7 +3618,7 @@ pub(crate) fn screen_shell(
                     command: &command,
                     verdict: &verdict,
                     blocks_today,
-                    tainted: tainted.is_some(),
+                    tainted: held,
                     line_block_review: block_review,
                 };
                 // The hook's own decision first, at its own reading. A review of
@@ -4082,7 +4376,12 @@ fn screen_file_tool(
         Some(screen) => screen,
         None => match screen_file_writes(buf, rest, monitor, demo, &tool, &paths) {
             FileScreen::Pass => {
-                screen_instruction_orders(buf, rest, monitor, demo, &tool, &payload)
+                match screen_git_config(buf, rest, monitor, demo, &tool, &payload) {
+                    FileScreen::Pass => {
+                        screen_instruction_orders(buf, rest, monitor, demo, &tool, &payload)
+                    }
+                    other => other,
+                }
             }
             other => other,
         },
@@ -4092,7 +4391,10 @@ fn screen_file_tool(
             if demo {
                 println!("{}", demo::hook_report(Some("allow"), false, None));
             }
-            std::process::ExitCode::SUCCESS
+            // A file change the rules let through: Pro's second check may
+            // still refuse it.
+            second_floor_refuses(buf, rest, monitor, demo, "allow")
+                .unwrap_or(std::process::ExitCode::SUCCESS)
         }),
     )
 }
@@ -4333,6 +4635,71 @@ fn screen_instruction_orders(
         record_shell_warned(buf, rest, &command, &verdict, None, demo);
         if !demo {
             let line = posture::warning_line(recommendation, &explanation);
+            if warn_agent(agent_flag(rest).as_deref(), &line) {
+                HOOK_ANSWERED.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
+        return FileScreen::Pass;
+    }
+    record_shell(buf, rest, &command, &verdict, monitor, true, None, demo);
+    FileScreen::Refused {
+        explanation,
+        held_in_monitor: false,
+    }
+}
+
+/// A file tool call that writes, into a git configuration file
+/// (`.git/config`, `~/.gitconfig`, `~/.config/git/config`, a file named like
+/// `~/.gitconfig` that one includes), a setting whose value git runs later
+/// as a program the hook never screens (`core.fsmonitor` that is not git's
+/// own, a pager, an editor or a filter that is code or a program from a
+/// place the agent writes): refused in every posture that refuses, as the
+/// same setting written by `git config` on a shell line is. An edit's
+/// replaced text gives the section its new lines land in. Anything else
+/// passes, unrecorded.
+fn screen_git_config(
+    buf: &str,
+    rest: &[String],
+    monitor: bool,
+    demo: bool,
+    tool: &str,
+    payload: &serde_json::Value,
+) -> FileScreen {
+    use innerwarden_agent_guard::{file_tools, posture, threats};
+    let old = payload
+        .get("tool_input")
+        .and_then(|input| input.get("old_string"))
+        .and_then(serde_json::Value::as_str);
+    let Some((path, why)) =
+        file_tools::written_texts(payload)
+            .into_iter()
+            .find_map(|(path, text)| {
+                threats::check_git_config_text(&path, &text, old).map(|why| (path, why))
+            })
+    else {
+        return FileScreen::Pass;
+    };
+    let path = path.trim();
+    let score = 60u64;
+    let explanation = format!("{tool} {path}: {why}");
+    let command = format!("{tool} {path}");
+    let verdict = serde_json::json!({
+        "command": command,
+        "risk_score": score,
+        "severity": "high",
+        "signals": [{"signal": "git_config_runs_program", "score": score, "detail": why}],
+        "recommendation": "deny",
+        "explanation": explanation,
+    });
+    let block_review = rest.iter().any(|a| a == "--block-review");
+    let in_force = match agent_profiles_io::load() {
+        agent_profiles::ProfilesState::On(_) => posture::Posture::Strict,
+        _ => hook_posture(monitor, block_review),
+    };
+    if !monitor && !posture::refuses(in_force, true, &verdict) {
+        record_shell_warned(buf, rest, &command, &verdict, None, demo);
+        if !demo {
+            let line = posture::warning_line("deny", &explanation);
             if warn_agent(agent_flag(rest).as_deref(), &line) {
                 HOOK_ANSWERED.store(true, std::sync::atomic::Ordering::SeqCst);
             }

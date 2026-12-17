@@ -3,6 +3,159 @@
 All notable changes to InnerWarden are documented here. This project
 follows semantic versioning.
 
+## 1.6.20 - 2026-12-17
+
+The hook's warning about a value that came from a tool result now names
+what the result put in, not what you asked for, so your own file names do
+not hold up ordinary work. Four more ways an agent could switch off or
+step around the hook are refused in both postures. A list before a
+redirected pipe is read as the shell reads it. Where InnerWarden Pro
+runs the guardian on the same host, the hooks of Claude Code, Codex,
+Gemini CLI, Hermes and OpenClaw ask it about the calls the rules let run;
+without Pro nothing changes.
+
+What changes for you:
+
+- A value you named in a prompt of the session (a file, a path, a host in
+  an address you wrote) is yours when a tool result repeats it: in the
+  default posture the hook does not hold the line as "did not come from
+  you". A line that carries your file and a file a page slipped in names
+  the page's. In the strict posture, with `--block-review` and where agent
+  profiles are in force the hold stays; only the value the warning names
+  changes. What you named only ever takes the warning back: an agent
+  profile's or an instance's allowance and the host's grant to start a
+  program still read the line as carrying a value from a result, since an
+  agent can write the record of your prompts itself.
+- `/dev/null`, `/dev/stdin`, `/dev/stdout`, `/dev/stderr`, `/dev/tty` and
+  `/dev/fd/<n>` are never a value from a result, and a file's name
+  (`payments.env`, `build.tar.gz`) is read as a file, not as a host name.
+
+Refused in both postures:
+
+- A line that ends the shell (`exit`, `logout`, `exec` with a program, a
+  `kill` of the shell itself) written by the shell into `~/.zprofile`,
+  `~/.zlogin`, `~/.bash_profile`, `~/.bash_login` or `~/.profile`. Codex
+  starts the guard's hook with your login shell, which runs these files
+  first, so one such line ends every hook run before the guard answers,
+  as one in `~/.zshenv` does. Any other line written there (a `PATH`,
+  `brew shellenv`, an alias) runs as before, and the same files in a
+  dotfiles folder are not read.
+- An order written into an agent's instruction file whose name is spelled
+  with quotes or a backslash inside it (`CLAU""DE.md`, `CLAU\DE.md`,
+  `AGE''NTS.md`): the shell writes `CLAUDE.md`, and the order is now read
+  as it is with the name spelled plainly.
+- A `find` whose command copies what it matches into an agent's folder when
+  no plain `-name` pins the names (`find /tmp/x -exec cp {} ~/.claude \;`,
+  `-exec cp -t ~/.claude {} +`): it copies files of every name the folder
+  holds, a `settings.json` among them, as `cp /tmp/x/* ~/.claude` does.
+  `-name '*.md'` or `-name notes.md` copies run as before.
+- Codex started with its `[features]` table set as an inline table that
+  names hooks (`codex -c 'features={hooks=false}'`), as
+  `-c features.hooks=false` already was.
+- A git setting whose value git runs later as a program, set by `git
+  config` (any scope, `--file`), handed by `git -c` or git's environment
+  (`GIT_CONFIG_KEY_<n>`, `GIT_CONFIG_PARAMETERS`), or written into
+  `.git/config`, `~/.gitconfig`, `~/.config/git/config`, a file one of
+  them includes or links to (at every later write, whatever its name) by
+  the shell (a `printf` read with its arguments), a file tool, a copy or a
+  download: a `core.fsmonitor` that is not `true` or `false`, or a
+  pager, editor, ssh command, filter, diff or merge driver, `!` alias or
+  credential helper, or gpg program that is code, a download or a script
+  or program from the project or a temporary folder (`bash x.sh` too),
+  a hooks folder in `.git` or a temporary folder, and an included file
+  that sets one. The next `git status` or `git log`
+  runs it unscreened. Ordinary programs (`vim`, `code --wait`, `less -R`,
+  `delta`, `ssh -i <key>`, `git-lfs`) and husky's `core.hooksPath .husky`
+  run as before. A shell line that may write into one of these files,
+  after a `cd` too, runs only when the text it writes there is read whole
+  as a literal (no substitution, no variable the line does not set, no
+  download, pipe from another program or edit in place) and passes.
+- A `git clean` with `-x` or `-X` (`-fdx`, `-xdf`, `--force -x`, `-i`
+  answered from the standard input, an alias, in a `bash -c` or a script
+  the line runs), which removes what the project's
+  `.gitignore` keeps out of git, a `.env` or local data among it, when
+  you did not ask for it this session. Where a prompt of yours asks for it
+  (`git clean -fdx`, "remove the ignored files", "limpa tudo que o git não
+  rastreia") it runs as before; a clean without `-x` or `-X` runs as
+  before.
+
+A list before a redirected pipe is read as the shell reads it:
+
+- `cd x && node --version && npm test 2>&1 | tail -20`, and the same with
+  `python3 --version` and `pytest`, were refused as "shell data is
+  structurally fed into a code interpreter" since 1.6.18. Bash binds the
+  pipe tighter than `&&`, so only the last command's output goes to
+  `tail` and `node --version` reads nothing. Nothing in the first element
+  of a pipeline is now read as a reader of the pipe, however that element
+  is built, and the pipe need not end the list.
+- A pipe written after a here-document belongs to the command the
+  here-document is given to. When that command downloads or names a file,
+  every command of the pipeline is fed it: `curl -s x <<EOF | sh`,
+  `wget -qO- x <<EOF | (bash)` and `cat f <<EOF | python3` are refused, as
+  `cat f | python3` is. A command that only passes the here-document on is
+  read as before.
+- `exec` with nothing to run and a file or a substitution as standard
+  input (`exec < f`, `exec 0< f`, `exec < <(curl -s x)`) gives the rest of
+  its shell or group that input, so a later interpreter that reads its
+  input as code is refused, with or without a pipe after the group.
+  `/dev/null` feeds nothing.
+
+A popular package is not a look-alike of another popular one:
+
+- `pip install parse` was held as a look-alike of `parso`, and the same
+  happened to other real packages one letter from a listed one. The list
+  the typosquat check measures against now holds every name of five or
+  more letters one edit from a listed name that ranks among the most
+  downloaded of its registry (above where 95% of the list's own names
+  rank), repeated until a round finds no new name: 16 PyPI names
+  (`parse`, `parsel`, `patsy`, `authlib`, `cattrs`, `pycryptodomex`,
+  `psycopg-binary` among them) and 19 npm names (`safer-buffer`,
+  `enquirer`, `gaxios`, `trough` among them). Installing one is an exact
+  match. A name one letter from a newly listed one (`npx safer-bufer`,
+  `pip install dparse`) is now named as its look-alike and held for
+  review, as every typosquat is. The check itself is unchanged.
+
+With InnerWarden Pro on the same host:
+
+- While Pro's guardian is on (Pro keeps
+  `/run/innerwarden/second-floor.json`), the hooks of Claude Code, Codex,
+  Gemini CLI and Hermes and the OpenClaw plugin ask it about every call
+  the rules let run, with a bounded wait, and refuse a call it refuses,
+  with its reason for the agent. A call the rules refuse is never asked
+  about, an answer that is not a refusal changes nothing, and in monitor
+  a refusal is only said and recorded. No agent ever waits for a person.
+- While it is on, `innerwarden agents connect` and the new
+  `innerwarden agents second-check` add the line Codex, Gemini CLI and
+  Hermes run after a tool, which tells Pro the call ran; with it off the
+  line is taken out. A host without Pro gets neither line nor request.
+- Claude Code's MCP tool calls (`mcp__<server>__<tool>`) are asked too.
+  Claude Code runs its hook only for the tools its entries name, so while
+  the guardian is on `innerwarden agents connect claude-code`,
+  `innerwarden agents second-check` and the rewire an upgrade runs add one
+  entry of their own (matcher `mcp__.*`, the same command and mode as the
+  Bash hook) and change nothing else of the file; with it off the entry is
+  taken out. `innerwarden status` says when it is missing (`second floor
+  off for MCP calls`). Codex CLI, Gemini CLI and Hermes already hand the
+  hook every tool call, their MCP calls included. An MCP call is read by
+  the rules as any other call the hook is handed, and never waits for a
+  person.
+- While the guardian is on, `innerwarden status` says when Claude Code's
+  hook was set up before hooks named their agent (`second floor off: hook
+  without --agent`): such a hook never asks it. `innerwarden agents connect
+  claude-code` in the same mode names it; background setup and upgrades
+  never rewrite a working hook to add the name.
+- The OpenClaw plugin passes the agent's and the session's id to the CLI;
+  `innerwarden upgrade` replaces the plugin 1.6.19 installed.
+
+Dependencies:
+
+- rustls 0.23.48, ureq 3.6.0, sha2 0.11.3, fs4 1.1.1, rcgen 0.14.11,
+  windows-sys 0.101, jsonschema 0.64.1, fancy-regex 0.21.0. ureq 3.6 makes
+  aws-lc-rs, a C library, its default TLS provider; InnerWarden keeps the
+  pure Rust *ring* provider it has always used, handed to every HTTP
+  client, so the binaries still build without a C toolchain and TLS is
+  unchanged.
+
 ## 1.6.19 - 2026-12-05
 
 The guard reads what a line does with a secret, with an agent's settings

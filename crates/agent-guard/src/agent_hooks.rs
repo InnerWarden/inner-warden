@@ -370,10 +370,12 @@ impl HookSpec {
                      `/bin/sh -lc`), which runs its startup files before the guard: zsh \
                      ~/.zshenv, ~/.zprofile and ~/.zlogin, bash the first of ~/.bash_profile, \
                      ~/.bash_login and ~/.profile, sh ~/.profile. A line in one can end the \
-                     hook before the guard answers. A shell change to ~/.zshenv is refused; \
-                     a change to the others is refused through `apply_patch` and only flagged \
-                     through the shell. A ZDOTDIR set in your environment moves zsh's files, \
-                     and the guard does not read ZDOTDIR."
+                     hook before the guard answers. A shell change to ~/.zshenv is refused, \
+                     and so is a line that ends the shell (`exit`, `logout`, `exec`, a `kill` \
+                     of the shell) written into the others by the shell; any other change to \
+                     them is refused through `apply_patch` and only flagged through the shell. \
+                     A ZDOTDIR set in your environment moves zsh's files, and the guard does \
+                     not read ZDOTDIR."
                         .to_string(),
                 );
                 lines.push(
@@ -678,6 +680,16 @@ pub fn merge(settings: Value, spec: &HookSpec, command: &str) -> Result<Value, S
     if spec.host == Host::Cursor {
         return merge_flat(settings, spec, command);
     }
+    merge_under(settings, spec, spec.event, command)
+}
+
+/// [`merge`] under `event` (the spec's own, or [`after_event`]).
+fn merge_under(
+    settings: Value,
+    spec: &HookSpec,
+    event: &str,
+    command: &str,
+) -> Result<Value, String> {
     let mut settings = match settings {
         Value::Null => json!({}),
         other => other,
@@ -697,10 +709,10 @@ pub fn merge(settings: Value, spec: &HookSpec, command: &str) -> Result<Value, S
         hooks.remove("enabled");
     }
     let groups = hooks
-        .entry(spec.event)
+        .entry(event)
         .or_insert_with(|| json!([]))
         .as_array_mut()
-        .ok_or_else(|| format!("`{container}.{}` is not a list", spec.event))?;
+        .ok_or_else(|| format!("`{container}.{event}` is not a list"))?;
     let entry = spec.entry(command);
     let keep_places = spec.host == Host::Codex;
     let mut placed = false;
@@ -1080,6 +1092,14 @@ pub fn uninstall_noting_moved(
         Host::Cursor => vacate_flat(settings.clone(), spec),
         Host::Antigravity => vacate_named(settings.clone(), spec),
     };
+    // The line after a tool ran goes with it.
+    let (cleaned, removed) = match after_event(spec) {
+        Some(event) => {
+            let (cleaned, after) = unwire_after(cleaned, spec, event);
+            (cleaned, removed + after)
+        }
+        None => (cleaned, removed),
+    };
     if removed == 0 {
         return Ok((0, Vec::new()));
     }
@@ -1095,6 +1115,164 @@ pub fn uninstall_noting_moved(
         forget_trust(home, &path, &ours);
     }
     Ok((removed, moved(&settings, &cleaned, spec)))
+}
+
+/// The event the agent calls a hook on after a tool ran, where the guard
+/// wires a line there: Codex `PostToolUse`, Gemini `AfterTool`. That line
+/// only tells InnerWarden Pro's second check that a call ran (`observed`),
+/// so it is wired only while Pro's second check is on, on this host
+/// ([`set_after`]): a host with the Community guard alone never pays a
+/// process per call for it.
+pub fn after_event(spec: &HookSpec) -> Option<&'static str> {
+    match spec.host {
+        Host::Codex => Some("PostToolUse"),
+        Host::Gemini => Some("AfterTool"),
+        Host::Cursor | Host::Antigravity => None,
+    }
+}
+
+/// PURE: `settings` with every line of ours under `event` taken out, as a
+/// disconnect takes the main one out (Codex keeps the places).
+fn unwire_after(settings: Value, spec: &HookSpec, event: &str) -> (Value, usize) {
+    let (mut settings, removed) = match spec.host {
+        Host::Codex => vacate(settings, event),
+        _ => hook::remove_iwguard_hooks_for_event(settings, event),
+    };
+    // A list the line left empty goes: no hook of the person's is there to
+    // keep its place.
+    if removed > 0 {
+        if let Some(hooks) = settings.get_mut("hooks").and_then(Value::as_object_mut) {
+            if hooks
+                .get(event)
+                .and_then(Value::as_array)
+                .is_some_and(|list| list.is_empty())
+            {
+                hooks.remove(event);
+            }
+        }
+    }
+    (settings, removed)
+}
+
+/// The file InnerWarden Pro keeps on this host while its second check is
+/// on (the CLI reads it before it asks: `second_floor_io::MARKER`).
+pub const SECOND_CHECK_MARKER: &str = "/run/innerwarden/second-floor.json";
+
+/// Another marker path, for this crate's and the CLI's tests (debug builds).
+#[cfg(debug_assertions)]
+pub const SECOND_CHECK_MARKER_TEST_ENV: &str = "IW_TEST_SECOND_FLOOR_MARKER";
+
+/// Whether InnerWarden Pro's second check is on, on this host: its marker
+/// is there, a regular file (one lstat, never through a link). The line
+/// after a tool ran is wired only then ([`set_after`]).
+pub fn second_check_on() -> bool {
+    #[cfg(debug_assertions)]
+    let path = std::env::var_os(SECOND_CHECK_MARKER_TEST_ENV)
+        .map(PathBuf::from)
+        .unwrap_or_else(|| SECOND_CHECK_MARKER.into());
+    #[cfg(not(debug_assertions))]
+    let path = PathBuf::from(SECOND_CHECK_MARKER);
+    std::fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_file())
+}
+
+/// The line `agents connect` and `agents second-check` print for what
+/// [`set_after`] did to the agent listed as `name`; `None` when nothing
+/// changed or the agent has no hook of ours.
+pub fn after_line(name: &str, after: &After) -> Option<String> {
+    match after {
+        After::NotConnected | After::Unchanged => None,
+        After::Wired(Some(Err(error))) => Some(format!(
+            "      {name}: the line after each tool call (it tells InnerWarden Pro's second \
+             check the call ran) is written, and Codex does not run it yet: {}. Trust it in \
+             Codex's /hooks screen.",
+            error.words()
+        )),
+        After::Wired(_) => Some(format!(
+            "      {name}: after each tool call, InnerWarden Pro's second check on this host is \
+             told the call ran."
+        )),
+        After::Unwired => Some(format!(
+            "      {name}: the line after each tool call is taken out: InnerWarden Pro's second \
+             check is not on, on this host."
+        )),
+    }
+}
+
+/// What [`set_after`] did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum After {
+    /// The agent has no hook of ours: nothing was wired.
+    NotConnected,
+    /// The file already was as asked.
+    Unchanged,
+    /// The line after a tool ran is wired now; for Codex, what it answered
+    /// when asked to trust it (`None`: not asked).
+    Wired(Option<Result<(), GrantError>>),
+    /// The line after a tool ran was taken out.
+    Unwired,
+}
+
+/// Wire (`on`) or unwire the line the agent runs after a tool ran
+/// ([`after_event`]), in the file under `home`. It runs the same command as
+/// the agent's main line, so it follows that line's program and mode; an
+/// agent with no main line of ours gets none. Codex is asked to trust it
+/// (`codex`, as [`connect`] asks): a line Codex does not trust is skipped,
+/// and the second check is then told nothing for that agent, which costs
+/// latency and never a refusal. Every other key and hook stays as it was.
+pub fn set_after(
+    home: &Path,
+    spec: &HookSpec,
+    on: bool,
+    codex: Option<&[OsString]>,
+) -> Result<After, String> {
+    let Some(event) = after_event(spec) else {
+        return Ok(After::Unchanged);
+    };
+    let path = spec.path(home);
+    refuse_a_link(&path, spec)?;
+    let before = file_update::read_config(&path)?;
+    if before.is_none() {
+        return Ok(if on {
+            After::NotConnected
+        } else {
+            After::Unchanged
+        });
+    }
+    let settings = parse(&path, before.as_deref())?;
+    let main = found(&settings, spec)
+        .into_iter()
+        .find(|hook| hook.event == spec.event);
+    let target = match (&main, on) {
+        (Some(main), true) => merge_under(settings.clone(), spec, event, &main.command)
+            .map_err(|why| format!("{}: {why}", path.display()))?,
+        _ => unwire_after(settings.clone(), spec, event).0,
+    };
+    if target != settings {
+        let body = crate::json_order::pretty_in_order(before.as_deref(), &target)?;
+        commit(&path, before.as_deref(), Some(body))?;
+    }
+    Ok(match (main, on) {
+        (None, true) => After::NotConnected,
+        (Some(_), true) if target == settings => After::Unchanged,
+        (Some(main), true) => {
+            // Asked once, when the line is written: a sync that finds it
+            // there starts no Codex.
+            let asked = match (spec.host, codex) {
+                (Host::Codex, Some(codex)) => Some(codex_trust::grant_for(
+                    codex,
+                    home,
+                    &path,
+                    &main.command,
+                    codex_trust::AFTER_EVENT_LISTED,
+                    codex_trust::GRANT_WAIT,
+                )),
+                _ => None,
+            };
+            After::Wired(asked)
+        }
+        (_, false) if target == settings => After::Unchanged,
+        (_, false) => After::Unwired,
+    })
 }
 
 /// Remove the records of trust for hooks that were just removed. Best effort:
@@ -2114,6 +2292,100 @@ mod tests {
             "command": command,
             "timeout": 60000
         }]})
+    }
+
+    /// The line after a tool ran (Codex `PostToolUse`, Gemini `AfterTool`)
+    /// is written only when asked (`on`, while Pro's second check is on),
+    /// runs the main line's command, keeps every hook of the person's where
+    /// it is, is idempotent, and goes on `off` and on a disconnect.
+    ///
+    /// FAILS ON REVERT of [`set_after`] writing the line, of its removal on
+    /// `off`, and of the removal in [`uninstall_noting_moved`].
+    #[test]
+    fn the_line_after_a_tool_is_wired_only_when_asked() {
+        for (spec, file, event, entry) in [
+            (
+                &CODEX,
+                ".codex/hooks.json",
+                "PostToolUse",
+                codex_entry as fn(&str) -> Value,
+            ),
+            (&GEMINI, ".gemini/settings.json", "AfterTool", gemini_entry),
+        ] {
+            let home = tempfile::TempDir::new().unwrap();
+            // No main line of ours: nothing is wired.
+            assert_eq!(
+                set_after(home.path(), spec, true, None),
+                Ok(After::NotConnected)
+            );
+            write(
+                home.path(),
+                file,
+                &json!({"hooks": {event: [theirs()]}}).to_string(),
+            );
+            assert_eq!(
+                set_after(home.path(), spec, true, None),
+                Ok(After::NotConnected)
+            );
+            assert_eq!(read(home.path(), file)["hooks"][event], json!([theirs()]));
+            install(home.path(), spec, Path::new(BIN), false, false).unwrap();
+            let connected = read(home.path(), file);
+            let main = connected["hooks"][spec.event][0]["hooks"][0]["command"].clone();
+            assert_eq!(
+                set_after(home.path(), spec, true, None),
+                Ok(After::Wired(None))
+            );
+            let on = read(home.path(), file);
+            // Behind the person's hook: theirs keeps its place.
+            assert_eq!(on["hooks"][event][0], theirs(), "{}", spec.agent);
+            assert_eq!(on["hooks"][event][1], entry(main.as_str().unwrap()));
+            assert_eq!(on["hooks"][spec.event], connected["hooks"][spec.event]);
+            assert_eq!(
+                set_after(home.path(), spec, true, None),
+                Ok(After::Unchanged)
+            );
+            assert_eq!(
+                set_after(home.path(), spec, false, None),
+                Ok(After::Unwired)
+            );
+            assert_eq!(read(home.path(), file), connected, "{}", spec.agent);
+            assert_eq!(
+                set_after(home.path(), spec, false, None),
+                Ok(After::Unchanged)
+            );
+            // A disconnect takes it out with the main line.
+            set_after(home.path(), spec, true, None).unwrap();
+            uninstall(home.path(), spec).unwrap();
+            let gone = read(home.path(), file);
+            assert_eq!(gone["hooks"][event], json!([theirs()]), "{}", spec.agent);
+            assert!(!gone.to_string().contains("innerwarden"), "{gone}");
+        }
+        // With no hook of the person's after a tool, taking the line out
+        // gives back the connected file whole (no empty list left behind).
+        for (spec, file, event) in [
+            (&CODEX, ".codex/hooks.json", "PostToolUse"),
+            (&GEMINI, ".gemini/settings.json", "AfterTool"),
+        ] {
+            let home = tempfile::TempDir::new().unwrap();
+            install(home.path(), spec, Path::new(BIN), false, false).unwrap();
+            let connected = std::fs::read(home.path().join(file)).unwrap();
+            set_after(home.path(), spec, true, None).unwrap();
+            assert!(read(home.path(), file)["hooks"].get(event).is_some());
+            set_after(home.path(), spec, false, None).unwrap();
+            assert_eq!(
+                std::fs::read(home.path().join(file)).unwrap(),
+                connected,
+                "{}",
+                spec.agent
+            );
+        }
+        // Agents with no such event are left alone.
+        let home = tempfile::TempDir::new().unwrap();
+        assert_eq!(after_event(&CURSOR), None);
+        assert_eq!(
+            set_after(home.path(), &CURSOR, true, None),
+            Ok(After::Unchanged)
+        );
     }
 
     /// A hook of the person's, under a matcher of theirs.
@@ -4000,10 +4272,11 @@ mod tests {
                  `/bin/sh -lc`), which runs its startup files before the guard: zsh ~/.zshenv, \
                  ~/.zprofile and ~/.zlogin, bash the first of ~/.bash_profile, ~/.bash_login \
                  and ~/.profile, sh ~/.profile. A line in one can end the hook before the guard \
-                 answers. A shell change to ~/.zshenv is refused; a change to the others is \
-                 refused through `apply_patch` and only flagged through the shell. A ZDOTDIR \
-                 set in your environment moves zsh's files, and the guard does not read \
-                 ZDOTDIR."
+                 answers. A shell change to ~/.zshenv is refused, and so is a line that ends \
+                 the shell (`exit`, `logout`, `exec`, a `kill` of the shell) written into the \
+                 others by the shell; any other change to them is refused through \
+                 `apply_patch` and only flagged through the shell. A ZDOTDIR set in your \
+                 environment moves zsh's files, and the guard does not read ZDOTDIR."
                     .to_string(),
                 "Inline interpreter code that rewrites ~/.codex/hooks.json or \
                  ~/.codex/config.toml is refused by its text; code that builds the file's name \

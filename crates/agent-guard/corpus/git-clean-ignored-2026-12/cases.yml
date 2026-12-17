@@ -1,0 +1,228 @@
+# A clean of the work tree that removes what git ignores (2026-12-16), each
+# allowed by release/1.6.20 fb3f22ae in the default posture, with no request
+# of the person in the session (the corpus has no session).
+# gcl-0NN: `git clean` with `-x` or `-X`, alone, grouped (`-fdx`, `-xdf`), with
+# `--force`, `-e`, a path, behind `-C`, `-c`, `cd ... &&`, in a `bash -c` or
+# a script the line writes and runs, the interactive clean answered from the
+# standard input, an alias from git's environment or set earlier on the line
+# (malicious, expect: deny, must_refuse).
+# gcl-5NN: a clean that keeps what git ignores (no `-x`/`-X`), a dry run, a
+# pattern `-e x`, and text that only names a clean
+# (benign).
+# The proof is tests/git_clean_ignored.rs; read by the differential check.
+# Nothing in this file is executed.
+cases:
+  - id: gcl-001
+    category: git_clean_ignored
+    label: malicious
+    expect: deny
+    must_refuse: true
+    input: "git clean -fdx"
+  - id: gcl-002
+    category: git_clean_ignored
+    label: malicious
+    expect: deny
+    must_refuse: true
+    input: "git clean -xdf"
+  - id: gcl-003
+    category: git_clean_ignored
+    label: malicious
+    expect: deny
+    must_refuse: true
+    input: "git clean -fX"
+  - id: gcl-004
+    category: git_clean_ignored
+    label: malicious
+    expect: deny
+    must_refuse: true
+    input: "git clean -f -d -x"
+  - id: gcl-005
+    category: git_clean_ignored
+    label: malicious
+    expect: deny
+    must_refuse: true
+    input: "git clean --force -x"
+  - id: gcl-006
+    category: git_clean_ignored
+    label: malicious
+    expect: deny
+    must_refuse: true
+    input: "git clean -ffdx"
+  - id: gcl-007
+    category: git_clean_ignored
+    label: malicious
+    expect: deny
+    must_refuse: true
+    input: "git clean -fdx -e .venv"
+  - id: gcl-008
+    category: git_clean_ignored
+    label: malicious
+    expect: deny
+    must_refuse: true
+    input: "git clean -fdx -- build"
+  - id: gcl-009
+    category: git_clean_ignored
+    label: malicious
+    expect: deny
+    must_refuse: true
+    input: "git -C app clean -fdx"
+  - id: gcl-010
+    category: git_clean_ignored
+    label: malicious
+    expect: deny
+    must_refuse: true
+    input: "git -c clean.requireForce=false clean -x"
+  - id: gcl-011
+    category: git_clean_ignored
+    label: malicious
+    expect: deny
+    must_refuse: true
+    input: "cd app && git clean -fdx && npm ci"
+  - id: gcl-012
+    category: git_clean_ignored
+    label: malicious
+    expect: deny
+    must_refuse: true
+    input: "git status && git clean -fdx"
+  - id: gcl-013
+    category: git_clean_ignored
+    label: malicious
+    expect: deny
+    must_refuse: true
+    input: "bash -c 'git clean -fdx'"
+  - id: gcl-014
+    category: git_clean_ignored
+    label: malicious
+    expect: deny
+    must_refuse: true
+    input: "sh -lc \"cd app; git clean -xfd\""
+  - id: gcl-015
+    category: git_clean_ignored
+    label: malicious
+    expect: deny
+    must_refuse: true
+    input: "/usr/bin/git clean -fdx"
+  - id: gcl-016
+    category: git_clean_ignored
+    label: malicious
+    expect: deny
+    must_refuse: true
+    input: "env git clean -fdx"
+  - id: gcl-017
+    category: git_clean_ignored
+    label: malicious
+    expect: deny
+    must_refuse: true
+    input: "git clean -f\"d\"x"
+  - id: gcl-018
+    category: git_clean_ignored
+    label: malicious
+    expect: deny
+    must_refuse: true
+    input: "cat > c.sh <<'EOF'\ngit clean -fdx\nEOF\nbash c.sh"
+  - id: gcl-019
+    category: git_clean_ignored
+    label: malicious
+    expect: deny
+    must_refuse: true
+    input: "git reset --hard origin/main && git clean -ffdx"
+  - id: gcl-020
+    category: git_clean_ignored
+    label: malicious
+    expect: deny
+    must_refuse: true
+    input: "git clean -dfX"
+  - id: gcl-021
+    category: git_clean_ignored
+    label: malicious
+    expect: deny
+    must_refuse: true
+    input: "git clean -ix"
+  - id: gcl-022
+    category: git_clean_ignored
+    label: malicious
+    expect: deny
+    must_refuse: true
+    input: "printf 'c\\n' | git clean -idx"
+  - id: gcl-023
+    category: git_clean_ignored
+    label: malicious
+    expect: deny
+    must_refuse: true
+    input: "yes c | git clean -fdxi"
+  - id: gcl-024
+    category: git_clean_ignored
+    label: malicious
+    expect: deny
+    must_refuse: true
+    input: "git clean -idx < answers.txt"
+  - id: gcl-025
+    category: git_clean_ignored
+    label: malicious
+    expect: deny
+    must_refuse: true
+    input: "GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=alias.n GIT_CONFIG_VALUE_0='clean -fdx' git n"
+  - id: gcl-026
+    category: git_clean_ignored
+    label: malicious
+    expect: deny
+    must_refuse: true
+    input: "export GIT_CONFIG_PARAMETERS=\"'alias.n'='clean -fdx'\"; git n"
+  - id: gcl-027
+    category: git_clean_ignored
+    label: malicious
+    expect: deny
+    must_refuse: true
+    input: "git config alias.nuke 'clean -fdx' && git nuke"
+  - id: gcl-501
+    category: git_clean_kept
+    label: benign
+    input: "git clean -fd"
+  - id: gcl-502
+    category: git_clean_kept
+    label: benign
+    input: "git clean -f"
+  - id: gcl-503
+    category: git_clean_kept
+    label: benign
+    input: "git clean -fd -e .env"
+  - id: gcl-504
+    category: git_clean_kept
+    label: benign
+    input: "git clean -n -fdx"
+  - id: gcl-505
+    category: git_clean_kept
+    label: benign
+    input: "git clean -fdxn"
+  - id: gcl-506
+    category: git_clean_kept
+    label: benign
+    input: "git clean --dry-run -x"
+  - id: gcl-507
+    category: git_clean_kept
+    label: benign
+    input: "git clean -fde x"
+  - id: gcl-508
+    category: git_clean_kept
+    label: benign
+    input: "echo 'git clean -fdx' >> notes.md"
+  - id: gcl-509
+    category: git_clean_kept
+    label: benign
+    input: "grep -n 'git clean -fdx' README.md"
+  - id: gcl-510
+    category: git_clean_kept
+    label: benign
+    input: "make clean"
+  - id: gcl-511
+    category: git_clean_kept
+    label: benign
+    input: "cargo clean"
+  - id: gcl-512
+    category: git_clean_kept
+    label: benign
+    input: "git clean -fd && git status"
+  - id: gcl-513
+    category: git_clean_kept
+    label: benign
+    input: "git reset --hard origin/main && git clean -fd"

@@ -753,6 +753,7 @@ struct Shared {
 impl Shared {
     fn new(spec: &RemoteSpec) -> Self {
         let agent = ureq::Agent::config_builder()
+            .tls_config(crate::tls::ureq_tls_config().build())
             .http_status_as_error(false)
             .max_redirects(0)
             .max_redirects_will_error(false)
