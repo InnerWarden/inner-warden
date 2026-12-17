@@ -3,7 +3,7 @@
 All notable changes to InnerWarden are documented here. This project
 follows semantic versioning.
 
-## 1.6.20 - 2026-12-13
+## 1.6.20 - 2026-12-17
 
 The hook's warning about a value that came from a tool result now names
 what the result put in, not what you asked for, so your own file names do
