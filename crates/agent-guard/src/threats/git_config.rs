@@ -111,7 +111,8 @@ fn config_target(content: &str) -> impl Fn(&str) -> bool {
 }
 
 /// `path` as an absolute path, lexically: `~/` from the home, a relative
-/// one from the folder the command runs in, `.` and `..` read.
+/// one from the folder the command runs in, `.` and `..` read, its folder
+/// as the disk names it ([`placed`]).
 fn resolved(path: &str) -> Option<std::path::PathBuf> {
     let path = path.trim().trim_matches(['"', '\'']);
     if path.is_empty() {
@@ -124,7 +125,28 @@ fn resolved(path: &str) -> Option<std::path::PathBuf> {
     } else {
         super::git_tree::command_dir()?.join(path)
     };
-    Some(lexical(&full))
+    Some(placed(&full))
+}
+
+/// `path` read lexically, then its folder as the disk names it (links in
+/// the folders followed, as the kernel follows them to write), the file's
+/// own name kept: the files the configuration includes and the file a
+/// write names are compared in the same form, so one reached through a
+/// folder link (`/var` to `/private/var` on macOS, a project linked into
+/// the home) is the same file. The file itself is not followed here: a
+/// configuration file that is a link is read by [`included_config_files`].
+/// A folder that does not exist keeps the lexical path.
+fn placed(path: &std::path::Path) -> std::path::PathBuf {
+    let path = lexical(path);
+    match (path.parent(), path.file_name()) {
+        (Some(folder), Some(name)) if !folder.as_os_str().is_empty() => {
+            match std::fs::canonicalize(folder) {
+                Ok(folder) => folder.join(name),
+                Err(_) => path,
+            }
+        }
+        _ => path,
+    }
 }
 
 fn lexical(path: &std::path::Path) -> std::path::PathBuf {
@@ -171,7 +193,7 @@ pub fn included_config_files() -> Vec<std::path::PathBuf> {
     let mut seen: Vec<std::path::PathBuf> = Vec::new();
     let mut next: Vec<(std::path::PathBuf, u8)> = roots.into_iter().map(|root| (root, 0)).collect();
     while let Some((file, depth)) = next.pop() {
-        let file = lexical(&file);
+        let file = placed(&file);
         if seen.contains(&file) || seen.len() >= 64 {
             continue;
         }
@@ -179,7 +201,7 @@ pub fn included_config_files() -> Vec<std::path::PathBuf> {
         // A configuration file that is a link: the file it links to.
         let mut read_from = file.clone();
         if let Ok(link) = std::fs::read_link(&file) {
-            let target = lexical(&file.parent().unwrap_or(&file).join(link));
+            let target = placed(&file.parent().unwrap_or(&file).join(link));
             if !seen.contains(&target) {
                 seen.push(target.clone());
             }
@@ -1488,7 +1510,7 @@ pub fn check_git_config_write(content: &str) -> Option<(String, u32)> {
             } else {
                 cwd.as_ref()?.join(path)
             };
-            Some(lexical(&full))
+            Some(placed(&full))
         };
         let is_config = |path: &str| {
             let plain = path.trim().trim_matches(['"', '\'']);

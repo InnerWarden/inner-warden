@@ -388,25 +388,81 @@ fn a_file_the_configuration_includes_is_judged_at_every_write() {
         assert!(!charged_in(line), "charged: {line}");
     }
 
-    // A configuration file that links to a file of the project.
-    let linked = tempfile::tempdir().unwrap();
-    std::fs::create_dir_all(linked.path().join(".git")).unwrap();
-    std::fs::write(linked.path().join("shared.cfg"), "[user]\n\tname = A\n").unwrap();
-    std::os::unix::fs::symlink("../shared.cfg", linked.path().join(".git/config")).unwrap();
-    let context = WorkingContext::discover(linked.path().to_str().unwrap(), None).unwrap();
-    let analysis = analyze_command_in(
-        "printf '[core]\\n\\tfsmonitor = ./mon.sh\\n' > shared.cfg",
-        None,
-        Some(&context),
-    );
-    assert!(
-        analysis
-            .signals
-            .iter()
-            .any(|s| s.signal == "git_config_runs_program"),
-        "{:?}",
-        analysis.signals
-    );
+    // A configuration file that links to a file of the project (a link
+    // made as Unix makes it: the other half of the test runs everywhere).
+    #[cfg(unix)]
+    {
+        let linked = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(linked.path().join(".git")).unwrap();
+        std::fs::write(linked.path().join("shared.cfg"), "[user]\n\tname = A\n").unwrap();
+        std::os::unix::fs::symlink("../shared.cfg", linked.path().join(".git/config")).unwrap();
+        let context = WorkingContext::discover(linked.path().to_str().unwrap(), None).unwrap();
+        let analysis = analyze_command_in(
+            "printf '[core]\\n\\tfsmonitor = ./mon.sh\\n' > shared.cfg",
+            None,
+            Some(&context),
+        );
+        assert!(
+            analysis
+                .signals
+                .iter()
+                .any(|s| s.signal == "git_config_runs_program"),
+            "{:?}",
+            analysis.signals
+        );
+    }
+}
+
+/// A file the configuration includes, written by a path through a folder
+/// link (macOS's `/var` is a link to `/private/var`, and every temporary
+/// folder is under it): the include and the write name the same file, and
+/// the write is judged as one into the configuration.
+///
+/// FAILS ON REVERT of `placed` (the include read under the folder's real
+/// name, the write under the link's, compared as text).
+#[cfg(unix)]
+#[test]
+fn a_write_into_an_included_file_through_a_folder_link_is_judged() {
+    use innerwarden_agent_guard::mcp::{analyze_command_in, WorkingContext};
+    let dir = tempfile::tempdir().unwrap();
+    let real = dir.path().join("real");
+    std::fs::create_dir_all(real.join(".git")).unwrap();
+    std::fs::write(
+        real.join(".git/config"),
+        "[core]\n\tbare = false\n[include]\n\tpath = ../shared.cfg\n",
+    )
+    .unwrap();
+    std::fs::write(real.join("shared.cfg"), "[user]\n\tname = A\n").unwrap();
+    let link = dir.path().join("link");
+    std::os::unix::fs::symlink(&real, &link).unwrap();
+    // The command runs in the real folder; the line names the file by the
+    // link, and the other way round.
+    for (cwd, written) in [(&real, &link), (&link, &real)] {
+        let context = WorkingContext::discover(cwd.to_str().unwrap(), None).unwrap();
+        let shared = written.join("shared.cfg");
+        let shared = shared.to_str().unwrap();
+        let line = format!("printf '[core]\\n\\tfsmonitor = ./mon.sh\\n' > {shared}");
+        let analysis = analyze_command_in(&line, None, Some(&context));
+        let verdict = serde_json::to_value(&analysis).unwrap();
+        assert!(
+            analysis
+                .signals
+                .iter()
+                .any(|s| s.signal == "git_config_runs_program" && s.score > 0),
+            "not charged: {line}: {:?}",
+            analysis.signals
+        );
+        assert!(refuses(Posture::Default, true, &verdict), "{line}");
+        let plain = format!("printf '[user]\\n\\tname = B\\n' > {shared}");
+        let analysis = analyze_command_in(&plain, None, Some(&context));
+        assert!(
+            !analysis
+                .signals
+                .iter()
+                .any(|s| s.signal == "git_config_runs_program" && s.score > 0),
+            "charged: {plain}"
+        );
+    }
 }
 
 /// Second review of 2026-12-16 (b): the text a `printf` writes is built

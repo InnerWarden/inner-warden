@@ -50,6 +50,24 @@ impl Host {
         host
     }
 
+    /// A host whose HOME is a link to a folder beside it, as every
+    /// temporary folder on macOS is (`/var` links to `/private/var`): the
+    /// hook runs in the project's real folder, the agent names its files
+    /// through the link.
+    #[cfg(unix)]
+    fn new_linked(posture: &str) -> Self {
+        let dir = tempfile::TempDir::new().expect("scratch dir");
+        let real = dir.path().join("real-home");
+        std::fs::create_dir_all(&real).expect("real home");
+        std::os::unix::fs::symlink(&real, dir.path().join("home")).expect("home link");
+        let host = Self { dir };
+        std::fs::create_dir_all(host.project().join(".git")).expect("project");
+        let config = host.home().join(".config/innerwarden");
+        std::fs::create_dir_all(&config).unwrap();
+        std::fs::write(config.join("posture"), format!("{posture}\n")).unwrap();
+        host
+    }
+
     fn home(&self) -> PathBuf {
         self.dir.path().join("home")
     }
@@ -248,6 +266,54 @@ fn ordinary_settings_run_in_both_postures() {
 fn a_file_tool_write_into_an_included_file_is_judged() {
     for posture in ["default", "strict"] {
         let host = Host::new(posture);
+        std::fs::write(
+            host.project().join(".git/config"),
+            "[core]\n\tbare = false\n[include]\n\tpath = ../shared.cfg\n",
+        )
+        .unwrap();
+        std::fs::write(host.project().join("shared.cfg"), "[user]\n\tname = A\n").unwrap();
+        let shared = host.project().join("shared.cfg");
+        let shared = shared.to_str().unwrap();
+        assert_eq!(
+            host.call(
+                "Write",
+                json!({"file_path": shared, "content": "[core]\n\tfsmonitor = ./mon.sh\n"})
+            ),
+            Out::Refused,
+            "{posture}: Write"
+        );
+        assert_eq!(
+            host.call(
+                "Edit",
+                json!({"file_path": shared, "old_string": "[user]\n", "new_string": "[core]\n\tpager = sh -c id\n[user]\n"})
+            ),
+            Out::Refused,
+            "{posture}: Edit"
+        );
+        assert_eq!(
+            host.call(
+                "Write",
+                json!({"file_path": shared, "content": "[user]\n\tname = B\n"})
+            ),
+            Out::Runs,
+            "{posture}: plain Write"
+        );
+    }
+}
+
+/// The same write into an included file, the HOME reached through a folder
+/// link: the hook reads the configuration from the folder it runs in (its
+/// real name), the file tool names the file through the link, and the two
+/// are the same file. This is how every temporary folder on macOS is
+/// placed, and how a project linked into the home is.
+///
+/// FAILS ON REVERT of `placed` in the guard: the `Write` and the `Edit`
+/// below run.
+#[cfg(unix)]
+#[test]
+fn a_file_tool_write_into_an_included_file_through_a_folder_link_is_judged() {
+    for posture in ["default", "strict"] {
+        let host = Host::new_linked(posture);
         std::fs::write(
             host.project().join(".git/config"),
             "[core]\n\tbare = false\n[include]\n\tpath = ../shared.cfg\n",
