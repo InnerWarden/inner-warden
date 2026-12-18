@@ -1,6 +1,6 @@
 # cargo-mutants settings, read by every run of it in this repo (the nightly
-# diff shards and the Sunday sweep in .github/workflows/nightly-deep.yml, and
-# a local `cargo mutants`). They change how the tree is built for mutation
+# diff run and the Sunday sweep in .github/workflows/nightly-deep.yml, the run
+# before a pull request, and a local `cargo mutants`). They change how the tree is built for mutation
 # testing only; `cargo build` and `cargo test` are untouched.
 #
 # WHY THE DEPENDENCIES ARE OPTIMISED. On 2026-11-27 the unmutated test run of
