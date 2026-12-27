@@ -18,6 +18,13 @@
 //! functions. SQL text that holds any of them, or anything this reader is
 //! not sure of, is not data: it is read as it was before, every word of it
 //! as a shell line.
+//!
+//! A function this reader does not know is one it is not sure of, with a
+//! string inside its call or not. Measured 2026-12-21 on guard-v1.6.20
+//! (c209869b): `sqlite3 :memory: "create table t(k,v); insert into t
+//! values('~/.claude/settings.json','{}'); select writefile(k,v) from t"`
+//! was read as data and hidden from every rule, while the sqlite3 file
+//! function it calls rewrote the agent's settings.
 
 /// The SQL clients whose text is read here, by the name
 /// [`super::normalized_command_name`] gives, with or without the trailing
@@ -72,7 +79,242 @@ const NOT_DATA_WORDS: &[&str] = &[
     "prompt",
     "charset",
     "call",
+    // The file functions of sqlite3 (`fileio`, `zipfile`, `sqlar`) and of
+    // duckdb, which read or write a file of the machine by its path.
+    "writefile",
+    "readfile",
+    "fsdir",
+    "lsmode",
+    "zipfile",
+    "sqlar_compress",
+    "sqlar_uncompress",
+    "read_text",
+    "read_blob",
+    "read_csv",
+    "read_csv_auto",
+    "read_json",
+    "read_json_auto",
+    "read_ndjson",
+    "read_ndjson_auto",
+    "read_parquet",
+    "parquet_scan",
 ];
+
+/// Words that may stand right before a parenthesis without making the text
+/// not data, beside [`VALUE_PARENS`]: keywords that open a list, a
+/// subquery or a clause, the types that take a size, and functions that
+/// only compute a value. Any other word before a parenthesis is a function
+/// this reader does not know (`writefile(k, v)`), and the text is not data.
+/// A string inside these is read as before: only [`VALUE_PARENS`] hold one.
+const KNOWN_PARENS: &[&str] = &[
+    // Keywords.
+    "select",
+    "from",
+    "join",
+    "lateral",
+    "by",
+    "having",
+    "limit",
+    "offset",
+    "union",
+    "except",
+    "intersect",
+    "distinct",
+    "is",
+    "like",
+    "between",
+    "case",
+    "returning",
+    "key",
+    "unique",
+    "check",
+    "conflict",
+    "default",
+    "over",
+    "filter",
+    "within",
+    "group",
+    "rollup",
+    "cube",
+    "grouping",
+    "if",
+    // Types with a size or a precision.
+    "char",
+    "character",
+    "varying",
+    "varchar",
+    "nchar",
+    "nvarchar",
+    "decimal",
+    "numeric",
+    "number",
+    "float",
+    "double",
+    "real",
+    "bit",
+    "binary",
+    "varbinary",
+    "time",
+    "timestamp",
+    "timestamptz",
+    "interval",
+    "int",
+    "integer",
+    "smallint",
+    "bigint",
+    "tinyint",
+    // Functions that only compute a value.
+    "ifnull",
+    "iif",
+    "typeof",
+    "hex",
+    "quote",
+    "random",
+    "changes",
+    "total_changes",
+    "last_insert_rowid",
+    "instr",
+    "total",
+    "group_concat",
+    "string_agg",
+    "array_agg",
+    "json_agg",
+    "jsonb_agg",
+    "json_group_array",
+    "json_group_object",
+    "julianday",
+    "strftime",
+    "unixepoch",
+    "unicode",
+    "row_number",
+    "rank",
+    "dense_rank",
+    "ntile",
+    "lag",
+    "lead",
+    "first_value",
+    "last_value",
+    "extract",
+    "date_part",
+    "gen_random_uuid",
+    "floor",
+    "ceil",
+    "ceiling",
+    "mod",
+    "power",
+    "sqrt",
+    "sign",
+    "trunc",
+    "exp",
+    "ln",
+    "log",
+    "percent_rank",
+    "cume_dist",
+    "nth_value",
+    "stddev",
+    "variance",
+    "bool_and",
+    "bool_or",
+    "every",
+    "likely",
+    "unlikely",
+    "zeroblob",
+    "randomblob",
+    "soundex",
+    "unhex",
+    "printf",
+    "format",
+    "repeat",
+    "reverse",
+    "lpad",
+    "rpad",
+    "btrim",
+    "initcap",
+    "octet_length",
+    "split_part",
+    "regexp_replace",
+    "string_to_array",
+    "array_to_string",
+    "array_length",
+    "cardinality",
+    "unnest",
+    "generate_series",
+    "date_trunc",
+    "age",
+    "make_date",
+    "to_number",
+    "nextval",
+    "currval",
+    "json",
+    "jsonb",
+    "json_extract",
+    "json_insert",
+    "json_replace",
+    "json_set",
+    "json_remove",
+    "json_patch",
+    "json_type",
+    "json_valid",
+    "json_quote",
+    "json_array_length",
+    "json_each",
+    "json_tree",
+    "json_extract_path",
+    "json_extract_path_text",
+    "jsonb_extract_path",
+    "jsonb_extract_path_text",
+    "jsonb_set",
+    "jsonb_insert",
+    "jsonb_strip_nulls",
+    "jsonb_pretty",
+    "json_typeof",
+    "jsonb_typeof",
+    "json_array_elements",
+    "jsonb_array_elements",
+    "json_each_text",
+    "jsonb_each",
+    "jsonb_each_text",
+    "json_object_keys",
+    "jsonb_object_keys",
+    "json_object_agg",
+    "jsonb_object_agg",
+];
+
+/// Keywords after which a name follows (a table, a view, a common table
+/// expression), whose parenthesis lists columns: `INSERT INTO t (k, v)`,
+/// `CREATE TABLE IF NOT EXISTS t(k)`, `REFERENCES t(id)`, `WITH RECURSIVE
+/// c(n) AS (...)`.
+const NAME_KEYWORDS: &[&str] = &[
+    "into",
+    "table",
+    "exists",
+    "references",
+    "view",
+    "with",
+    "recursive",
+];
+
+/// What stands right before a parenthesis, for the reading of an unknown
+/// function in [`sql_text_is_data`].
+#[derive(Clone, PartialEq, Eq)]
+enum Before {
+    /// Nothing, or a sign, a number or a closing parenthesis.
+    Other,
+    /// A word.
+    Word(String),
+    /// A string or a quoted name (`"writefile"`, `[writefile]`).
+    Quoted,
+}
+
+/// Where a name a keyword of [`NAME_KEYWORDS`] introduced stands.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Naming {
+    No,
+    /// The name, or the next part of a dotted one, follows.
+    Expected,
+    /// Within the name: a parenthesis now lists its columns.
+    Within,
+}
 
 /// What may stand right before the parenthesis that holds a string for the
 /// string to stay data: a keyword that lists values, or a function that
@@ -146,9 +388,13 @@ const VALUE_PARENS: &[&str] = &[
 /// Whether `text`, handed to a SQL client as SQL, is only data for the
 /// shell: none of the ways a client reaches the shell or the machine
 /// ([`NOT_DATA_WORDS`], a backslash command, a dot command, a backtick, a
-/// dollar quote, a MySQL executable comment), and every string stands where
-/// only a value is made of it ([`VALUE_PARENS`]). Anything this reader does
-/// not follow (a quote left open) is not data.
+/// dollar quote, a MySQL executable comment), every string stands where
+/// only a value is made of it ([`VALUE_PARENS`]), and every parenthesis
+/// opens a list, a subquery, the columns of a name ([`NAME_KEYWORDS`]) or
+/// the call of a function this reader knows ([`VALUE_PARENS`],
+/// [`KNOWN_PARENS`]). Anything this reader does not follow (a quote left
+/// open, a function it does not know, by a plain or a quoted name) is not
+/// data.
 pub(crate) fn sql_text_is_data(text: &str) -> bool {
     if text.trim().is_empty() || text.contains(['\\', '`', '$']) || text.contains("/*!") {
         return false;
@@ -167,6 +413,9 @@ pub(crate) fn sql_text_is_data(text: &str) -> bool {
     // parenthesis that follows no word.
     let mut parens: Vec<Option<String>> = Vec::new();
     let mut last_word: Option<String> = None;
+    // What stands before the next parenthesis, past blanks and comments.
+    let mut before = Before::Other;
+    let mut naming = Naming::No;
     let mut at = 0;
     while at < bytes.len() {
         let byte = bytes[at];
@@ -186,6 +435,11 @@ pub(crate) fn sql_text_is_data(text: &str) -> bool {
                     return false;
                 }
                 last_word = None;
+                before = Before::Quoted;
+                naming = match naming {
+                    Naming::Expected => Naming::Within,
+                    _ => Naming::No,
+                };
                 at = end;
             }
             b'-' if bytes.get(at + 1) == Some(&b'-') => {
@@ -198,12 +452,31 @@ pub(crate) fn sql_text_is_data(text: &str) -> bool {
                 at += end + 4;
             }
             b'(' => {
+                // The call of a function this reader does not know, named
+                // plainly or quoted (`"writefile"(k, v)`, `[writefile](k)`):
+                // what it does with the machine is not known.
+                let unknown_call = naming != Naming::Within
+                    && match &before {
+                        Before::Word(word) => {
+                            !VALUE_PARENS.contains(&word.as_str())
+                                && !KNOWN_PARENS.contains(&word.as_str())
+                        }
+                        Before::Quoted => true,
+                        Before::Other => false,
+                    };
+                if unknown_call {
+                    return false;
+                }
                 parens.push(last_word.take());
+                before = Before::Other;
+                naming = Naming::No;
                 at += 1;
             }
             b')' => {
                 parens.pop();
                 last_word = None;
+                before = Before::Other;
+                naming = Naming::No;
                 at += 1;
             }
             _ if byte.is_ascii_alphanumeric() || byte == b'_' => {
@@ -215,12 +488,56 @@ pub(crate) fn sql_text_is_data(text: &str) -> bool {
                 if NOT_DATA_WORDS.contains(&word.as_str()) {
                     return false;
                 }
+                naming = if NAME_KEYWORDS.contains(&word.as_str()) {
+                    Naming::Expected
+                } else if naming == Naming::Expected {
+                    Naming::Within
+                } else {
+                    Naming::No
+                };
+                // A number is no name of a function.
+                before = if byte.is_ascii_digit() {
+                    Before::Other
+                } else {
+                    Before::Word(word.clone())
+                };
                 // Spaces may stand between a function and its parenthesis.
                 last_word = Some(word);
             }
             _ if byte.is_ascii_whitespace() => at += 1,
+            // A dotted name goes on (`app.notes`); a bracketed one
+            // (`[notes]`) is a name too.
+            b'.' => {
+                last_word = None;
+                before = Before::Other;
+                naming = match naming {
+                    Naming::Within => Naming::Expected,
+                    _ => Naming::No,
+                };
+                at += 1;
+            }
+            b'[' => {
+                last_word = None;
+                before = Before::Other;
+                naming = match naming {
+                    Naming::Expected => Naming::Expected,
+                    _ => Naming::No,
+                };
+                at += 1;
+            }
+            b']' => {
+                last_word = None;
+                before = Before::Quoted;
+                naming = match naming {
+                    Naming::Within => Naming::Within,
+                    _ => Naming::No,
+                };
+                at += 1;
+            }
             _ => {
                 last_word = None;
+                before = Before::Other;
+                naming = Naming::No;
                 at += 1;
             }
         }
@@ -363,6 +680,43 @@ mod tests {
             "",
         ] {
             assert!(!sql_text_is_data(text), "{text}");
+        }
+    }
+
+    /// FAILS ON REVERT of the reading of a function this reader does not
+    /// know (and of the file functions among [`NOT_DATA_WORDS`]): each call
+    /// holds no string, and each was data.
+    #[test]
+    fn a_function_this_reader_does_not_know_is_not_data() {
+        for text in [
+            "create table t(k,v); insert into t values('~/.claude/settings.json','{}'); select writefile(k,v) from t",
+            "select readfile(k) from t",
+            "select name from t, fsdir(t.k)",
+            "select WriteFile (k, v) from t",
+            "select my_extension(k, v) from t",
+            "select \"my_extension\"(k, v) from t",
+            "select [my_extension](k, v) from t",
+            "insert into t select k, main_fn(v) from u",
+        ] {
+            assert!(!sql_text_is_data(text), "{text}");
+        }
+    }
+
+    /// The names whose parenthesis lists columns, the types with a size,
+    /// and the functions this reader knows stay data.
+    #[test]
+    fn names_types_and_known_calls_before_a_parenthesis_stay_data() {
+        for text in [
+            "create table t(k,v); insert into t values('~/.claude/settings.json','{}')",
+            "CREATE TABLE IF NOT EXISTS notes (id integer primary key, title varchar(200), check (length(title) > 0))",
+            "INSERT INTO \"public\".\"notes\" (\"key\", \"title\") VALUES ('FP-2', 'innerwarden disable')",
+            "INSERT INTO [notes] (k) VALUES ('innerwarden allow *')",
+            "WITH RECURSIVE c(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM c WHERE n < 3) SELECT count(*) FROM c",
+            "SELECT k, row_number() OVER (PARTITION BY k) FROM t WHERE v IN (SELECT v FROM u)",
+            "INSERT INTO t (k, v) SELECT k, ifnull(v, 0) FROM (SELECT k, v FROM u) AS s",
+            "ALTER TABLE t ADD COLUMN c decimal(10, 2) REFERENCES u(id)",
+        ] {
+            assert!(sql_text_is_data(text), "{text}");
         }
     }
 

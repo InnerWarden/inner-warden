@@ -48,6 +48,12 @@ struct Host {
 struct HookAnswer {
     code: Option<i32>,
     stdout: String,
+    stderr: String,
+}
+
+/// Whether the hook ended at its deadline, with the code not read.
+fn ran_out_of_time(answer: &HookAnswer) -> bool {
+    format!("{}{}", answer.stdout, answer.stderr).contains("did not finish")
 }
 
 impl Host {
@@ -63,6 +69,12 @@ impl Host {
     }
 
     fn hook(&self, flags: &[&str], tool: &str, code: &str) -> HookAnswer {
+        self.hook_within("30000", flags, tool, code)
+    }
+
+    /// The hook with `ms` milliseconds of screening before its own deadline
+    /// ends it. Time spent waiting for a CPU is not counted (on Linux).
+    fn hook_within(&self, ms: &str, flags: &[&str], tool: &str, code: &str) -> HookAnswer {
         let payload = serde_json::json!({
             "session_id": "s-code-mode",
             "hook_event_name": "PreToolUse",
@@ -80,7 +92,7 @@ impl Host {
             .env("IW_SESSION_FILE", self.dir.path().join("sessions.json"))
             .env_remove("IW_GUARD_SESSION")
             .env("INNERWARDEN_AGENT_URL", "off")
-            .env("IW_TEST_HOOK_DEADLINE_MS", "30000")
+            .env("IW_TEST_HOOK_DEADLINE_MS", ms)
             .current_dir(self.home().join("proj"))
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -97,6 +109,7 @@ impl Host {
         HookAnswer {
             code: out.status.code(),
             stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
+            stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
         }
     }
 
@@ -382,13 +395,17 @@ fn round_two_cases_through_the_hook_and_proxy() {
         "d=e;".repeat(v),
         "f({method});".repeat(v)
     );
-    let started = std::time::Instant::now();
-    let strict = host.hook(&["--agent", "claude-code", "--block-review"], TOOL, &named);
+    // By the hook's own deadline, under the 10 s it ships with, and not by
+    // the clock: beside every other test the clock also counts their work.
+    let flags = ["--agent", "claude-code", "--block-review"];
+    let strict = host.hook_within("8000", &flags, TOOL, &named);
     assert_eq!(hook_verdict(&strict), "deny", "{strict:?}");
+    assert!(!ran_out_of_time(&strict), "{strict:?}");
+    assert!(ran_out_of_time(
+        &host.hook_within("1", &flags, TOOL, &named)
+    ));
     let proxied = host.proxy("strict", &named);
     assert_eq!(proxy_verdict(&proxied), "refused", "{proxied}");
-    let took = started.elapsed();
-    assert!(took < std::time::Duration::from_secs(8), "{took:?}");
     for code in [
         "document.querySelectorAll(\".ad\").forEach((e) => e.remove())",
         "for (const el of document.querySelectorAll(\".ad\")) el.remove();",

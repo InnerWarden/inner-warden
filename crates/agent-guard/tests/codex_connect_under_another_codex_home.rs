@@ -13,8 +13,14 @@ use std::path::Path;
 fn why_not_active(home: &Path) -> String {
     std::fs::create_dir_all(home.join(".codex")).unwrap();
     let guard = home.join("bin/innerwarden");
-    let connected =
-        connect_noting_write(home, &CODEX, &guard, false, false, None).expect("connect");
+    let connected = connect_noting_write(
+        home,
+        &CODEX,
+        &guard,
+        innerwarden_agent_guard::mode_asked::ModeAsked::Keep,
+        None,
+    )
+    .expect("connect");
     assert!(home.join(".codex/hooks.json").is_file());
     match connected.outcome {
         Outcome::NotActive { why, .. } => why,

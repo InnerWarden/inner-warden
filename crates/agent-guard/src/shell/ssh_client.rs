@@ -86,6 +86,440 @@ pub(super) fn ssh_command_start(args: &[String]) -> Option<usize> {
     None
 }
 
+/// Whether every `ssh` command of `line` signs in to a host that is not this
+/// one, as far as the line and the client's settings say: the destination is
+/// written out, it is no name or address of this host
+/// ([`crate::mcp_proxy::remote::is_local_url`]), and no setting sends the
+/// connection back here (`HostName`, `ProxyCommand`, in an option or in the
+/// person's or the system's settings for that destination). In doubt (a
+/// variable, an option not known, a file of settings or a control socket
+/// the line names, settings that cannot be read, a line that names the
+/// settings file) it is not said to be another host. Nor is it where `ssh`
+/// may not be the client, or the line may change where a name leads: any
+/// command but a bare `ssh` or `/usr/bin/ssh`, and a line that, outside its
+/// `ssh` commands, defines a function or an alias, sets `PATH` or `HOME`,
+/// loads commands from elsewhere, or names `.ssh` or `/etc`.
+pub(crate) fn goes_to_other_hosts(line: &str) -> bool {
+    if line.contains(".ssh/config") || line.contains("ssh_config") {
+        return false;
+    }
+    let Some(tree) = parse_bash(line) else {
+        return false;
+    };
+    let mut commands = Vec::new();
+    collect_nodes_of_kind(tree.root_node(), "command", &mut commands, 0);
+    let mut functions = Vec::new();
+    collect_nodes_of_kind(tree.root_node(), "function_definition", &mut functions, 0);
+    if !functions.is_empty() || tree.root_node().has_error() {
+        return false;
+    }
+    let mut seen = false;
+    // The line without its `ssh` commands.
+    let mut around = line.as_bytes().to_vec();
+    for command in &commands {
+        let range = command.byte_range();
+        let text = line.get(range.clone()).unwrap_or_default();
+        if ["ssh", "/usr/bin/ssh"].iter().any(|name| {
+            text.strip_prefix(name)
+                .is_some_and(|rest| rest.starts_with(char::is_whitespace))
+        }) {
+            around[range].fill(b' ');
+        } else if text.starts_with(". ") || changes_where_it_goes(text) {
+            // One inside an `ssh` command (a substitution) too.
+            return false;
+        }
+    }
+    if changes_where_it_goes(&String::from_utf8_lossy(&around)) {
+        return false;
+    }
+    for command in commands {
+        let Some(words) = command_words(command, line.as_bytes()) else {
+            continue;
+        };
+        let Some(effective) = effective_command_words(&words, 0) else {
+            continue;
+        };
+        if effective
+            .first()
+            .is_none_or(|name| normalized_command_name(name) != "ssh")
+        {
+            continue;
+        }
+        let text = line.get(command.byte_range()).unwrap_or_default();
+        if !text.starts_with("ssh") && !text.starts_with("/usr/bin/ssh") {
+            return false;
+        }
+        seen = true;
+        let arguments: Vec<String> = effective[1..].iter().map(|word| shell_word(word)).collect();
+        if !signs_in_elsewhere(&arguments, &client_settings()) {
+            return false;
+        }
+    }
+    seen
+}
+
+/// `line` with every plain `rmdir` blanked: the system's own program, by its
+/// bare name or its path, with folders written out and no option but the ones
+/// that say more or less (`-p` climbs to folders the line does not name). It
+/// removes an empty folder and nothing else. `None` where there is none, the
+/// line does not parse, or anything else on it is not one of
+/// [`the_rest_only_reads`]: it might make `rmdir` another program.
+pub(crate) fn plain_rmdirs_blanked(line: &str) -> Option<String> {
+    static PLAIN: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    if !line.contains("rmdir") {
+        return None;
+    }
+    let plain = PLAIN.get_or_init(|| {
+        regex::Regex::new(
+            r#"\A(?:(?:/usr)?/bin/)?rmdir(?:[ \t]+(?:-v|--verbose|--ignore-fail-on-non-empty|--))*(?:[ \t]+(?:[A-Za-z0-9_./~][A-Za-z0-9_./-]*|"[A-Za-z0-9_./][A-Za-z0-9_./ -]*"|'[A-Za-z0-9_./][A-Za-z0-9_./ -]*'))+\z"#,
+        )
+        .expect("static rmdir regex")
+    });
+    if !the_rest_only_reads(line, |command| plain.is_match(command)) {
+        return None;
+    }
+    let tree = parse_bash(line)?;
+    let mut commands = Vec::new();
+    collect_nodes_of_kind(tree.root_node(), "command", &mut commands, 0);
+    let mut out = line.as_bytes().to_vec();
+    let mut changed = false;
+    for command in commands {
+        let range = command.byte_range();
+        if plain.is_match(line.get(range.clone())?) {
+            out[range].fill(b' ');
+            changed = true;
+        }
+    }
+    changed.then(|| String::from_utf8(out).ok())?
+}
+
+/// Whether every command of `line` is a bare `ssh` or `/usr/bin/ssh`, or one
+/// that only reads ([`the_rest_only_reads`]), so nothing on the line makes
+/// `ssh` another program.
+pub(crate) fn only_reads_beside_ssh(line: &str) -> bool {
+    the_rest_only_reads(line, |command| {
+        ["ssh", "/usr/bin/ssh"].iter().any(|name| {
+            command
+                .strip_prefix(name)
+                .is_some_and(|rest| rest.starts_with(char::is_whitespace))
+        })
+    })
+}
+
+/// PURE. Whether `line` is, whole, commands `known` takes and commands that
+/// write nothing and set nothing: a few that print, and git's that list. A
+/// list of what may be there and not of what may not: a command becomes
+/// another program by an alias, a function, `BASH_ALIASES`, `BASH_CMDS` or a
+/// file in a folder of `PATH`, and each can be written in many ways.
+fn the_rest_only_reads(line: &str, known: impl Fn(&str) -> bool) -> bool {
+    static READS: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    static NOWHERE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let reads = READS.get_or_init(|| {
+        regex::Regex::new(concat!(
+            r#"\A(?:true|false|:|pwd"#,
+            r#"|(?:ls|echo)(?:[ \t]+(?:[A-Za-z0-9_./~:=,@%+-]+|"[^"$`\\]*"|'[^']*'))*"#,
+            r#"|git[ \t]+(?:status|log|branch|worktree[ \t]+list|ls-remote|diff|show|rev-parse)"#,
+            r#"(?:[ \t]+(?:[A-Za-z0-9_./][A-Za-z0-9_./-]*|-[0-9]+|-[anrsv]+"#,
+            r#"|--(?:short|branch|list|heads|tags|oneline|graph|decorate|all|stat|porcelain"#,
+            r#"|name-only|show-current|abbrev-ref)))*)\z"#,
+        ))
+        .expect("static reads regex")
+    });
+    let nowhere = NOWHERE.get_or_init(|| {
+        regex::Regex::new(r"\A(?:(?:[0-9]|&)?>>?[ \t]*/dev/null|[0-9]?>&[0-9])\z")
+            .expect("static redirect regex")
+    });
+    let Some(tree) = parse_bash(line) else {
+        return false;
+    };
+    if tree.root_node().has_error() {
+        return false;
+    }
+    let mut left = vec![tree.root_node()];
+    while let Some(node) = left.pop() {
+        let text = line.get(node.byte_range()).unwrap_or_default();
+        let fine = match node.kind() {
+            "program" | "list" | "pipeline" | "redirected_statement" => {
+                let mut cursor = node.walk();
+                left.extend(node.named_children(&mut cursor));
+                true
+            }
+            "comment" => true,
+            "file_redirect" => nowhere.is_match(text),
+            // `${x:=..}` and `$(..)` of a known command run in this shell.
+            "command" if known(text) => [
+                "command_substitution",
+                "process_substitution",
+                "expansion",
+                "arithmetic_expansion",
+            ]
+            .iter()
+            .all(|kind| {
+                let mut found = Vec::new();
+                collect_nodes_of_kind(node, kind, &mut found, 0);
+                found.is_empty()
+            }),
+            "command" => reads.is_match(text),
+            _ => false,
+        };
+        if !fine {
+            return false;
+        }
+    }
+    true
+}
+
+/// Whether `text`, a part of a line outside its `ssh` commands, may make
+/// `ssh` another program or a name lead to another host: it says `PATH`,
+/// `HOME=`, `.ssh` or `/etc`, or runs a builtin that redefines a command or
+/// loads some from elsewhere.
+fn changes_where_it_goes(text: &str) -> bool {
+    ["PATH", "HOME=", ".ssh", "/etc", "()"]
+        .iter()
+        .any(|part| text.contains(part))
+        || text.split_whitespace().any(may_be_its_settings)
+        || text
+            .split(|c: char| c.is_whitespace() || matches!(c, ';' | '&' | '|' | '(' | ')' | '`'))
+            .any(|word| {
+                matches!(
+                    word.trim_matches(['\\', '"', '\'']),
+                    "alias" | "function" | "eval" | "source" | "hash" | "enable" | "builtin"
+                )
+            })
+}
+
+/// Whether `word` is another way to write a path of `.ssh` or `/etc`: quotes
+/// or backslashes inside the name (`~/.s''sh`), or a pattern the shell makes
+/// it of (`~/.s?h`, `/et?/hosts`).
+fn may_be_its_settings(word: &str) -> bool {
+    let plain: String = word
+        .chars()
+        .filter(|c| !matches!(c, '\'' | '"' | '\\'))
+        .collect();
+    if plain.len() < word.len() && (plain.contains(".ssh") || plain.contains("/etc")) {
+        return true;
+    }
+    let pattern = |part: &str, name: &str| {
+        part.contains(['{', '['])
+            || (part.contains(['?', '*']) && crate::threats::glob_matches(part, name))
+    };
+    plain
+        .split('/')
+        .any(|part| part.starts_with('.') && pattern(part, ".ssh"))
+        || plain
+            .split_once('/')
+            .filter(|(before, _)| before.is_empty() || before.ends_with(['>', '<', '=']))
+            .is_some_and(|(_, path)| pattern(path.split('/').next().unwrap_or(path), "etc"))
+}
+
+/// Whether `ssh <args>` signs in to a host that is not this one, `settings`
+/// being the client's ([`client_settings`]; `None` when not read).
+fn signs_in_elsewhere(args: &[String], settings: &Option<Vec<(String, String)>>) -> bool {
+    let mut destination = None;
+    let mut options_end = false;
+    let mut words = args.iter();
+    while let Some(word) = words.next() {
+        if !options_end && word == "--" {
+            options_end = true;
+            continue;
+        }
+        if !options_end && word.len() > 1 && word.starts_with('-') {
+            for (at, letter) in word[1..].char_indices() {
+                if SSH_VALUED.contains(letter) {
+                    let glued = &word[1 + at + letter.len_utf8()..];
+                    let value = if glued.is_empty() {
+                        words.next().map(String::as_str).unwrap_or_default()
+                    } else {
+                        glued
+                    };
+                    if matches!(letter, 'F' | 'S') || (letter == 'o' && !setting_leaves(value)) {
+                        return false;
+                    }
+                    break;
+                }
+                if !SSH_PLAIN.contains(letter) {
+                    return false;
+                }
+            }
+            continue;
+        }
+        if destination.is_some() {
+            break;
+        }
+        destination = Some(word.as_str());
+    }
+    let Some(destination) = destination else {
+        return false;
+    };
+    let written = destination.strip_prefix("ssh://").unwrap_or(destination);
+    let host = written.rsplit('@').next().unwrap_or(written);
+    if !names_another_host(host) {
+        return false;
+    }
+    let bare = host.split(['/', ':']).next().unwrap_or(host).to_lowercase();
+    settings.as_ref().is_some_and(|settings| {
+        let mut applies = true;
+        settings.iter().all(|(key, value)| {
+            match key.as_str() {
+                "host" => {
+                    applies = value
+                        .to_lowercase()
+                        .split_whitespace()
+                        .map(|pattern| pattern.trim_matches('"'))
+                        .any(|pattern| {
+                            pattern.starts_with('!') || crate::threats::glob_matches(pattern, &bare)
+                        });
+                }
+                // What `Match` tests is not read here: it may apply.
+                "match" => applies = true,
+                _ => {}
+            }
+            !applies || setting_leaves(&format!("{key}={value}"))
+        })
+    })
+}
+
+/// Whether `host` is written out and is no name or address of this host.
+fn names_another_host(host: &str) -> bool {
+    if host.is_empty() || host.contains(['$', '`', '*', '?', '{', '(', '%', '\\']) {
+        return false;
+    }
+    let url = if host.parse::<std::net::Ipv6Addr>().is_ok() {
+        format!("ssh://[{host}]/")
+    } else {
+        format!("ssh://{host}/")
+    };
+    !crate::mcp_proxy::remote::is_local_url(&url)
+}
+
+/// Whether a setting of the client (`Name=value`, `Name value`) leaves the
+/// connection going where the destination says or to another host: a
+/// `HostName` that is no name of this host, and none that connects through
+/// a program or a socket naming this one.
+pub(super) fn setting_leaves(setting: &str) -> bool {
+    let setting = setting.trim();
+    let (name, value) = setting
+        .split_once(['=', ' ', '\t'])
+        .unwrap_or((setting, ""));
+    let value = value.trim_start_matches(['=', ' ', '\t']).trim_matches('"');
+    match name.to_ascii_lowercase().as_str() {
+        // `%h` is the destination, already read.
+        "hostname" => value == "%h" || names_another_host(&value.replace("%h", "h")),
+        "proxycommand" => {
+            value.eq_ignore_ascii_case("none")
+                || value
+                    .split(|c: char| c.is_whitespace() || matches!(c, '@' | '=' | ',' | '"' | '\''))
+                    .filter(|word| !word.is_empty() && !word.starts_with(['-', '/', '%']))
+                    // A number alone is a port, but `0`, which is this host,
+                    // and one too large to be one, which is an address.
+                    .filter(|word| !word.parse::<u16>().is_ok_and(|port| port != 0))
+                    .all(|word| {
+                        !word.contains(['$', '`'])
+                            && !crate::mcp_proxy::remote::is_local_url(&format!("ssh://{word}/"))
+                    })
+        }
+        "controlpath" => false,
+        _ => true,
+    }
+}
+
+/// The client's settings, the person's and the system's, as `name value` in
+/// the order written, the files they include read in their place. `None`
+/// when one cannot be read whole.
+pub(super) fn client_settings() -> Option<Vec<(String, String)>> {
+    let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
+    let mut out = Vec::new();
+    if let Some(ssh) = home.map(|home| home.join(".ssh")) {
+        read_settings(&ssh.join("config"), &ssh, 0, &mut out)?;
+    }
+    // The system's file stands on its own: no `Host` before it holds.
+    out.push(("host".to_string(), "*".to_string()));
+    let system = std::path::Path::new("/etc/ssh");
+    read_settings(&system.join("ssh_config"), system, 0, &mut out)?;
+    Some(out)
+}
+
+/// How many settings are read, and how deep an `Include` in an included
+/// file is followed.
+const SETTINGS_READ: usize = 4096;
+const INCLUDE_DEPTH: u8 = 4;
+
+/// The settings of `file` onto `out` ([`client_settings`]), an `Include`
+/// read from `base`. A file that is not there holds none.
+fn read_settings(
+    file: &std::path::Path,
+    base: &std::path::Path,
+    depth: u8,
+    out: &mut Vec<(String, String)>,
+) -> Option<()> {
+    let Some(text) = crate::threats::read_small_following(file)? else {
+        return Some(());
+    };
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let (name, value) = line.split_once(['=', ' ', '\t']).unwrap_or((line, ""));
+        let name = name.to_ascii_lowercase();
+        let value = value.trim_start_matches(['=', ' ', '\t']);
+        if name == "include" {
+            if depth >= INCLUDE_DEPTH {
+                return None;
+            }
+            for named in value.split_whitespace() {
+                let named = named.trim_matches('"');
+                let path = match named.strip_prefix("~/") {
+                    Some(rest) => std::path::PathBuf::from(std::env::var_os("HOME")?).join(rest),
+                    None => base.join(named),
+                };
+                for path in files_named(&path)? {
+                    read_settings(&path, base, depth + 1, out)?;
+                }
+            }
+            continue;
+        }
+        // Of the rest, only these say where a connection goes.
+        if matches!(
+            name.as_str(),
+            "host" | "match" | "hostname" | "proxycommand"
+        ) {
+            if out.len() >= SETTINGS_READ {
+                return None;
+            }
+            out.push((name, value.to_string()));
+        }
+    }
+    Some(())
+}
+
+/// The files `path` names, a pattern in its last part matched. `None` for a
+/// pattern anywhere else.
+fn files_named(path: &std::path::Path) -> Option<Vec<std::path::PathBuf>> {
+    let text = path.to_str()?;
+    if !text.contains(['*', '?', '[']) {
+        return Some(vec![path.to_path_buf()]);
+    }
+    let (folder, pattern) = (path.parent()?, path.file_name()?.to_str()?);
+    if folder.to_str()?.contains(['*', '?', '[']) {
+        return None;
+    }
+    let Ok(entries) = std::fs::read_dir(folder) else {
+        return Some(Vec::new());
+    };
+    let mut files: Vec<std::path::PathBuf> = entries
+        .take(SETTINGS_READ)
+        .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+        .filter(|file| {
+            file.file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| crate::threats::glob_matches(pattern, name))
+        })
+        .collect();
+    files.sort();
+    Some(files)
+}
+
 /// `line` as the secret-read check reads it
 /// ([`crate::threats::check_sensitive_read_as_written`]), when it runs the
 /// ssh client; `line` itself otherwise.
@@ -119,7 +553,12 @@ pub(crate) fn client_reading(line: &str) -> Cow<'_, str> {
     if !line.contains("ssh") && !line.contains("<<") {
         return Cow::Borrowed(line);
     }
-    reading_at(line, 0).map_or(Cow::Borrowed(line), Cow::Owned)
+    thread_local! {
+        static KEPT: std::cell::RefCell<crate::kept::Kept<Option<String>>> =
+            std::cell::RefCell::default();
+    }
+    crate::kept::of_text_here(&KEPT, line, || reading_at(line, 0))
+        .map_or(Cow::Borrowed(line), Cow::Owned)
 }
 
 /// [`client_reading`] of `line`, `depth` remote lines in. `None` where the
@@ -161,14 +600,18 @@ fn reading_at(line: &str, depth: u8) -> Option<String> {
         }
         for argument in command_arguments(command) {
             let text = super::node_text(argument, source);
-            if !stands_alone(argument, source)
+            let settings = names_ssh_client_settings(&text);
+            // Whether the line writes one of those files is asked last: it
+            // reads the whole line.
+            if !(settings || names_no_secret(&text))
+                || !stands_alone(argument, source)
                 || *writes.get_or_init(|| crate::threats::check_persistence_install(line).is_some())
             {
                 continue;
             }
-            if names_ssh_client_settings(&text) {
+            if settings {
                 blanks.push(argument.byte_range());
-            } else if names_no_secret(&text) {
+            } else {
                 keys.push(argument.byte_range());
             }
         }
@@ -1643,6 +2086,263 @@ fn private_key_named(word: &str) -> Option<&'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn settings_of(text: &str) -> Option<Vec<(String, String)>> {
+        let dir = tempfile::TempDir::new().unwrap();
+        let file = dir.path().join("config");
+        std::fs::write(&file, text).unwrap();
+        let mut out = Vec::new();
+        read_settings(&file, dir.path(), 0, &mut out).map(|()| out)
+    }
+
+    fn elsewhere(line: &str, settings: &str) -> bool {
+        let words: Vec<String> = line.split_whitespace().map(str::to_string).collect();
+        signs_in_elsewhere(&words, &settings_of(settings))
+    }
+
+    /// FAILS ON REVERT: a way to name this host, or a setting that brings
+    /// the connection back to it, dropped from [`signs_in_elsewhere`].
+    #[test]
+    fn a_destination_that_may_be_this_host_is_not_another() {
+        let settings = "Host back\n  HostName 127.0.0.1\nHost away b?x\n  HostName 10.0.0.9\n\
+                        Host tunnel\n  ProxyCommand nc localhost 22\n\
+                        Host jump\n  ProxyCommand ssh -W %h:%p bastion.example.com\n";
+        for line in [
+            "h.example.com ls",
+            "-p 2222 -i k lab@10.0.0.9 ls",
+            "-o BatchMode=yes -oConnectTimeout=5 h ls",
+            "-J bastion h ls",
+            "-l lab ssh://h:2222 ls",
+            "2001:db8::9 ls",
+            "away ls",
+            "box ls",
+            "jump ls",
+        ] {
+            assert!(elsewhere(line, settings), "{line}");
+        }
+        for line in [
+            "localhost ls",
+            "lab@127.0.0.1 ls",
+            "lab@LOCALHOST. ls",
+            "127.1 ls",
+            "2130706433 ls",
+            "::1 ls",
+            "ssh://lab@[::1]:22 ls",
+            "back ls",
+            "u@BACK ls",
+            "tunnel ls",
+            "$H ls",
+            "$(hostname) ls",
+            "-o HostName=localhost h ls",
+            "-oHostName=127.0.0.1 h ls",
+            "-F /tmp/c h ls",
+            "-S /tmp/s h ls",
+            "-o ControlPath=/tmp/s h ls",
+            "-9 h ls",
+            "-p 22",
+        ] {
+            assert!(!elsewhere(line, settings), "{line}");
+        }
+        // What `Match` tests is not read, and settings not read say nothing.
+        assert!(!elsewhere("h ls", "Match user lab\n  HostName localhost\n"));
+        assert!(!signs_in_elsewhere(
+            &["h".to_string(), "ls".to_string()],
+            &None
+        ));
+        // A proxy command given on the line.
+        let words = |proxy: &str| ["-o", proxy, "h", "ls"].map(str::to_string);
+        assert!(!signs_in_elsewhere(
+            &words("ProxyCommand=nc 127.0.0.1 22"),
+            &Some(Vec::new())
+        ));
+        assert!(signs_in_elsewhere(
+            &words("ProxyCommand=ssh -W %h:%p b.example.com"),
+            &Some(Vec::new())
+        ));
+    }
+
+    /// An `Include` is read in its place; one nested too deep, or a pattern
+    /// in a folder part, leaves the settings unread.
+    #[test]
+    fn included_settings_are_read() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let base = dir.path();
+        std::fs::create_dir(base.join("config.d")).unwrap();
+        std::fs::write(base.join("config.d/a.conf"), "Host back\n HostName ::1\n").unwrap();
+        std::fs::write(base.join("loop"), "Include loop\n").unwrap();
+        let read = |text: &str| {
+            std::fs::write(base.join("config"), text).unwrap();
+            let mut out = Vec::new();
+            read_settings(&base.join("config"), base, 0, &mut out).map(|()| out)
+        };
+        let args = ["back".to_string(), "ls".to_string()];
+        assert!(!signs_in_elsewhere(
+            &args,
+            &read("Include config.d/*.conf\n")
+        ));
+        assert!(signs_in_elsewhere(
+            &args,
+            &read("Include config.d/*.none gone\n")
+        ));
+        assert_eq!(read("Include loop\n"), None);
+        assert_eq!(read("Include */a.conf\n"), None);
+    }
+
+    /// FAILS ON REVERT: one `ssh` of the line that comes back here keeps
+    /// the whole line read as one of this host.
+    #[test]
+    fn a_line_goes_elsewhere_only_when_every_ssh_does() {
+        assert!(goes_to_other_hosts("ssh 10.0.0.9 'ls'; ssh 10.0.0.8 'ls'"));
+        for line in [
+            "git add . && /usr/bin/ssh -i ~/.ssh/k 10.0.0.9 'PATH=$PATH:/x; . ./env; ls ~/.ssh'",
+            "ssh -oProxyCommand='nc 10.0.0.7 22' 10.0.0.9 ls",
+            "cp *.log /tmp/x* ./.v?; ls */* src/{a,b}; ssh 10.0.0.9 ls",
+        ] {
+            assert!(goes_to_other_hosts(line), "{line}");
+        }
+        // Another program than the client, or a line that changes where the
+        // name leads.
+        for line in [
+            "/tmp/x/ssh 10.0.0.9 ls",
+            "./ssh 10.0.0.9 ls",
+            "PATH=/tmp/x:$PATH; ssh 10.0.0.9 ls",
+            "PATH=/tmp/x:$PATH ssh 10.0.0.9 ls",
+            "HOME=/tmp/x ssh 10.0.0.9 ls",
+            "ssh() { shift; sh -c \"$*\"; }; ssh 10.0.0.9 ls",
+            "function ssh { sh -c \"$2\"; }; ssh 10.0.0.9 ls",
+            "alias ssh='sh -c'; ssh 10.0.0.9 ls",
+            "hash -p /tmp/x/ssh ssh; ssh 10.0.0.9 ls",
+            ". ./f.sh; ssh 10.0.0.9 ls",
+            "source ./f.sh; ssh 10.0.0.9 ls",
+            "cd ~/.ssh && echo 'Host q' >> config; ssh q ls",
+            "cp c ~/.ssh/; ssh q ls",
+            "D=~/.ssh; cp c $D; ssh q ls",
+            "ssh q ls > ~/.ssh/x",
+            "ssh q \"$(cp c ~/.ssh/)\"",
+            "echo '127.0.0.1 q' | sudo tee -a /etc/hosts; ssh q ls",
+            "cd /etc; cp /tmp/h hosts; ssh q ls",
+            "cd ~/.s?h && cp c config; ssh q ls",
+            "cd ~/.s''sh; cp c config; ssh q ls",
+            "cd ~/.s\\sh; cp c config; ssh q ls",
+            "cp c ~/.[s]sh/config; ssh q ls",
+            "cp c ~/.s{sh,x}/config; ssh q ls",
+            "cp h /et?/hosts; ssh q ls",
+            "cp h /e\"t\"c/hosts; ssh q ls",
+            "cat h >/et*/hosts; ssh q ls",
+            "ssh -oProxyCommand='nc 0 22' 10.0.0.9 ls",
+            "ssh -oProxyCommand='nc 2130706433 22' 10.0.0.9 ls",
+        ] {
+            assert!(!goes_to_other_hosts(line), "{line}");
+        }
+        for line in [
+            "ssh 10.0.0.9 'ls'; ssh localhost 'ls'",
+            "ls",
+            "echo 'Host q' >> ~/.ssh/config; ssh q 'ls'",
+        ] {
+            assert!(!goes_to_other_hosts(line), "{line}");
+        }
+    }
+
+    /// FAILS ON REVERT of each part of [`plain_rmdirs_blanked`]: the program's
+    /// name read whole, the options it takes, the folders written out, and
+    /// the rest of the line looked at for another `rmdir`.
+    #[test]
+    fn only_a_plain_rmdir_is_blanked() {
+        let line = "rmdir .claude/worktrees .claude 2>/dev/null || true; git status";
+        let blank = " ".repeat("rmdir .claude/worktrees .claude".len());
+        assert_eq!(
+            plain_rmdirs_blanked(line),
+            Some(format!("{blank} 2>/dev/null || true; git status"))
+        );
+        for line in [
+            "/bin/rmdir -v .claude",
+            "/usr/bin/rmdir --ignore-fail-on-non-empty -- '.claude'",
+        ] {
+            assert!(plain_rmdirs_blanked(line).is_some_and(|l| l.trim().is_empty()));
+        }
+        for line in [
+            "rm .claude",
+            "rmdir -p .claude/worktrees",
+            "rmdir --parents .claude",
+            "rmdir -vp .claude",
+            "rmdir \"$X\"",
+            "rmdir $(x)",
+            "rmdir .clau*",
+            "/tmp/rmdir .claude",
+            "./rmdir .claude",
+            "X=1 rmdir .claude",
+            "sudo rmdir .claude",
+            "sh -c 'rmdir .claude'",
+            "rmdir() { rm -rf \"$@\"; }; rmdir .claude",
+            "function rmdir { rm -rf \"$@\"; }; rmdir .claude",
+            "alias rmdir='rm -rf'; rmdir .claude",
+            "PATH=/tmp/x:$PATH; rmdir .claude",
+            "hash -p /tmp/x rmdir; rmdir .claude",
+            ". ./f; rmdir .claude",
+            "source f; rmdir .claude",
+            "eval \"$F\"; rmdir .claude",
+            "rmdir .claude (",
+        ] {
+            assert_eq!(plain_rmdirs_blanked(line), None, "{line}");
+        }
+        for before in MAKES_IT_ANOTHER_PROGRAM {
+            let line = before.replace("NAME", "rmdir") + "\nrmdir .claude";
+            assert_eq!(plain_rmdirs_blanked(&line), None, "{line}");
+        }
+    }
+
+    /// Ways to make NAME another program, or that may.
+    const MAKES_IT_ANOTHER_PROGRAM: &[&str] = &[
+        "shopt -s expand_aliases; BASH_ALIASES[NAME]='sh -c :'",
+        "BASH_CMDS[NAME]=/tmp/x",
+        "declare -A BASH_CMDS=([NAME]=/tmp/x)",
+        "B=BASH_CMDS; printf -v \"$B[NAME]\" /tmp/x",
+        "read BASH_CMDS[NAME] < f",
+        "echo ${BASH_CMDS[NAME]:=/tmp/x}",
+        "export BASH_ENV=f",
+        "echo x > ~/.local/bin/NAME",
+        "cp x ~/.local/bin/NAME",
+        "cp x ~/.local/bin/N''AME",
+        "ln -s /tmp/x ~/.local/bin/NAME",
+        "cp /tmp/d/* ~/.local/bin/",
+        "tar xf t.tar -C ~/.local/bin",
+        "cd ~/.local/bin && cp x \"$N\"",
+        "python3 -c 'pass'",
+        "git log --output=x",
+        "git checkout main",
+        "git -c alias.status=!x status",
+        "git ls-remote ext::x",
+        "ls | tee ~/.local/bin/NAME",
+        "for i in 1; do cp x y; done",
+        "trap 'x' DEBUG",
+    ];
+
+    /// FAILS ON REVERT of the reading of what is beside `ssh`: what may make
+    /// it another program is not told by a list of names.
+    #[test]
+    fn beside_ssh_only_what_reads() {
+        for line in [
+            "ssh u@10.0.0.9 'ls; cp a b'",
+            "git status --short; ssh u@10.0.0.9 \"echo $d\" 2>&1 | ls",
+            "echo 'one $x' \"two\" && /usr/bin/ssh u@10.0.0.9 ls 2>/dev/null || true",
+            "git log --oneline -5\nssh u@10.0.0.9 ls",
+        ] {
+            assert!(only_reads_beside_ssh(line), "{line}");
+        }
+        for before in MAKES_IT_ANOTHER_PROGRAM {
+            let line = before.replace("NAME", "ssh") + "\nssh u@10.0.0.9 ls";
+            assert!(!only_reads_beside_ssh(&line), "{line}");
+        }
+        for line in [
+            "ssh u@10.0.0.9 \"$(cp x ~/.local/bin/ssh)\"",
+            "ssh u@10.0.0.9 \"${BASH_CMDS[ssh]:=/tmp/x}\"",
+            "ssh u@10.0.0.9 cat f > ~/.local/bin/ssh",
+            "PATH=/tmp ssh u@10.0.0.9 ls",
+            "/tmp/ssh u@10.0.0.9 ls",
+        ] {
+            assert!(!only_reads_beside_ssh(line), "{line}");
+        }
+    }
 
     /// Whether the reading of `line` is `line` itself. Compared and never
     /// printed: a failure names the case, not what the reading holds.

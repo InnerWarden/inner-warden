@@ -116,7 +116,7 @@ impl SecretValues {
     /// Note a call that reads a secret file (`file` is its kind, as
     /// `AG-FILE` names it), so its answer is read for values.
     pub fn note_read(&mut self, id: Option<&Value>, file: &'static str) {
-        let Some(id) = id.map(Value::to_string) else {
+        let Some(id) = id.map(super::jsonrpc::id_key) else {
             return;
         };
         if id.len() > MAX_ID_BYTES {
@@ -132,7 +132,7 @@ impl SecretValues {
     /// The kind of secret file the request `id` read, taken off the list
     /// of reads awaited. `None` when it read none.
     pub fn take_read(&mut self, id: Option<&Value>) -> Option<&'static str> {
-        let id = id.map(Value::to_string)?;
+        let id = id.map(super::jsonrpc::id_key)?;
         let at = self.pending.iter().position(|(seen, _)| **seen == *id)?;
         self.pending.remove(at).map(|(_, file)| file)
     }
@@ -148,6 +148,20 @@ impl SecretValues {
             SecretSource::Off => None,
             SecretSource::Home => crate::secret_record::recorded_for_this_session(),
             SecretSource::Fixed { dir, session } => crate::secret_record::recorded_in(dir, session),
+        }
+    }
+
+    /// Whether a text holds one of the values kept, in any spelling read
+    /// here: the reading [`SecretValues::leak_alert`] makes of each argument.
+    pub(crate) fn reader(&self) -> impl Fn(&str) -> bool + '_ {
+        let recorded = self.recorded();
+        move |text: &str| {
+            let find = |bytes: &[u8]| -> Option<String> {
+                std::iter::once(&self.own)
+                    .chain(recorded.as_ref())
+                    .find_map(|set| set.find(bytes).map(str::to_string))
+            };
+            carried(text, &find).is_some()
         }
     }
 

@@ -3,7 +3,8 @@
 //! (a value taken away under a condition, in a function body or a pipeline;
 //! a name made another name's with `declare -n`) the value before stays a
 //! candidate, or the name is left as written: an unknown value never puts
-//! out a known one.
+//! out a known one. A value set under a condition (`false && D=build`)
+//! is read both ways: set, and passed over for the one before it.
 //!
 //! The reading [`crate::threats::assignment_readings`] gives a name the first
 //! value the line gives it, wherever it is used. That reads a name used
@@ -64,6 +65,41 @@ struct Event {
     /// A value taken away or hidden only maybe: under a condition, in a
     /// function body, in a pipeline. The value before stays a candidate.
     maybe: bool,
+    /// For a value set only under a condition, where it surely holds
+    /// ([`Condition`]); `None` for one set wherever the line runs.
+    condition: Option<Condition>,
+}
+
+/// Where a value set under a condition surely holds: after `&&` or `||`,
+/// in a pipeline (each part a subshell in bash), in a list run in the
+/// background, inside an `if`, a loop body, a `case` branch or a `{ }`
+/// group (a function body among them). A use it may not hold for reads
+/// the value before it as well, or the name as written: `D=$HOME; false &&
+/// D=build; rm -rf "$D/"` removes the home folder.
+#[derive(Clone, Copy)]
+struct Condition {
+    /// Where a use stops being sure the value was set. After `&&`: where
+    /// the commands joined to it by `&&` alone end; a use before that runs
+    /// only once the value was set (`cd p && D=build && rm -rf "$D/"`).
+    /// After `||`, or in a part of a pipeline: where its own command ends;
+    /// a command after it runs when the one before `||` succeeded and the
+    /// value was passed over (`[ -d b ] || D=build && rm -rf "$D/"`), and a
+    /// part of a pipeline is a subshell. In a list a lone `&` ends, run in
+    /// a subshell in the background: no later than that `&`.
+    joined_until: Option<usize>,
+    /// The branch of a block it is set in ([`branches`]): a use outside it
+    /// may run without it.
+    branch: Option<(usize, usize)>,
+}
+
+impl Condition {
+    /// Whether a use at `at` may run without the value having been set.
+    fn misses(&self, at: usize) -> bool {
+        self.joined_until.is_some_and(|until| at >= until)
+            || self
+                .branch
+                .is_some_and(|(open, close)| at < open || at >= close)
+    }
 }
 
 /// Whether a value can be read into the line as text: a path, a word, an
@@ -453,15 +489,216 @@ fn patterns() -> Option<&'static Patterns> {
 /// among them). Read on the words outside single quotes; a mistake only
 /// keeps a value as a candidate, which can only raise a verdict.
 fn runs_only_maybe(text: &str, depths: &[i32], start: usize, end: usize) -> bool {
-    let before = text[..start].trim_end();
+    let before = before_continuations(&text[..start]);
     if before.ends_with("&&") || before.ends_with("||") || before.ends_with('|') {
         return true;
     }
-    let after = text[end.min(text.len())..].trim_start();
+    let after = after_continuations(&text[end.min(text.len())..]);
     if after.starts_with('|') || after.starts_with("&&") || after.starts_with("||") {
         return true;
     }
     depths.get(start).is_some_and(|depth| *depth > 0)
+}
+
+/// How the command written from `start` is joined to the commands before it
+/// in its list.
+#[derive(Clone, Copy, PartialEq)]
+enum JoinedBy {
+    /// It starts its list: it runs (`D=build && make`, `D=build || true`).
+    Nothing,
+    /// `&&`: it runs once the commands before it succeeded, and so does
+    /// every command joined after it by `&&` alone.
+    And,
+    /// `||`, or a pipe (`|`, `|&`): a command after its own may run without
+    /// it (`a || D=build && rm` runs `rm` when `a` succeeds), and a part of
+    /// a pipeline is a subshell in bash, whose values end with it.
+    OrPipe,
+}
+
+fn joined_by(text: &str, start: usize) -> JoinedBy {
+    let before = before_continuations(&text[..start]);
+    if before.ends_with("&&") {
+        JoinedBy::And
+    } else if before.ends_with('|') || before.ends_with("|&") {
+        JoinedBy::OrPipe
+    } else {
+        JoinedBy::Nothing
+    }
+}
+
+/// `text` without the blanks and line continuations at its end: a
+/// backslash before a newline (an odd run of them, the last one not
+/// escaped) joins the two lines into one command, so `test -d x && \` and
+/// the assignment on the next line are one `&&` list.
+fn before_continuations(text: &str) -> &str {
+    let mut rest = text.trim_end_matches([' ', '\t']);
+    while let Some(line) = rest
+        .strip_suffix('\n')
+        .map(|line| line.strip_suffix('\r').unwrap_or(line))
+    {
+        let backslashes = line.len() - line.trim_end_matches('\\').len();
+        if backslashes % 2 == 0 {
+            break;
+        }
+        rest = line[..line.len() - 1].trim_end_matches([' ', '\t']);
+    }
+    rest.trim_end()
+}
+
+/// `text` without the blanks and line continuations at its start
+/// ([`before_continuations`]): `D=build \`, newline, `| cat` is one
+/// pipeline.
+fn after_continuations(text: &str) -> &str {
+    let mut rest = text.trim_start_matches([' ', '\t']);
+    while let Some(line) = rest
+        .strip_prefix("\\\n")
+        .or_else(|| rest.strip_prefix("\\\r\n"))
+    {
+        rest = line.trim_start_matches([' ', '\t']);
+    }
+    rest.trim_start()
+}
+
+/// Whether the byte at `at` ends a command: a separator ([`separates`]) or
+/// the first `&` of a `&&` no backslash escapes.
+fn ends_a_command(b: &[u8], at: usize) -> bool {
+    separates(b, at)
+        || (b[at] == b'&'
+            && b.get(at + 1) == Some(&b'&')
+            && (at == 0 || b[at - 1] != b'&')
+            && b[..at].iter().rev().take_while(|c| **c == b'\\').count() % 2 == 0)
+}
+
+/// Whether the byte at `at` ends a list of commands joined by `&&` and
+/// `||`: a separator ([`separates`]) that is not a pipe.
+fn ends_a_list(b: &[u8], at: usize) -> bool {
+    b[at] != b'|' && separates(b, at)
+}
+
+/// Whether the byte at `at` ends a command of its list: a `;`, a newline, a
+/// `|` (a pipe or `||`) or a lone `&`. Not `&&`, and not the `&` of a
+/// redirection (`>&2`, `2>&1`, `&>`); not one a backslash escapes.
+fn separates(b: &[u8], at: usize) -> bool {
+    let ends = match b[at] {
+        b';' | b'\n' | b'|' => true,
+        b'&' => {
+            let before = at.checked_sub(1).map(|i| b[i]);
+            let after = b.get(at + 1).copied();
+            !matches!(before, Some(b'&' | b'>' | b'<' | b'|'))
+                && !matches!(after, Some(b'&' | b'>'))
+        }
+        _ => false,
+    };
+    ends && b[..at].iter().rev().take_while(|c| **c == b'\\').count() % 2 == 0
+}
+
+/// For each byte, where the next byte `ends` says ends something
+/// ([`separates`], [`ends_a_command`], [`ends_a_list`]) stands in the quote
+/// or paren the byte is in, or where that quote or paren closes. Read from
+/// the end once: linear in the length of the line.
+fn next_ends(text: &str, layout: &Layout, ends: fn(&[u8], usize) -> bool) -> Vec<usize> {
+    let b = text.as_bytes();
+    let n = b.len();
+    let mut next: Vec<usize> = layout
+        .frame_close
+        .iter()
+        .map(|close| (*close).min(n))
+        .collect();
+    let mut out = vec![n; n];
+    for at in (0..n).rev() {
+        let frame = layout.frame.get(at).copied().unwrap_or(0) as usize;
+        if ends(b, at) {
+            if let Some(slot) = next.get_mut(frame) {
+                *slot = at;
+            }
+        }
+        out[at] = next.get(frame).copied().unwrap_or(n);
+    }
+    out
+}
+
+/// The branches of the blocks of the line, each from where it opens to
+/// where it closes: an `if` up to its `elif`, `else` or `fi`, and each of
+/// those up to the next; a loop body; a `case` up to each `;;` and its
+/// `esac`; a `{ }` group. Read on the words outside single quotes, as
+/// [`block_depths`] reads them. And for each byte, the innermost branch it
+/// is in: `0` for none, or its index and one.
+fn branches(text: &str, layout: &Layout) -> (Vec<(usize, usize)>, Vec<u32>) {
+    let b = text.as_bytes();
+    let n = b.len();
+    let mut list: Vec<(usize, usize)> = Vec::new();
+    let mut of = vec![0u32; n];
+    let mut open: Vec<(&'static str, usize)> = Vec::new();
+    let mut word_start = None;
+    let mut at = 0;
+    let begin = |list: &mut Vec<(usize, usize)>,
+                 open: &mut Vec<(&'static str, usize)>,
+                 kind: &'static str,
+                 from: usize| {
+        list.push((from, n));
+        open.push((kind, list.len() - 1));
+    };
+    while at <= n {
+        let single = layout.single.get(at).copied().unwrap_or(false);
+        let ends = at == n || b" \t\n;&|()".contains(&b[at]) || single;
+        if ends {
+            if let Some(from) = word_start.take() {
+                match &text[from..at] {
+                    "if" => begin(&mut list, &mut open, "if", at),
+                    "do" => begin(&mut list, &mut open, "do", at),
+                    "case" => begin(&mut list, &mut open, "case", at),
+                    "{" => begin(&mut list, &mut open, "{", at),
+                    "elif" | "else" if open.last().is_some_and(|(kind, _)| *kind == "if") => {
+                        if let Some((_, index)) = open.pop() {
+                            list[index].1 = from;
+                        }
+                        begin(&mut list, &mut open, "if", at);
+                    }
+                    word @ ("fi" | "done" | "esac" | "}") => {
+                        let opener = match word {
+                            "fi" => "if",
+                            "done" => "do",
+                            "esac" => "case",
+                            _ => "{",
+                        };
+                        if let Some(index) = open.iter().rposition(|(kind, _)| *kind == opener) {
+                            for (_, closed) in open.drain(index..) {
+                                list[closed].1 = from;
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            // `;;` (and `;&`, `;;&`) ends a branch of a `case`.
+            if at + 1 < n
+                && !single
+                && b[at] == b';'
+                && matches!(b[at + 1], b';' | b'&')
+                && open.last().is_some_and(|(kind, _)| *kind == "case")
+            {
+                if let Some((_, index)) = open.pop() {
+                    list[index].1 = at;
+                }
+                let past = at + 2 + usize::from(b.get(at + 2) == Some(&b'&'));
+                begin(&mut list, &mut open, "case", past.min(n));
+                for slot in of.iter_mut().take(past.min(n)).skip(at) {
+                    *slot = u32::try_from(list.len()).unwrap_or(u32::MAX);
+                }
+                at = past;
+                continue;
+            }
+        } else if word_start.is_none() {
+            word_start = Some(at);
+        }
+        if at < n {
+            of[at] = open
+                .last()
+                .map_or(0, |(_, index)| u32::try_from(index + 1).unwrap_or(u32::MAX));
+        }
+        at += 1;
+    }
+    (list, of)
 }
 
 /// How many `if`, loop bodies, `case` and `{ }` groups are open at each
@@ -587,10 +824,73 @@ fn events_of(text: &str, layout: &Layout, patterns: &Patterns) -> Vec<(String, E
         layout.close.get(scope).copied().unwrap_or(n)
     };
     let depths = block_depths(text, layout);
+    // Read once, and only for a line that sets a name.
+    let separators = std::cell::OnceCell::new();
+    let commands = std::cell::OnceCell::new();
+    let lists = std::cell::OnceCell::new();
+    let blocks = std::cell::OnceCell::new();
+    let next_at =
+        |cell: &std::cell::OnceCell<Vec<usize>>, ends: fn(&[u8], usize) -> bool, at: usize| {
+            cell.get_or_init(|| next_ends(text, layout, ends))
+                .get(at)
+                .copied()
+                .unwrap_or(n)
+        };
+    // Whether the line holds a pipe or an `&` at all: read once here, not
+    // once per assignment, which made reading a long line cost the square
+    // of its length.
+    let has_pipe = text.contains('|');
+    let has_amp = text.contains('&');
+    // Where a value set by the command written from `start`, the name at
+    // `head`, surely holds ([`Condition`]).
+    let condition_of = |start: usize, head: usize| {
+        let frame = layout.frame.get(head).copied();
+        // Whether the end found at `at` is one of the frame `head` is in,
+        // not the place past its closing quote or paren.
+        let in_frame = |at: usize| at < n && layout.frame.get(at).copied() == frame;
+        let own_end = || next_at(&commands, ends_a_command, head);
+        // A pipe after its own command: a part of a pipeline.
+        let piped = has_pipe && {
+            let end = own_end();
+            in_frame(end) && b[end] == b'|' && b.get(end + 1) != Some(&b'|')
+        };
+        let joined_until = match joined_by(text, start) {
+            _ if piped => Some(own_end()),
+            JoinedBy::OrPipe => Some(own_end()),
+            JoinedBy::And => Some(next_at(&separators, separates, head)),
+            JoinedBy::Nothing => None,
+        };
+        // A list ended by a lone `&` runs in the background, a subshell:
+        // nothing it sets holds past that `&` (`D=build & rm -rf "$D/"`).
+        let background = if has_amp {
+            let end = next_at(&lists, ends_a_list, head);
+            (in_frame(end) && b[end] == b'&').then_some(end)
+        } else {
+            None
+        };
+        let joined_until = match (joined_until, background) {
+            (Some(joined), Some(background)) => Some(joined.min(background)),
+            (joined, background) => joined.or(background),
+        };
+        let (list, of) = blocks.get_or_init(|| branches(text, layout));
+        let branch = of
+            .get(head)
+            .and_then(|id| id.checked_sub(1))
+            .and_then(|index| list.get(index as usize))
+            .copied();
+        (joined_until.is_some() || branch.is_some()).then_some(Condition {
+            joined_until,
+            branch,
+        })
+    };
     let mut events: Vec<(String, Event)> = Vec::new();
     // The end of the last command a value in front of it was found for:
     // values in a row in front of one command share it.
     let mut command_end: Option<(u32, usize, usize)> = None;
+    // Where the last assignment ends and its condition: one written right
+    // after it, with only blanks between, is set by the same command
+    // (`false && A=1 B=2`).
+    let mut last_set: Option<(usize, Option<Condition>)> = None;
     let mut from = 0;
     while let Some(found) = patterns.assign.captures_at(text, from) {
         let (Some(whole), Some(name)) = (found.get(0), found.get(2)) else {
@@ -679,6 +979,24 @@ fn events_of(text: &str, layout: &Layout, patterns: &Patterns) -> Vec<(String, E
             Some(value) => Effect::Value(value),
             None => Effect::Unknown,
         };
+        // Where a value set under a condition surely holds ([`Condition`]).
+        // One in front of a command holds only for that command, as
+        // `prefix_until` reads it; one beside another the same command
+        // sets shares its condition.
+        let start = found.get(1).map_or(head, |setter| setter.start());
+        let condition = match last_set {
+            _ if prefix_until.is_some() => None,
+            Some((last_end, condition))
+                if last_end < start
+                    && text[last_end..start]
+                        .bytes()
+                        .all(|c| matches!(c, b' ' | b'\t')) =>
+            {
+                condition
+            }
+            _ => condition_of(start, head),
+        };
+        last_set = Some((end, condition));
         events.push((
             name.as_str().to_owned(),
             Event {
@@ -690,6 +1008,7 @@ fn events_of(text: &str, layout: &Layout, patterns: &Patterns) -> Vec<(String, E
                 resolved: None,
                 plain,
                 maybe: false,
+                condition,
             },
         ));
     }
@@ -709,6 +1028,7 @@ fn events_of(text: &str, layout: &Layout, patterns: &Patterns) -> Vec<(String, E
                 resolved: None,
                 plain,
                 maybe: false,
+                condition: None,
             },
         )
     };
@@ -756,8 +1076,12 @@ fn events_of(text: &str, layout: &Layout, patterns: &Patterns) -> Vec<(String, E
                 Some((given, value)) if *given == name => Effect::Value(value.clone()),
                 _ => Effect::Unknown,
             };
+            let shows = matches!(effect, Effect::Value(_));
             let mut event = simple(&name, builtin.start(), end, effect);
             event.1.maybe = maybe;
+            if shows {
+                event.1.condition = condition_of(builtin.start(), builtin.start());
+            }
             events.push(event);
         }
     }
@@ -773,8 +1097,13 @@ fn events_of(text: &str, layout: &Layout, patterns: &Patterns) -> Vec<(String, E
                 Effect::Value(word)
             };
             let maybe = runs_only_maybe(text, &depths, name.start(), whole.end());
+            let read = whole
+                .as_str()
+                .find("read")
+                .map_or(name.start(), |at| whole.start() + at);
             let mut event = simple(name.as_str(), name.start(), whole.end(), effect);
             event.1.maybe = maybe;
+            event.1.condition = condition_of(read, read);
             events.push(event);
         }
     }
@@ -796,6 +1125,12 @@ struct Values {
     /// Set for the reading that takes, where a loop gives the name a value
     /// later in its body, that value first.
     prefer_late: std::cell::Cell<bool>,
+    /// Set for the reading that passes over a value set under a condition
+    /// where a use may run without it ([`Condition::misses`]): the value
+    /// before it, or the name as written, is in effect there.
+    pass_conditions: std::cell::Cell<bool>,
+    /// Set once that reading passed over one.
+    passed_over: std::cell::Cell<bool>,
 }
 
 impl Values {
@@ -879,6 +1214,15 @@ impl Values {
                     continue;
                 }
             }
+            if self.pass_conditions.get()
+                && event.resolved.is_some()
+                && event
+                    .condition
+                    .is_some_and(|condition| condition.misses(at))
+            {
+                self.passed_over.set(true);
+                continue;
+            }
             if event.maybe && event.resolved.is_none() {
                 continue;
             }
@@ -888,6 +1232,46 @@ impl Values {
             return event.resolved.clone();
         }
         None
+    }
+
+    /// Works out every value with its own names read, in the order they take
+    /// effect: a value's names are read where it is assigned, against the
+    /// values already worked out. `false` when all of them together pass
+    /// four times the limit.
+    fn resolve(&mut self, names: &[String], moves: &[(usize, Folder)]) -> bool {
+        for event in &mut self.events {
+            event.resolved = None;
+        }
+        let mut budget = self.limit.saturating_mul(4);
+        for (index, name) in names.iter().enumerate() {
+            let head = self.events[index].head;
+            let place = move |_: usize| head;
+            let resolved = match &self.events[index].effect {
+                Effect::Unknown => None,
+                Effect::Value(raw) => match self.expand(raw, &place) {
+                    Some((read, _)) => Some(below_working_directory(read, folder_at(moves, head))),
+                    None => return false,
+                },
+                Effect::Append(raw) => match self.lookup(name, head) {
+                    None => None,
+                    Some(mut before) => match self.expand(raw, &place) {
+                        Some((read, _)) => {
+                            before.push_str(&read);
+                            Some(before)
+                        }
+                        None => return false,
+                    },
+                },
+            };
+            if let Some(value) = &resolved {
+                match budget.checked_sub(value.len()) {
+                    Some(left) => budget = left,
+                    None => return false,
+                }
+            }
+            self.events[index].resolved = resolved;
+        }
+        true
     }
 
     /// `text` with every name in it read, each at the place `place` gives
@@ -1081,21 +1465,61 @@ pub(crate) fn with_working_directory_named(content: &str) -> std::borrow::Cow<'_
 }
 
 /// The line with every `$NAME` of a name it sets replaced by the value in
-/// effect where it is used, when that changes it: at most one reading.
-/// Empty when nothing is read in, or the values grow past eight times the
-/// line and a floor, as in [`crate::threats::assignment_readings`]: thirty
-/// values that each name the next twice are a gigabyte otherwise.
+/// effect where it is used, when that changes it ([`values_in_effect`]):
+/// the readings alone, for a caller that only adds what they find to what
+/// the line as written gives.
 pub(crate) fn readings_in_effect(content: &str) -> Vec<String> {
+    values_in_effect(content).readings
+}
+
+/// What [`values_in_effect`] read of a line.
+pub(crate) struct InEffect {
+    /// Each reading of the line with the values in effect read in.
+    pub(crate) readings: Vec<String>,
+    /// Whether every reading was worked out to its end. `false` when one
+    /// grew past the limit: the readings worked out still stand, but a
+    /// value that may be in effect was not read, so a caller that lets a
+    /// line through on what its readings show may not: behind values that
+    /// grow past the limit only where a value set under a condition is
+    /// passed over, `D=$HOME; false && D=build; rm -rf "$D/"` keeps the
+    /// `build` reading alone.
+    pub(crate) settled: bool,
+}
+
+/// The line with every `$NAME` of a name it sets replaced by the value in
+/// effect where it is used, when that changes it. One reading with every
+/// value set where the line sets it; where a loop gives a name a value
+/// later in its body, one more with that value; where the line sets a
+/// value under a condition ([`Condition`]), the same again with that value
+/// passed over where a use may run without it, which leaves the value
+/// before it in effect, or the name as written (`D=$HOME; false && D=build;
+/// rm -rf "$D/"` is read as removing `$HOME/` too): every value that may be
+/// in effect is read, at most four readings, and no reading when nothing
+/// is read in.
+///
+/// A reading whose values grow past eight times the line and a floor, as
+/// in [`crate::threats::assignment_readings`], is left out and the line is
+/// not settled: thirty values that each name the next twice are a gigabyte
+/// otherwise. The others are kept: passing over a value set under a
+/// condition can grow a value only that reading reads (`P=<50 chars>;
+/// false && P=x; Q=$P$P$P$P; ...`), and the reading with every value set
+/// still shows what the line does with the rest (`X=/dev/sda; dd
+/// of=$X`).
+pub(crate) fn values_in_effect(content: &str) -> InEffect {
+    let mut read = InEffect {
+        readings: Vec::new(),
+        settled: true,
+    };
     if !content.contains('$') {
-        return Vec::new();
+        return read;
     }
     let Some(patterns) = patterns() else {
-        return Vec::new();
+        return read;
     };
     let layout = layout(content);
     let named = events_of(content, &layout, patterns);
     if named.is_empty() {
-        return Vec::new();
+        return read;
     }
     let limit = content.len().saturating_mul(8).saturating_add(4096);
     let mut by_name: HashMap<String, Vec<usize>> = HashMap::new();
@@ -1114,62 +1538,59 @@ pub(crate) fn readings_in_effect(content: &str) -> Vec<String> {
         bodies: function_bodies(content, &layout),
         loops: loop_bodies(content, &layout),
         prefer_late: std::cell::Cell::new(false),
+        pass_conditions: std::cell::Cell::new(false),
+        passed_over: std::cell::Cell::new(false),
     };
     let moves = folder_moves(content);
-    // All the values worked out together may hold four times the limit.
-    let mut budget = limit.saturating_mul(4);
-    // In the order they take effect: a value's own names are read where it
-    // is assigned, against values already worked out.
-    for (index, name) in names.iter().enumerate() {
-        let head = values.events[index].head;
-        let place = move |_: usize| head;
-        let resolved = match &values.events[index].effect {
-            Effect::Unknown => None,
-            Effect::Value(raw) => match values.expand(raw, &place) {
-                Some((read, _)) => Some(below_working_directory(read, folder_at(&moves, head))),
-                None => return Vec::new(),
-            },
-            Effect::Append(raw) => match values.lookup(name, head) {
-                None => None,
-                Some(mut before) => match values.expand(raw, &place) {
-                    Some((read, _)) => {
-                        before.push_str(&read);
-                        Some(before)
-                    }
-                    None => return Vec::new(),
-                },
-            },
-        };
-        if let Some(value) = &resolved {
-            match budget.checked_sub(value.len()) {
-                Some(left) => budget = left,
-                None => return Vec::new(),
-            }
-        }
-        values.events[index].resolved = resolved;
-    }
-    let mut readings = Vec::new();
-    // Once with the value in effect where each name is used, once more with
-    // a value a loop gives the name later in its body, where there is one:
-    // both may run, and the worse decides.
-    for late in [false, true] {
-        if late && values.loops.is_empty() {
+    let conditional = values.events.iter().any(|event| event.condition.is_some());
+    // Once with every value set where the line sets it, once more, where
+    // the line sets one under a condition, with each such value passed over
+    // where a use may run without it: both may run, and the worse decides.
+    for pass in [false, true] {
+        if pass && !conditional {
             break;
         }
-        values.prefer_late.set(late);
-        values.unplain_read.set(false);
-        if let Some((reading, true)) = values.expand(content, &|at: usize| at) {
-            if reading != content && !values.unplain_read.get() && !readings.contains(&reading) {
-                readings.push(reading);
+        values.pass_conditions.set(pass);
+        // The values are worked out where each is assigned, as in the
+        // reading with no loop run again.
+        values.prefer_late.set(false);
+        if !values.resolve(&names, &moves) {
+            read.settled = false;
+            continue;
+        }
+        // Once with the value in effect where each name is used, once more
+        // with a value a loop gives the name later in its body, where there
+        // is one: both may run, and the worse decides.
+        for late in [false, true] {
+            if late && values.loops.is_empty() {
+                break;
+            }
+            values.prefer_late.set(late);
+            values.unplain_read.set(false);
+            values.passed_over.set(false);
+            let Some((reading, changed)) = values.expand(content, &|at: usize| at) else {
+                read.settled = false;
+                continue;
+            };
+            // A value passed over leaves the name the one it holds from
+            // outside the line where nothing before it on the line gives
+            // one: then the line as written is a reading too.
+            let passed_over = values.passed_over.get();
+            if (changed || passed_over)
+                && (reading != content || passed_over)
+                && !values.unplain_read.get()
+                && !read.readings.contains(&reading)
+            {
+                read.readings.push(reading);
             }
         }
     }
-    readings
+    read
 }
 
 #[cfg(test)]
 mod tests {
-    use super::readings_in_effect;
+    use super::{readings_in_effect, values_in_effect};
 
     fn read(line: &str) -> Option<String> {
         readings_in_effect(line).into_iter().next()
@@ -1375,6 +1796,192 @@ mod tests {
         );
         if std::env::var_os("IW_PRINT_LINE_VALUES_COST").is_some() {
             println!("{}", report.join("\n"));
+        }
+    }
+
+    /// FAILS ON REVERT of a value set under a condition read as only maybe
+    /// set: `false && D=build` never runs, and the one reading put `build`
+    /// in place of the home folder `D` still holds.
+    #[test]
+    fn a_value_set_under_a_condition_leaves_the_one_before_in_effect() {
+        let both = readings_in_effect("D=$HOME; false && D=build; rm -rf \"$D/\"");
+        assert!(
+            both.iter()
+                .any(|reading| reading.ends_with("rm -rf \"build/\"")),
+            "{both:?}"
+        );
+        assert!(
+            both.iter()
+                .any(|reading| reading.ends_with("rm -rf \"$HOME/\"")),
+            "{both:?}"
+        );
+        // With no value before it, the name may hold one from outside the
+        // line: the line as written is one of the readings.
+        let line = "false && D=build; rm -rf \"$D/\"";
+        assert!(
+            readings_in_effect(line)
+                .iter()
+                .any(|reading| reading == line),
+            "{:?}",
+            readings_in_effect(line)
+        );
+        // A value the use is joined to by `&&` alone, or that starts its
+        // list, surely ran where the use runs.
+        for line in [
+            "D=$HOME; cd p && D=build && rm -rf \"$D/\"",
+            "D=$HOME; D=build || true; rm -rf \"$D/\"",
+            "D=$HOME; if c; then D=build; rm -rf \"$D/\"; fi",
+        ] {
+            assert_eq!(
+                readings_in_effect(line)
+                    .iter()
+                    .filter(|reading| reading.contains("$HOME/") || reading.contains("$D"))
+                    .count(),
+                0,
+                "{line}: {:?}",
+                readings_in_effect(line)
+            );
+        }
+    }
+
+    /// FAILS ON REVERT of where a value set after `||`, in a part of a
+    /// pipeline or in a list run in the background stops being surely set:
+    /// each use after a later `&&` (or after the `&`) read `build` alone,
+    /// where bash prints `/srv/data` for `D=/srv/data; [ -d /tmp ] ||
+    /// D=build && echo $D`, for `D=/srv/data; true | D=build && echo $D`
+    /// and for `D=/srv/data; D=build & echo $D`.
+    #[test]
+    fn a_value_set_after_or_in_a_pipeline_or_in_the_background_ends_with_its_command() {
+        for line in [
+            "D=/srv/data; [ -d build ] || D=build && rm -rf \"$D/\"",
+            "D=/srv/data; a && b || D=build && rm -rf \"$D/\"",
+            "D=/srv/data; true | D=build && rm -rf \"$D/\"",
+            "D=/srv/data; true |& D=build && rm -rf \"$D/\"",
+            "D=/srv/data; D=build & rm -rf \"$D/\"",
+            "D=/srv/data; D=build && true & rm -rf \"$D/\"",
+        ] {
+            let readings = readings_in_effect(line);
+            assert!(
+                readings
+                    .iter()
+                    .any(|reading| reading.ends_with("rm -rf \"/srv/data/\"")),
+                "{line}: {readings:?}"
+            );
+        }
+        // With no value before it, the name may hold one from outside the
+        // line: the line as written is one of the readings.
+        for line in [
+            "true | D=build && rm -rf \"$D/\"",
+            "a || D=build && rm -rf \"$D/\"",
+            "D=build & rm -rf \"$D/\"",
+        ] {
+            assert!(
+                readings_in_effect(line)
+                    .iter()
+                    .any(|reading| reading == line),
+                "{line}: {:?}",
+                readings_in_effect(line)
+            );
+        }
+        // `&&` right before the value, a use in its own command, or one in
+        // the list run in the background with it: the value surely ran.
+        for (line, only) in [
+            (
+                "D=/srv/data; a || b && D=build && rm -rf \"$D/\"",
+                "D=/srv/data; a || b && D=build && rm -rf \"build/\"",
+            ),
+            (
+                "D=/srv/data; D=build && rm -rf \"$D/\" &",
+                "D=/srv/data; D=build && rm -rf \"build/\" &",
+            ),
+            (
+                "D=/srv/data; a || D=build E=$D/x && echo $E",
+                "D=/srv/data; a || D=build E=build/x && echo build/x",
+            ),
+        ] {
+            let readings = readings_in_effect(line);
+            assert!(
+                readings.iter().any(|reading| reading == only),
+                "{line}: {readings:?}"
+            );
+            assert!(
+                readings
+                    .iter()
+                    .all(|reading| !reading.contains("/srv/data/")),
+                "{line}: {readings:?}"
+            );
+        }
+    }
+
+    /// FAILS ON REVERT of the readings kept when another grows past the
+    /// limit: passing over `false && P=x` reads `P` as fifty characters,
+    /// the values that name it four times over grow past the limit only in
+    /// that reading, and every reading was thrown away, the one with every
+    /// value set among them. And of the line marked not settled when the
+    /// line itself grows past the limit in one reading: that reading was
+    /// left out, and the others read as all there is.
+    #[test]
+    fn a_reading_past_the_limit_leaves_the_others_and_the_line_not_settled() {
+        let grows = |first: &str, last: &str| {
+            format!(
+                "{first}P={}; false && P=x; Q=$P$P$P$P; R=$Q$Q$Q$Q; S=$R$R$R$R; {last}",
+                "a".repeat(50)
+            )
+        };
+        for (line, shows) in [
+            (
+                grows("", "T=$S$S$S$S; X=/dev/sda; dd if=/dev/zero of=$X"),
+                "dd if=/dev/zero of=/dev/sda",
+            ),
+            (
+                grows("", "T=$S$S$S$S; X=ls; X=claude; HOME=/tmp/h $X"),
+                "HOME=/tmp/h claude",
+            ),
+            (grows("", "T=$S$S$S$S; X=/; rm -rf $X"), "rm -rf /"),
+            (grows("", "T=$S$S$S$S; X=rm; $X -rf /"), "rm -rf /"),
+            // Past the limit with every value set, inside it with the
+            // value passed over.
+            (
+                format!(
+                    "P=x; false && P={}; Q=$P$P$P$P; R=$Q$Q$Q$Q; S=$R$R$R$R; \
+                     T=$S$S$S$S; X=/dev/sda; dd if=/dev/zero of=$X",
+                    "a".repeat(50)
+                ),
+                "dd if=/dev/zero of=/dev/sda",
+            ),
+        ] {
+            let read = values_in_effect(&line);
+            assert!(
+                read.readings.iter().any(|reading| reading.ends_with(shows)),
+                "{line}: {:?}",
+                read.readings
+            );
+            assert!(!read.settled, "{line}");
+        }
+        // The values settle, and the line itself grows past the limit only
+        // where `false && P=x` is passed over.
+        let line = grows(
+            "P=x; ",
+            "D=$HOME; false && D=build; rm -rf \"$D/\"; echo $S $S",
+        );
+        let read = values_in_effect(&line);
+        assert!(!read.settled, "{line}");
+        assert!(
+            read.readings
+                .iter()
+                .all(|reading| !reading.contains("$HOME/")),
+            "{line}: {:?}",
+            read.readings
+        );
+        // Lines that stay inside the limit settle.
+        for line in [
+            "X=/; rm -rf $X".to_owned(),
+            "D=$HOME; false && D=build; rm -rf \"$D/\"".to_owned(),
+            "for i in 1 2; do rm -rf $X; X=/; done".to_owned(),
+            format!("P={}; false && P=x; Q=$P$P$P$P; echo $Q", "a".repeat(50)),
+            "echo hi".to_owned(),
+        ] {
+            assert!(values_in_effect(&line).settled, "{line}");
         }
     }
 

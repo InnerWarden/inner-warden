@@ -125,6 +125,20 @@ fn shapes(bytes: usize) -> Vec<(&'static str, String)> {
             "a name in each option",
             repeated("foo ", "--a=/iw ", "", bytes),
         ),
+        // A package manager's name as the value of each option before the
+        // guard's package: the words after each name were looked at again
+        // for the verb that runs a package.
+        (
+            "a package manager as each option's value",
+            repeated("env ", "-u npm ", " innerwarden@latest monitor", bytes),
+        ),
+        // Cargo's `-p` before the guard's short name over and over in one
+        // cluster of letters: the letters before each name were looked at
+        // again for the `-` that starts the cluster.
+        (
+            "cargo's -p glued before each short name",
+            repeated("cargo run -", "piw", " -- x", bytes),
+        ),
         (
             "a name with a value option",
             repeated("x ", "iw --data-dir ", "", bytes),
@@ -351,7 +365,16 @@ fn check(line: &str) {
 /// revert apart (2.6 both ways): its values all hold a name, and a name
 /// with more values than are read is never looked up again. Ask every name the line gave the guard at each word
 /// (`guard_program`) and "the guard given, a value read" takes twelve times
-/// as long (19 s in a debug build on the lab box, 2026-11-10).
+/// as long (19 s in a debug build on the lab box, 2026-11-10). Read for a
+/// package runner again from every package manager's name the words hold
+/// (`package_runner_before` without `no_runner_before`) and "a package
+/// manager as each option's value" takes 10.1 times as long (4.0 as it
+/// is); look back from each guard name for the `-` of a cluster
+/// (`names_guard_glued_to_cargo` as first written) and "cargo's -p glued
+/// before each short name" takes 15.6 times (1.7 as it is), both measured
+/// in a debug build on the build box, 2026-12-21. The same memory in the
+/// walk of the words (`words_run_guard_loosening_verb_fed`) is not told
+/// apart at these lengths: 7.5 times without it.
 #[test]
 #[cfg_attr(
     tarpaulin,

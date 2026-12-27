@@ -158,7 +158,9 @@ describe("the ring of controls", () => {
   });
 
   it("counts the working controls in its centre, and the ones needing you first", () => {
-    expect(hero(render(posture([gate(), watcher(), unreadable()])))).toContain(">2</span><span class=\"mt-0.5 text-xs font-medium text-slate-500\">of 3 working</span>");
+    // "on", never "working": the headline beside it reads "1 protecting,
+    // 1 working", and "2 of 3 working" counted the protecting one as working.
+    expect(hero(render(posture([gate(), watcher(), unreadable()])))).toContain(">2</span><span class=\"mt-0.5 text-xs font-medium text-slate-500\">of 3 on</span>");
     expect(hero(render(posture([gate(), needy()])))).toContain(">1</span><span class=\"mt-0.5 text-xs font-medium text-amber-800\">needs you</span>");
   });
 

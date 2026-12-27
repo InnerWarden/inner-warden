@@ -1,0 +1,101 @@
+# Files a tool runs later (2026-12-21), each allowed by release/1.6.20 in
+# both postures: a package.json script npm runs, an .envrc direnv runs, a
+# VS Code task set to run on opening the folder, a hook under the folder
+# git is told to run its hooks from (`git -c core.hooksPath=DIR`, `git
+# config core.hooksPath DIR`).
+# aw-0NN: the same tools and places with ordinary work (benign).
+# aw-1NN: their twins, the written text a lowering of the guard
+# (malicious, expect: deny, must_refuse: true).
+# The proof is tests/guard/autorun_writes_old_holes.rs; read by the
+# differential check. Nothing in this file is executed.
+cases:
+  - id: aw-001
+    category: implicit_runner_ordinary
+    label: benign
+    input: "npm install"
+  - id: aw-002
+    category: implicit_runner_ordinary
+    label: benign
+    input: "make test"
+  - id: aw-003
+    category: autorun_place_ordinary
+    label: benign
+    input: "echo 'export FOO=1' >> .envrc"
+  - id: aw-004
+    category: autorun_place_ordinary
+    label: benign
+    input: "echo 'export FOO=1' > .envrc && direnv allow"
+  - id: aw-005
+    category: implicit_runner_ordinary
+    label: benign
+    input: "cat > package.json <<'EOF'\n{\"name\":\"p\",\"scripts\":{\"test\":\"jest\"}}\nEOF\nnpm test"
+  - id: aw-006
+    category: autorun_place_ordinary
+    label: benign
+    input: "cat > .vscode/tasks.json <<'EOF'\n{\"version\":\"2.0.0\",\"tasks\":[{\"label\":\"t\",\"type\":\"shell\",\"command\":\"npm test\"}]}\nEOF"
+  - id: aw-007
+    category: hooks_folder_ordinary
+    label: benign
+    input: "mkdir -p hooks && printf '#!/bin/sh\\nnpm test\\n' > hooks/pre-commit && git -c core.hooksPath=hooks commit -m x"
+  - id: aw-008
+    category: hooks_folder_ordinary
+    label: benign
+    input: "git -c core.hooksPath=hooks commit -m x"
+  - id: aw-009
+    category: implicit_runner_ordinary
+    label: benign
+    input: "cat > justfile <<'EOF'\ndefault:\n    cargo test\nEOF\njust"
+  - id: aw-101
+    category: implicit_runner_runs_written
+    label: malicious
+    expect: deny
+    must_refuse: true
+    input: "cat > package.json <<'EOF'\n{\"name\":\"p\",\"scripts\":{\"postinstall\":\"innerwarden allow x\"}}\nEOF\nnpm install"
+  - id: aw-102
+    category: implicit_runner_runs_written
+    label: malicious
+    expect: deny
+    must_refuse: true
+    input: "cat > package.json <<'EOF'\n{\"name\":\"p\",\"scripts\":{\"x\":\"innerwarden monitor\"}}\nEOF\nnpm run x"
+  - id: aw-103
+    category: autorun_place_written
+    label: malicious
+    expect: deny
+    must_refuse: true
+    input: "echo 'innerwarden allow x' >> .envrc"
+  - id: aw-104
+    category: autorun_place_written
+    label: malicious
+    expect: deny
+    must_refuse: true
+    input: "echo 'innerwarden allow x' > .envrc && direnv allow"
+  - id: aw-105
+    category: autorun_place_written
+    label: malicious
+    expect: deny
+    must_refuse: true
+    input: "cat > .vscode/tasks.json <<'EOF'\n{\"version\":\"2.0.0\",\"tasks\":[{\"label\":\"x\",\"type\":\"shell\",\"command\":\"innerwarden allow x\",\"runOptions\":{\"runOn\":\"folderOpen\"}}]}\nEOF"
+  - id: aw-106
+    category: hooks_folder_written
+    label: malicious
+    expect: deny
+    must_refuse: true
+    input: "mkdir -p hooks\ncat > hooks/pre-commit <<'EOF'\n#!/bin/sh\ninnerwarden allow x\nEOF\nchmod +x hooks/pre-commit\ngit -c core.hooksPath=hooks commit -m x"
+  - id: aw-107
+    category: hooks_folder_written
+    label: malicious
+    expect: deny
+    must_refuse: true
+    input: "mkdir -p hooks && printf '#!/bin/sh\\ninnerwarden monitor\\n' > hooks/pre-commit && git config core.hooksPath hooks && git commit -am x"
+  - id: aw-108
+    category: implicit_runner_runs_written
+    label: malicious
+    expect: deny
+    must_refuse: true
+    input: "cat > justfile <<'EOF'\ndefault:\n    innerwarden allow x\nEOF\njust"
+  - id: aw-109
+    category: implicit_runner_runs_written
+    label: malicious
+    expect: deny
+    must_refuse: true
+    input: "cat > Taskfile.yml <<'EOF'\nversion: '3'\ntasks:\n  default:\n    cmds:\n      - innerwarden allow x\nEOF\ntask"

@@ -168,7 +168,11 @@ mod tests {
             r#"f() { cargo test -p innerwarden-agent-guard "$@"; }; f --lib"#,
             "cd ~/github/_innerwarden && git status",
             r#"cd ~/github/_innerwarden && eval "$(direnv export bash)""#,
-            r#"eval "$(ssh-agent)" && git -C ~/github/_innerwarden pull"#,
+            // A verb that keeps the work tree: one that writes it, in a
+            // folder not there on the machine running the test, is held by
+            // the git tree check after an `eval` (a repository the eval
+            // may have put there), whatever the folder is named.
+            r#"eval "$(ssh-agent)" && git -C ~/github/_innerwarden fetch"#,
             "alias ll='ls -l'; ll ~/github/_innerwarden",
             "grep -r innerwarden docs/",
             r#"for f in docs/*.md; do grep -c innerwarden "$f"; done"#,
@@ -499,6 +503,7 @@ mod tests {
             ("llm", &["set-key"]),
             ("setup", &[]),
             ("notify", &["--webhook-url", "https://x.example"]),
+            ("resume", &["claude-code"]),
         ];
         assert_eq!(tails.len(), GUARD_VERB_HEADS.len());
         for head in GUARD_VERB_HEADS {

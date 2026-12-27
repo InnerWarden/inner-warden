@@ -23,7 +23,7 @@ use innerwarden_graph::{
 use serde_json::{json, Map, Value};
 
 use crate::concern;
-use crate::suppress::{glob_match, SuppressConfig};
+use crate::suppress::SuppressConfig;
 
 pub(crate) const SCHEMA_VERSION: u32 = 1;
 const DAY_MS: u64 = 86_400_000;
@@ -1259,7 +1259,7 @@ fn per_session_segment(segment: &str) -> bool {
 
 /// Quote a command for a POSIX shell: single quotes, with a quote inside
 /// written as `'\''`. The same form the hook prints for `innerwarden allow`.
-fn shell_quote(command: &str) -> String {
+pub(crate) fn shell_quote(command: &str) -> String {
     format!("'{}'", command.replace('\'', "'\\''"))
 }
 
@@ -1324,7 +1324,7 @@ fn next_steps(record: &DecisionRecord, suppress: &SuppressConfig) -> Vec<Value> 
         && suppress
             .allow
             .iter()
-            .any(|pattern| glob_match(pattern, &record.command))
+            .any(|pattern| crate::suppress::allow_matches(pattern, &record.command))
     {
         return vec![step(
             "Nothing to do.",
@@ -1599,7 +1599,7 @@ pub(crate) fn decision_view(record: &DecisionRecord, suppress: &SuppressConfig) 
         && suppress
             .allow
             .iter()
-            .any(|pattern| glob_match(pattern, &record.command));
+            .any(|pattern| crate::suppress::allow_matches(pattern, &record.command));
     object.insert("allowed_by_you".into(), json!(allowed_by_you));
     if let Some(identity) = &record.identity {
         object.insert("identity".into(), decision_identity_json(identity));

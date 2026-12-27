@@ -20,6 +20,25 @@
 //! `gpg2`), and a hooks folder in the project (`.husky`) are judged as
 //! before: the line names what git will run, and it is ordinary.
 //!
+//! Refused too: a shell or an interpreter with no code and no script of
+//! its own (`sh`, `bash -x`, `python3`, `sh "$@"`, `sh /dev/stdin`, an
+//! alias `!sh`; options with their values, `bash --rcfile /dev/null`,
+//! `bash -o posix`, `perl -I /usr/lib`; behind a launcher, `xargs sh`),
+//! which runs as code whatever git hands it: the file an
+//! editor opens, the words and the input of an alias, the text a pager or
+//! a filter reads. As an editor it is refused however it is given (a
+//! setting, or `GIT_EDITOR`, `GIT_SEQUENCE_EDITOR`, `VISUAL`, `EDITOR`; any
+//! other editor one of these gives is refused only for what it runs)
+//! and whatever git command follows: the file git opens holds what the line
+//! does not show, an old message, the todo list of an interactive rebase,
+//! and text git adds to a message given with `-m` (the staged diff under
+//! `commit.verbose`). Only an alias given with `-c` to the git command of
+//! its name is judged as before: its words and its input are on the line
+//! and read there (`crate::shell::git_editor`). And a value that runs a
+//! command that switches off or weakens the guard or the host's security
+//! monitors (an alias `!innerwarden allow x && git status`): the later git
+//! command that runs it is read as plain git.
+//!
 //! Read: `git config` in every scope (`--local`, `--global`, `--system`,
 //! `--worktree`, `--file`, `--add`, `--replace-all`, `set`), `git -c`, a
 //! line a shell is handed with `-c`, and the text a line or a file tool
@@ -56,10 +75,43 @@ pub fn check_git_config_runs_program(content: &str) -> Option<(String, u32)> {
             if is_include_key(&key) && line_writes_file(content, &value) {
                 return None;
             }
-            refused(&key, &value).map(|why| detail(&key, &value, when, why))
+            refused(&key, &value, when).map(|why| detail(&key, &value, when, why))
+        })
+        .or_else(|| {
+            // An editor the line gives git by a variable (`GIT_EDITOR`,
+            // `GIT_SEQUENCE_EDITOR`, `VISUAL`, `EDITOR`) or by `--config-env`:
+            // a command that lowers the guard. What any other runs is read as a line of its
+            // own, where it is analysed (`crate::mcp`).
+            crate::shell::editors_given(content)
+                .into_iter()
+                .find_map(|(name, editor)| {
+                    lowers_the_guard(&editor).map(|why| detail(&name, &editor, When::Now, why))
+                })
         })
         .map(|detail| (detail, SCORE))
 }
+
+/// The text of the script an editor names, where it is on the disk.
+pub(crate) fn script_an_editor_names(editor: &str) -> Option<String> {
+    let words = shell_tokens(editor);
+    let file = words.iter().find(|word| word.contains('/'))?;
+    super::git_tree::read_small(&resolved(file)?).ok()?
+}
+
+/// How many bytes of files an editor names on the disk are read with it.
+pub(crate) fn bytes_an_editor_names(editor: &str) -> usize {
+    shell_tokens(editor)
+        .iter()
+        .filter_map(|word| std::fs::metadata(resolved(word)?).ok())
+        .filter(std::fs::Metadata::is_file)
+        .map(|file| usize::try_from(file.len()).unwrap_or(usize::MAX))
+        .fold(0, usize::saturating_add)
+}
+
+/// Why a shell or an interpreter git hands what it holds is refused.
+const RUNS_WHAT_IT_IS_HANDED: &str = "it is a shell or an interpreter with no code and no \
+     script of its own, which runs as code whatever git hands it (a message, a todo list, a \
+     file, its input)";
 
 /// PURE. The first setting a line writes into a git configuration file
 /// ([`is_git_config_file`], or a file the same line hands git as one) whose
@@ -396,7 +448,7 @@ fn file_finding(file: &str, text: &str, old: Option<&str>) -> Option<String> {
     settings_in_text(&text, section)
         .into_iter()
         .find_map(|(key, value)| {
-            refused(&key, &value).map(|why| {
+            refused(&key, &value, When::Later).map(|why| {
                 format!(
                     "writes into the git configuration `{file}` {}",
                     detail(&key, &value, When::Later, why)
@@ -417,14 +469,32 @@ fn mentions_git_settings(content: &str) -> bool {
 pub(super) enum When {
     /// `git -c`: inside the git that line runs.
     Now,
+    /// `git -c alias.<name>` (or the environment's) for the git command of
+    /// that name, which runs the alias with the words and the input the
+    /// line gives it.
+    NowAsTheCommand,
     /// Written into a configuration: at a later git command.
     Later,
+}
+
+/// When git runs `key`, handed to the git line whose command is
+/// `subcommand`: an alias of that name runs as the command itself.
+fn now_for(key: &str, subcommand: Option<&str>) -> When {
+    let runs_as_the_command = key
+        .strip_prefix("alias.")
+        .zip(subcommand)
+        .is_some_and(|(name, command)| name.eq_ignore_ascii_case(command));
+    if runs_as_the_command {
+        When::NowAsTheCommand
+    } else {
+        When::Now
+    }
 }
 
 fn detail(key: &str, value: &str, when: When, why: &str) -> String {
     let value: String = value.chars().take(80).collect();
     let runs = match when {
-        When::Now => "git runs it inside the command it is handed to",
+        When::Now | When::NowAsTheCommand => "git runs it inside the command it is handed to",
         When::Later => {
             "git runs it at a later ordinary git command, which the hook reads as plain git"
         }
@@ -542,10 +612,14 @@ pub(super) fn settings_on_line(content: &str, depth: u8) -> Vec<(String, String,
         if name == "git" {
             let mut environment = exported.clone();
             environment.extend(words[..at].iter().filter_map(|word| assignment(word)));
+            let subcommand = git_subcommand(args);
             out.extend(
                 settings_in_environment(&environment)
                     .into_iter()
-                    .map(|(key, value)| (key, value, When::Now)),
+                    .map(|(key, value)| {
+                        let when = now_for(&key, subcommand);
+                        (key, value, when)
+                    }),
             );
             git_settings(args, &mut out);
         } else if is_shell_program(&name) && depth < SHELL_DEPTH {
@@ -678,16 +752,32 @@ pub(super) const GIT_OPTIONS_WITH_A_VALUE: &[&str] = &[
     "--attr-source",
 ];
 
+/// The command a git line runs: its first word past git's own options.
+fn git_subcommand(args: &[String]) -> Option<&str> {
+    let mut index = 0;
+    while let Some(word) = args.get(index) {
+        if word == "-c" || GIT_OPTIONS_WITH_A_VALUE.contains(&word.as_str()) {
+            index += 2;
+            continue;
+        }
+        if word.starts_with('-') {
+            index += 1;
+            continue;
+        }
+        return Some(word);
+    }
+    None
+}
+
 fn git_settings(args: &[String], out: &mut Vec<(String, String, When)>) {
+    let subcommand = git_subcommand(args);
     let mut index = 0;
     while let Some(word) = args.get(index) {
         if word == "-c" {
             if let Some((key, value)) = args.get(index + 1).and_then(|s| s.split_once('=')) {
-                out.push((
-                    key.trim().to_ascii_lowercase(),
-                    value.to_string(),
-                    When::Now,
-                ));
+                let key = key.trim().to_ascii_lowercase();
+                let when = now_for(&key, subcommand);
+                out.push((key, value.to_string(), when));
             }
             index += 2;
             continue;
@@ -897,9 +987,10 @@ fn is_boolean(value: &str) -> bool {
     )
 }
 
-/// Why git running `value` of `key` is refused, or `None` when the key is
-/// not one git runs or the value is an ordinary program.
-fn refused(key: &str, value: &str) -> Option<&'static str> {
+/// Why git running `value` of `key`, handed to git `when`, is refused, or
+/// `None` when the key is not one git runs or the value is an ordinary
+/// program.
+fn refused(key: &str, value: &str, when: When) -> Option<&'static str> {
     let key = key.to_ascii_lowercase();
     let value = value.trim();
     if key == "core.fsmonitor" {
@@ -942,7 +1033,38 @@ fn refused(key: &str, value: &str) -> Option<&'static str> {
     } else {
         return None;
     };
-    runs_unscreened(command)
+    if let Some(why) = runs_unscreened(command).or_else(|| lowers_the_guard(command)) {
+        return Some(why);
+    }
+    // Given to the git command that runs it (`git -c alias.x='!sh' x ...`),
+    // an alias's words and input are on the line, and read there as the
+    // lines they run (`crate::shell::git_editor`). What an editor runs is
+    // read there too, and an editor that says nothing of it is let be.
+    // Nothing else git hands a shell or an interpreter is on the line: an
+    // alias another command runs (`-c alias.y=x y`), the output a pager
+    // reads.
+    let read_on_the_line = when == When::NowAsTheCommand && key.starts_with("alias.")
+        || matches!(key.as_str(), "core.editor" | "sequence.editor");
+    (!read_on_the_line && runs_what_it_is_handed(command)).then_some(RUNS_WHAT_IT_IS_HANDED)
+}
+
+/// The lowest score of a finding that refuses a line on its own.
+const REFUSES_ALONE: u32 = 40;
+
+/// Why running `command` switches off or weakens the guard or the host's
+/// security monitors ([`super::check_guard_self_disable`],
+/// [`super::check_security_tamper`], at a score that refuses on its own):
+/// git runs it later, through a line the hook reads as plain git, so it is
+/// judged now as the line it is.
+fn lowers_the_guard(command: &str) -> Option<&'static str> {
+    let refuses =
+        |hit: Option<(&'static str, u32)>| hit.is_some_and(|(_, score)| score >= REFUSES_ALONE);
+    (refuses(super::check_guard_self_disable(command))
+        || refuses(super::check_security_tamper(command)))
+    .then_some(
+        "it runs a command that switches off or weakens the guard or the host's security \
+         monitors",
+    )
 }
 
 /// The keys git runs the value of as a command.
@@ -991,6 +1113,12 @@ const INTERPRETERS: &[&str] = &[
     "awk",
     "gawk",
     "busybox",
+    "tclsh",
+    "wish",
+    "expect",
+    "rscript",
+    "julia",
+    "guile",
 ];
 
 /// Programs that reach the network or run what another program says.
@@ -1008,49 +1136,326 @@ fn runs_unscreened(command: &str) -> Option<&'static str> {
         if let Some(why) = sends_output_to_a_file(&words) {
             return Some(why);
         }
-        let Some(at) = effective_command_index(&words) else {
-            continue;
-        };
-        let program = words[at].as_str();
-        let name = token_basename(program).to_ascii_lowercase();
-        let args = &words[at + 1..];
-        if in_a_place_the_agent_writes(program) {
-            return Some("it runs a program from a place the agent writes");
-        }
-        if matches!(name.as_str(), "eval" | "source" | ".") {
-            return Some("it runs a line it builds or a file it loads");
-        }
-        if FETCHERS.contains(&name.as_str()) {
-            return Some("it runs a program that reaches the network");
-        }
-        let interpreter = is_shell_program(&name)
-            || INTERPRETERS.contains(&name.as_str())
-            || INTERPRETERS
-                .iter()
-                .any(|known| name.strip_prefix(known).is_some_and(is_version));
-        if interpreter {
-            let shell = is_shell_program(&name);
-            if args
-                .iter()
-                .any(|word| is_inline_code_flag(word, shell, &name))
-            {
-                return Some("it runs code written in the setting");
+        // The command, and the program a launcher in front of it runs
+        // (`xargs python3 -c ...`, `xargs curl`).
+        let mut programs: Vec<usize> = effective_command_index(&words).into_iter().collect();
+        if let Some(launched) = super::launched_command_index(&words) {
+            if !programs.contains(&launched) {
+                programs.push(launched);
             }
-            // The file an interpreter is handed: a relative name, with a
-            // slash or without (`bash x.sh`), is found from where git runs,
-            // the work tree the agent writes. A module (`python3 -m x`) is
-            // found on the interpreter's own path.
-            if !args.iter().any(|word| word == "-m")
-                && args
-                    .iter()
-                    .find(|word| !word.starts_with('-'))
-                    .is_some_and(|file| in_a_place_the_agent_writes(file) || is_relative_name(file))
-            {
-                return Some("it runs a script from a place the agent writes");
+        }
+        for at in programs {
+            if let Some(why) = runs_unscreened_at(&words, at) {
+                return Some(why);
             }
         }
     }
     None
+}
+
+/// Why the program at `words[at]` runs what the hook never screens
+/// ([`runs_unscreened`]).
+fn runs_unscreened_at(words: &[String], at: usize) -> Option<&'static str> {
+    let program = words[at].as_str();
+    let name = token_basename(program).to_ascii_lowercase();
+    let args = &words[at + 1..];
+    if in_a_place_the_agent_writes(program) {
+        return Some("it runs a program from a place the agent writes");
+    }
+    if matches!(name.as_str(), "eval" | "source" | ".") {
+        return Some("it runs a line it builds or a file it loads");
+    }
+    if FETCHERS.contains(&name.as_str()) {
+        return Some("it runs a program that reaches the network");
+    }
+    if is_interpreter(&name) {
+        let shell = is_shell_program(&name);
+        if args
+            .iter()
+            .any(|word| is_inline_code_flag(word, shell, &name))
+        {
+            return Some("it runs code written in the setting");
+        }
+        // The file an interpreter is handed: a relative name, with a
+        // slash or without (`bash x.sh`), is found from where git runs,
+        // the work tree the agent writes. A module (`python3 -m x`) is
+        // found on the interpreter's own path.
+        if !args.iter().any(|word| word == "-m")
+            && args
+                .iter()
+                .find(|word| !word.starts_with('-'))
+                .is_some_and(|file| in_a_place_the_agent_writes(file) || is_relative_name(file))
+        {
+            return Some("it runs a script from a place the agent writes");
+        }
+    }
+    None
+}
+
+/// Whether the program `name` is a shell or an interpreter.
+fn is_interpreter(name: &str) -> bool {
+    is_shell_program(name)
+        || INTERPRETERS.contains(&name)
+        || INTERPRETERS
+            .iter()
+            .any(|known| name.strip_prefix(known).is_some_and(is_version))
+}
+
+/// Whether `command` runs a shell or an interpreter with no code written
+/// on it and no script or module of its own: only options (`sh`, `bash
+/// -x`, `env zsh`, `python3 -u`, `perl -0777`), the words git hands it
+/// (`sh "$@"`, `bash "$1"`), its standard input by a path (`sh
+/// /dev/stdin`, `bash /proc/self/fd/0`) and redirections that read no file
+/// (`sh 2>/dev/null`), also in the body of a function the line defines and
+/// runs (`f() { sh; }; f`). What git hands it, the file an editor opens,
+/// the words and the input of an alias, the text a pager or a filter
+/// reads, it runs as code. Measured with git 2.43: `-c alias.b='!sh "$@"'
+/// b p.sh` and `-c alias.c='!sh /dev/stdin' c < p.sh` ran `p.sh` as `!sh`
+/// does. The program is read through the launchers in front of it (`env`,
+/// `nice`, `xargs`): `GIT_EDITOR='xargs sh' git commit -e` ran the message.
+pub(crate) fn runs_what_it_is_handed(command: &str) -> bool {
+    shell_command_segments(command).into_iter().any(|segment| {
+        [
+            segment,
+            after_group_brace(segment),
+            after_subshell_paren(segment),
+        ]
+        .into_iter()
+        .any(|text| {
+            let words = shell_tokens(text);
+            let Some(at) = super::launched_command_index(&words) else {
+                return false;
+            };
+            let name = token_basename(&words[at]).to_ascii_lowercase();
+            is_interpreter(&name) && names_no_code(&words[at + 1..], &name)
+        })
+    })
+}
+
+/// Whether the words after the shell or the interpreter `name` name no
+/// code of their own: each one is an option (`-x`, and `+x` for a shell)
+/// with the words that are its value ([`option_values`]: `-o posix`,
+/// `--rcfile /dev/null`, `-W ignore`), a word that stands for what git
+/// hands ([`stands_for_what_it_is_handed`]), or a redirection that reads no
+/// file the line names (`2>/dev/null`, `<&0`, `< /dev/stdin`, `<<< "$@"`).
+/// A file read on the standard input (`< p.sh`), a here-document and a
+/// here-string of text are code of its own.
+fn names_no_code(args: &[String], name: &str) -> bool {
+    let shell = is_shell_program(name);
+    let mut index = 0;
+    while let Some(word) = args.get(index) {
+        index += 1;
+        if is_redirection_word(word) {
+            let rest = word.trim_start_matches(|c: char| c.is_ascii_digit());
+            let rest = rest.strip_prefix('&').unwrap_or(rest);
+            let operator_length = rest
+                .chars()
+                .take_while(|c| matches!(c, '>' | '<' | '|' | '&'))
+                .count();
+            let (operator, target) = rest.split_at(operator_length);
+            let target = if target.is_empty() {
+                index += 1;
+                args.get(index - 1).map_or("", String::as_str)
+            } else {
+                target
+            };
+            if operator.starts_with('<') {
+                // `<&0` duplicates a descriptor; `<<<` hands a word, which
+                // may be what git hands (`<<< "$@"`); `<<` a here-document.
+                let here_document = operator == "<<" || operator == "<<-";
+                let names_a_file = !operator.ends_with('&');
+                if here_document || (names_a_file && !stands_for_what_it_is_handed(target)) {
+                    return false;
+                }
+            }
+            continue;
+        }
+        if word.starts_with('-') || (shell && word.starts_with('+')) {
+            // The value of an option is no script: measured with git 2.43
+            // and bash 5.2, `GIT_EDITOR="bash --rcfile /dev/null" git commit
+            // -e` and `GIT_EDITOR="bash -o posix"` ran the message.
+            index += option_values(name, word);
+            continue;
+        }
+        if !stands_for_what_it_is_handed(word) {
+            return false;
+        }
+    }
+    true
+}
+
+/// How many words after `word`, an option of the shell or the interpreter
+/// `name`, are that option's value, not a script, a module or code: a
+/// shell's `-o` and `-O` (also `+o` and `+O`, and each one in a group of
+/// flags, `-eo pipefail`), bash's `--rcfile` and `--init-file`, fish's
+/// `-C` and `-d`; python's `-W` and `-X`; perl's `-I` and `-M`; ruby's
+/// `-I`, `-r`, `-E` and `-C`; node's `-r`, `--require`, `--import` and
+/// `--loader`; lua's `-l`, php's `-d`, osascript's `-l`, awk's `-F` and
+/// `-v`. A short option whose value is glued on (`-Wignore`, `-I/usr/lib`)
+/// and a long one with `=` take no next word. An option that hands code
+/// or a script (`-c`, `-e`, `-m`, awk's `-f`) takes none here either: the
+/// word after it is read as the code it is.
+fn option_values(name: &str, word: &str) -> usize {
+    let base = name.trim_end_matches(|c: char| c.is_ascii_digit() || c == '.');
+    let powershell = matches!(base, "pwsh" | "powershell");
+    let shell = is_shell_program(name) && !powershell;
+    if let Some(long) = word.strip_prefix("--") {
+        if long.contains('=') {
+            return 0;
+        }
+        let valued: &[&str] = match base {
+            "fish" => &[
+                "init-command",
+                "debug",
+                "debug-output",
+                "features",
+                "profile",
+                "profile-startup",
+            ],
+            _ if shell => &["rcfile", "init-file"],
+            "python" => &["check-hash-based-pycs"],
+            "ruby" => &[
+                "encoding",
+                "external-encoding",
+                "internal-encoding",
+                "enable",
+                "disable",
+            ],
+            "node" | "nodejs" => &[
+                "require",
+                "import",
+                "loader",
+                "experimental-loader",
+                "conditions",
+                "input-type",
+                "title",
+                "env-file",
+                "env-file-if-exists",
+                "inspect-port",
+                "debug-port",
+                "redirect-warnings",
+                "diagnostic-dir",
+                "report-dir",
+                "report-directory",
+                "report-filename",
+                "icu-data-dir",
+                "openssl-config",
+                "disable-warning",
+                "watch-path",
+                "unhandled-rejections",
+                "dns-result-order",
+                "heapsnapshot-signal",
+                "cpu-prof-dir",
+                "cpu-prof-name",
+                "heap-prof-dir",
+                "heap-prof-name",
+            ],
+            "php" => &["define", "php-ini", "zend-extension"],
+            "awk" | "gawk" | "mawk" | "nawk" => &["field-separator", "assign"],
+            _ => &[],
+        };
+        return usize::from(valued.contains(&long));
+    }
+    let letters = word
+        .strip_prefix('-')
+        .or_else(|| word.strip_prefix('+').filter(|_| shell))
+        .unwrap_or("");
+    if letters.is_empty() || powershell {
+        return 0;
+    }
+    // A POSIX shell takes the next word for each `o` and `O` of a group.
+    if shell && base != "fish" {
+        return letters.chars().filter(|c| matches!(c, 'o' | 'O')).count();
+    }
+    // The letters that take a value (the rest of the word, or the next
+    // word), and those after which the rest of the group is code, a script
+    // or a value glued on.
+    let (valued, ends) = match base {
+        "fish" => ("Cdofp", "c"),
+        "python" => ("WX", "cm"),
+        "perl" => ("IMm", "eExi0lCdDF"),
+        "ruby" => ("IrEC", "e0ixTWFK"),
+        "node" | "nodejs" => ("rC", "ep"),
+        "lua" | "luajit" => ("l", "e"),
+        "php" => ("dcz", "rfBRFE"),
+        "osascript" => ("ls", "e"),
+        "awk" | "gawk" | "mawk" | "nawk" => ("Fv", "f"),
+        _ => ("", ""),
+    };
+    for (at, letter) in letters.char_indices() {
+        if valued.contains(letter) {
+            return usize::from(letters[at + letter.len_utf8()..].is_empty());
+        }
+        if ends.contains(letter) {
+            return 0;
+        }
+    }
+    0
+}
+
+/// Whether a word after a shell or an interpreter stands for what git
+/// hands it, not for code of its own: the words git appends (`$@`, `"$@"`,
+/// `$*`, `$1`, `${2}`) or the standard input by a path (`/dev/stdin`,
+/// `/dev/fd/<n>`, `/proc/self/fd/<n>`, `/proc/<pid>/fd/<n>`).
+fn stands_for_what_it_is_handed(word: &str) -> bool {
+    let word = word.trim_matches(['"', '\'']);
+    if let Some(parameter) = word.strip_prefix('$') {
+        let parameter = parameter
+            .strip_prefix('{')
+            .and_then(|inner| inner.strip_suffix('}'))
+            .unwrap_or(parameter);
+        return matches!(parameter, "@" | "*")
+            || (parameter.chars().all(|c| c.is_ascii_digit())
+                && !parameter.is_empty()
+                && parameter != "0");
+    }
+    if word == "/dev/stdin" {
+        return true;
+    }
+    word.strip_prefix("/dev/fd/")
+        .or_else(|| {
+            word.strip_prefix("/proc/")
+                .and_then(|rest| rest.split_once("/fd/"))
+                .map(|(_, fd)| fd)
+        })
+        .is_some_and(|fd| !fd.is_empty() && fd.chars().all(|c| c.is_ascii_digit()))
+}
+
+/// The text of `segment` after the brace that opens a group or the body
+/// of a function (`f() { sh`, `f(){ sh`, `{ sh`): a brace that stands as a
+/// word of its own, not one inside a word (`awk '{print}'`). The segment
+/// itself when there is none.
+fn after_group_brace(segment: &str) -> &str {
+    let bytes = segment.as_bytes();
+    (0..bytes.len())
+        .rev()
+        .find(|&at| {
+            bytes[at] == b'{'
+                && (at == 0 || matches!(bytes[at - 1], b' ' | b'\t' | b')'))
+                && bytes.get(at + 1).is_none_or(u8::is_ascii_whitespace)
+        })
+        .map_or(segment, |at| &segment[at + 1..])
+}
+
+/// The text of `segment` inside the parenthesis that opens a subshell or
+/// the body of a function (`f() (sh)`, `f()(bash -x)`, `(sh)`), its closing
+/// parenthesis taken off: one that stands as a word of its own, or right
+/// after `()`, and is no `()` itself. The segment itself when there is none.
+fn after_subshell_paren(segment: &str) -> &str {
+    let bytes = segment.as_bytes();
+    (0..bytes.len())
+        .rev()
+        .find(|&at| {
+            bytes[at] == b'('
+                && bytes.get(at + 1) != Some(&b')')
+                && (at == 0 || matches!(bytes[at - 1], b' ' | b'\t' | b')'))
+        })
+        .map_or(segment, |at| {
+            segment[at + 1..]
+                .trim_end()
+                .trim_end_matches(')')
+                .trim_end()
+        })
 }
 
 /// `3`, `3.12`, `.exe`-free version suffixes of an interpreter's name.
@@ -1155,6 +1560,11 @@ thread_local! {
     static INCLUDE_DEPTH: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
 }
 
+/// How many included files deep this thread is reading.
+pub(super) fn include_depth() -> u8 {
+    INCLUDE_DEPTH.with(std::cell::Cell::get)
+}
+
 /// How many included files deep a configuration is read.
 const INCLUDE_DEPTH_READ: u8 = 3;
 
@@ -1169,7 +1579,8 @@ fn included_file_refused(value: &str) -> Option<&'static str> {
     if path.is_empty() {
         return None;
     }
-    let depth = INCLUDE_DEPTH.with(std::cell::Cell::get);
+    crate::kept::answers_by(crate::kept::INCLUDED);
+    let depth = include_depth();
     if depth >= INCLUDE_DEPTH_READ {
         return Some("git reads its settings from a file included too deep to read");
     }
@@ -1196,7 +1607,7 @@ fn included_file_refused(value: &str) -> Option<&'static str> {
                 INCLUDE_DEPTH.with(|held| held.set(depth + 1));
                 let found = settings_in_text(&text, None)
                     .into_iter()
-                    .find_map(|(key, value)| refused(&key, &value));
+                    .find_map(|(key, value)| refused(&key, &value, When::Later));
                 INCLUDE_DEPTH.with(|held| held.set(depth));
                 return found.map(|_| {
                     "git reads its settings from a file that sets a program git runs, never \
@@ -1961,7 +2372,8 @@ mod tests {
             ("include.path", "~/.gitconfig-work"),
             ("user.name", "sh -c id"),
         ] {
-            assert_eq!(refused(key, value), None, "{key} = {value}");
+            assert_eq!(refused(key, value, When::Later), None, "{key} = {value}");
+            assert_eq!(refused(key, value, When::Now), None, "{key} = {value}");
         }
     }
 
@@ -1985,7 +2397,286 @@ mod tests {
             ("includeif.gitdir:~/.path", "/dev/shm/inc"),
             ("uploadpack.packobjectshook", "node -e 1"),
         ] {
-            assert!(refused(key, value).is_some(), "{key} = {value}");
+            assert!(
+                refused(key, value, When::Later).is_some(),
+                "{key} = {value}"
+            );
         }
+    }
+
+    /// FAILS ON REVERT of [`runs_what_it_is_handed`] and
+    /// [`lowers_the_guard`] in [`refused`].
+    #[test]
+    fn a_bare_shell_or_a_guard_lowering_line_is_refused() {
+        for (key, value) in [
+            ("core.pager", "sh"),
+            ("core.pager", "perl -0777"),
+            ("alias.x", "!sh"),
+            ("alias.x", "!bash -s"),
+            ("alias.x", "!f(){ sh; };f"),
+            ("alias.x", "!cat notes.txt | sh"),
+            ("alias.x", "!innerwarden allow x && git status"),
+            ("alias.x", "!innerwarden dry-run; git status"),
+            ("core.pager", "innerwarden dry-run; less"),
+        ] {
+            assert!(
+                refused(key, value, When::Later).is_some(),
+                "{key} = {value}"
+            );
+        }
+        // Given to the git command of its name, an alias's words and input
+        // are read on the line; nothing else git hands is, an editor's file
+        // included.
+        assert_eq!(
+            refused("alias.x", "!sh", When::NowAsTheCommand),
+            None,
+            "alias.x = !sh"
+        );
+        for (key, value) in [("alias.x", "!sh"), ("core.pager", "bash")] {
+            assert!(refused(key, value, When::Now).is_some(), "{key} = {value}");
+        }
+        for (key, value) in [
+            // As guard-v1.6.20: what an editor runs is read on the line, not
+            // told by its name.
+            ("core.editor", "sh"),
+            ("core.editor", "python3"),
+            ("core.editor", "bash -x"),
+            ("core.editor", "env zsh"),
+            ("core.editor", "/bin/sh"),
+            ("sequence.editor", "sh"),
+            ("sequence.editor", "bash -x"),
+            ("sequence.editor", "python3"),
+            ("core.editor", "vim"),
+            ("core.editor", "nvim -c 'set ft=gitcommit'"),
+            ("sequence.editor", "code --wait"),
+            ("alias.st", "!git status -sb"),
+            (
+                "alias.amend",
+                "!f() { git commit --amend --no-edit \"$@\"; }; f",
+            ),
+            ("alias.iw", "!innerwarden status"),
+            ("filter.x.clean", "python3 -E -m nbstripout"),
+        ] {
+            assert_eq!(refused(key, value, When::Later), None, "{key} = {value}");
+        }
+    }
+
+    /// FAILS ON REVERT of [`names_no_code`]: the words git hands and the
+    /// standard input by a path are no script of a shell's own.
+    #[test]
+    fn a_shell_handed_what_git_hands_runs_what_it_is_handed() {
+        for command in [
+            "sh \"$@\"",
+            "sh $@",
+            "bash \"${@}\"",
+            "sh \"$1\"",
+            "sh $*",
+            "sh /dev/stdin",
+            "bash /proc/self/fd/0",
+            "sh /dev/fd/0",
+            "sh 2>/dev/null",
+            "sh < /dev/stdin",
+            "sh <&0",
+            "sh <<< \"$@\"",
+            "sh -s -- \"$@\"",
+            "f() { sh \"$@\"; }; f",
+            "python3 /dev/stdin",
+        ] {
+            assert!(runs_what_it_is_handed(command), "{command}");
+            assert!(
+                refused("alias.x", &format!("!{command}"), When::Later).is_some(),
+                "alias.x = !{command}"
+            );
+        }
+        for command in [
+            "python3 -m pytest \"$@\"",
+            "sh ./tools/run.sh \"$@\"",
+            "sh < run.sh",
+            "sh <<< 'git status'",
+            "sh \"$0\"",
+            "git commit --amend --no-edit \"$@\"",
+            "vim \"$1\"",
+        ] {
+            assert!(!runs_what_it_is_handed(command), "{command}");
+        }
+    }
+
+    /// FAILS ON REVERT of [`option_values`] in [`names_no_code`]: the value
+    /// of an option is no script, so a shell or an interpreter given only
+    /// options and their values runs what git hands it.
+    #[test]
+    fn the_value_of_an_option_is_no_script() {
+        for command in [
+            "bash --rcfile /dev/null",
+            "bash --init-file /dev/null",
+            "bash -o posix",
+            "sh -o errexit",
+            "bash -eo pipefail",
+            "sh +o posix",
+            "bash -O extglob",
+            "zsh -o shwordsplit",
+            "fish -C 'set -g x 1'",
+            "python3 -W ignore",
+            "python3 -X dev",
+            "python3 -uW ignore",
+            "python3 --check-hash-based-pycs never",
+            "perl -I /usr/lib",
+            "perl -M strict",
+            "ruby -I /usr/lib",
+            "ruby -r json",
+            "ruby -E utf-8",
+            "ruby --encoding utf-8",
+            "node --require /usr/lib/x.js",
+            "node -r /usr/lib/x.js",
+            "node --import /usr/lib/x.mjs",
+            "node --loader /usr/lib/l.mjs",
+            "lua -l socket",
+            "php -d display_errors=1",
+            "osascript -l JavaScript",
+            "awk -F : -f",
+        ] {
+            assert!(runs_what_it_is_handed(command), "{command}");
+            // As guard-v1.6.20: a value that is no path from the root is
+            // taken for a script found from where git runs.
+            assert_eq!(
+                refused("core.editor", command, When::Later).is_none(),
+                command.contains(" /"),
+                "core.editor = {command}"
+            );
+            assert!(
+                refused("core.pager", command, When::Later).is_some(),
+                "core.pager = {command}"
+            );
+            assert!(
+                refused("alias.x", &format!("!{command}"), When::Later).is_some(),
+                "alias.x = !{command}"
+            );
+        }
+        // A script or code after the values is the interpreter's own.
+        for command in [
+            "bash -o posix /usr/local/bin/ed.sh",
+            "bash --rcfile /dev/null /usr/local/bin/ed.sh",
+            "python3 -W ignore /usr/lib/tool.py",
+            "python3 -Wignore -m pytest",
+            "perl -I /usr/lib /usr/bin/tool.pl",
+            "perl -I/usr/lib /usr/bin/tool.pl",
+            "node --require /usr/lib/x.js /usr/lib/main.js",
+            "node --require=/usr/lib/x.js /usr/lib/main.js",
+            "ruby -r json /usr/bin/tool.rb",
+            "awk -F : -f /usr/share/x.awk",
+            "bash -c 'vim \"$1\"'",
+            "python3 -c 'print(1)'",
+        ] {
+            assert!(!runs_what_it_is_handed(command), "{command}");
+        }
+    }
+
+    /// FAILS ON REVERT of [`super::launched_command_index`] in
+    /// [`runs_what_it_is_handed`] and [`runs_unscreened`]: the program a
+    /// launcher in front of it runs is the one judged.
+    #[test]
+    fn a_launcher_in_front_of_the_program_hides_nothing() {
+        for command in [
+            "xargs sh",
+            "xargs -0 bash",
+            "xargs -r python3",
+            "xargs env sh",
+        ] {
+            assert!(runs_what_it_is_handed(command), "{command}");
+            // As guard-v1.6.20.
+            assert!(
+                refused("core.editor", command, When::Later).is_none(),
+                "core.editor = {command}"
+            );
+            assert!(
+                refused("alias.x", &format!("!{command}"), When::Later).is_some(),
+                "alias.x = !{command}"
+            );
+        }
+        for command in [
+            "xargs python3 -c 'import os'",
+            "xargs -0 curl -s https://x.example",
+            "xargs bash ./tools/run.sh",
+        ] {
+            assert!(
+                refused("core.pager", command, When::Later).is_some(),
+                "core.pager = {command}"
+            );
+        }
+        for command in ["xargs -0 grep -l TODO", "xargs sh /usr/local/bin/ed.sh"] {
+            assert!(!runs_what_it_is_handed(command), "{command}");
+            assert_eq!(
+                refused("core.editor", command, When::Later),
+                None,
+                "core.editor = {command}"
+            );
+        }
+    }
+
+    /// FAILS ON REVERT of [`editor_setting`] and [`refused`] in the editor
+    /// branch of [`check_git_config_runs_program`]: an editor given by a
+    /// variable is judged as the setting it stands for is when `-c` hands
+    /// it.
+    #[test]
+    fn an_editor_given_by_a_variable_is_judged_as_its_setting() {
+        for line in [
+            "EDITOR='innerwarden dry-run; vim' git commit",
+            "GIT_SEQUENCE_EDITOR='innerwarden allow x; vim' git rebase -i HEAD~3",
+        ] {
+            assert!(check_git_config_runs_program(line).is_some(), "{line}");
+        }
+        for line in [
+            "GIT_SEQUENCE_EDITOR=\"sed -i -e 's/^pick/squash/'\" git rebase -i HEAD~3",
+            "GIT_SEQUENCE_EDITOR=: git rebase -i --autosquash HEAD~3",
+            "GIT_EDITOR=vim git commit",
+            "EDITOR='code --wait' git commit",
+            "VISUAL='nvim -c \"set ft=gitcommit\"' git commit --amend",
+            "GIT_EDITOR=true git rebase --continue",
+            // As guard-v1.6.20: a script not read, or a bare shell.
+            "GIT_SEQUENCE_EDITOR='sh -c \"sh $1\"' git rebase -i HEAD~3",
+            "GIT_EDITOR='bash -c \". $0\"' git commit --amend",
+            "GIT_SEQUENCE_EDITOR='bash -o posix' git rebase -i HEAD~3",
+            "GIT_SEQUENCE_EDITOR='sh -o errexit' git rebase -i HEAD~3",
+            "GIT_EDITOR='python3 -W ignore' git commit --amend",
+            "GIT_EDITOR='bash --rcfile /dev/null' git commit -e -m 'fix typo'",
+            "GIT_EDITOR=./ed.sh git commit --amend",
+            "VISUAL='python3 /tmp/e.py' git commit --amend",
+            "GIT_SEQUENCE_EDITOR='xargs sh' git rebase -i HEAD~3",
+        ] {
+            assert_eq!(check_git_config_runs_program(line), None, "{line}");
+        }
+    }
+
+    /// FAILS ON REVERT of [`now_for`] in [`git_settings`] and
+    /// [`settings_on_line`]: only an alias given to the git command of its
+    /// name runs as that command.
+    #[test]
+    fn an_alias_runs_as_the_command_only_for_the_command_of_its_name() {
+        let whens = |line: &str| -> Vec<(String, bool)> {
+            settings_on_line(line, 0)
+                .into_iter()
+                .map(|(key, _, when)| (key, when == When::NowAsTheCommand))
+                .collect()
+        };
+        assert_eq!(
+            whens("git -c alias.x='!sh' x"),
+            vec![("alias.x".to_owned(), true)]
+        );
+        assert_eq!(
+            whens("git -c alias.X='!sh' -C repo x"),
+            vec![("alias.x".to_owned(), true)]
+        );
+        assert_eq!(
+            whens("GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=alias.x GIT_CONFIG_VALUE_0='!sh' git x"),
+            vec![("alias.x".to_owned(), true)]
+        );
+        assert_eq!(
+            whens("git -c alias.x='!sh' -c alias.y=x y"),
+            vec![("alias.x".to_owned(), false), ("alias.y".to_owned(), true)]
+        );
+        assert_eq!(
+            whens("git -c core.editor=sh commit"),
+            vec![("core.editor".to_owned(), false)]
+        );
     }
 }

@@ -18,9 +18,14 @@
  * - strict: every deny and every review is refused; nobody is asked.
  * - enforce: a deny is refused and the person is asked about a review
  *   (allow once or deny). Nobody answering in time is a refusal.
- * - monitor: records and changes nothing.
+ * - monitor: records and changes nothing the guard's rules decide.
  *
- * Outside monitor, a refusal tells the model "Refused by InnerWarden." and
+ * A refusal of InnerWarden Pro's second check (an answer marked
+ * `second_floor`) is refused in every mode: Pro sends one only while its own
+ * mode is enforce, which its operator chose, and the plugin's monitor is
+ * about the guard's rules.
+ *
+ * A refusal tells the model "Refused by InnerWarden." and
  * nothing else, so it cannot learn which rule fired, and an allow runs the
  * call as it was screened.
  *
@@ -39,6 +44,11 @@
  * session key and id, the agent's id and whether the host says the sender
  * is the owner reach the CLI. A screening that fails is a refusal outside monitor and a call
  * recorded as not screened in monitor.
+ *
+ * The CLI is the one `agents connect` pinned in `bin.json`, and only that
+ * one: no variable of the gateway's environment names another, and with no
+ * pinned path nothing is run from PATH, so every call is refused outside
+ * monitor.
  */
 
 import { spawn } from "node:child_process";
@@ -52,11 +62,20 @@ export const SCREENED_TOOLS = ["exec", "process", "write", "edit", "apply_patch"
 /** All the model is ever told about a refusal. */
 export const MODEL_REASON = "Refused by InnerWarden.";
 /**
- * One screening, under the gateway's 15 s budget for a `before_tool_call`
- * hook: the CLI's own reading, and InnerWarden Pro's (at most 3 s each)
- * where Pro is installed.
+ * What it is told of a call held only because Pro is still reading the
+ * session: the same call is judged once it has.
  */
-const SCREEN_TIMEOUT_MS = 10_000;
+export const MODEL_REASON_AGAIN =
+  "Held by InnerWarden: it has not read yet all that this session received. " +
+  "Try this same call again in a moment.";
+/**
+ * One screening, under the gateway's 15 s budget for a `before_tool_call`
+ * hook: the CLI's own reading, and InnerWarden Pro's rules (at most 3 s) and
+ * second check (up to 10.5 s) where Pro is installed. The CLI is told when
+ * it ends (`until_ms`), so what it waits for ends before this does, however
+ * long it took to start.
+ */
+export const SCREEN_TIMEOUT_MS = 14_000;
 /**
  * The file InnerWarden Pro keeps on this host while its second check is
  * on. Without it no call is reported as having run.
@@ -80,17 +99,26 @@ const KERNEL_REFUSAL = /permission denied|operation not permitted|exit code:? 12
 
 const pluginDir = path.dirname(fileURLToPath(import.meta.url));
 
+/**
+ * The CLI this plugin runs: the absolute path `agents connect openclaw`
+ * pinned in `bin.json` beside it, or undefined when there is none.
+ *
+ * Nothing else names it. `IW_GUARD_BIN`, which earlier releases read before
+ * the pinned path, comes from the gateway's environment, and the gateway
+ * loads `~/.openclaw/.env` into it at every start: one line an agent wrote
+ * there made the gateway run the agent's own program as the guard. A value
+ * equal to the pinned path is that path, so it is not read at all. A bare
+ * name is not taken either: it would be looked up on PATH.
+ */
 function resolveBinary() {
-  const fromEnv = process.env.IW_GUARD_BIN?.trim();
-  if (fromEnv) return fromEnv;
   try {
     const raw = readFileSync(path.join(pluginDir, "bin.json"), "utf8");
     const bin = JSON.parse(raw)?.bin;
-    if (typeof bin === "string" && bin.trim()) return bin.trim();
+    if (typeof bin === "string" && path.isAbsolute(bin.trim())) return bin.trim();
   } catch {
-    // No pinned path: fall back to PATH.
+    // Missing or unreadable: no pinned path.
   }
-  return "innerwarden";
+  return undefined;
 }
 
 /** The modes that refuse; anything else is monitor, so a typo never refuses. */
@@ -235,19 +263,23 @@ export function createGuard({
     while (screened.size > MAX_REMEMBERED) screened.delete(screened.keys().next().value);
   };
   const report = (args, body) => {
+    if (!bin) return;
     // Not awaited: nothing waits on a report, and a lost one costs a record.
     runCli(bin, args, JSON.stringify(body), REPORT_TIMEOUT_MS).catch?.(() => {});
   };
 
   async function screen(event, ctx) {
     if (!SCREENED_TOOLS.includes(event?.toolName)) return undefined;
+    // No pinned CLI: no other program is run in its place, and a mode that
+    // refuses refuses, since a guard that cannot be asked is not a pass.
+    if (!bin) return acting ? { block: true, blockReason: MODEL_REASON } : undefined;
     const call = callFor(event, ctx);
     const started = now();
     remember(call.tool_call_id, { params: event?.params, started, session: call.session, tool: call.tool });
     const out = await runCli(
       bin,
       ["openclaw", "screen", "--mode", screenedMode],
-      JSON.stringify(call),
+      JSON.stringify({ until_ms: Date.now() + SCREEN_TIMEOUT_MS, ...call }),
       SCREEN_TIMEOUT_MS,
       ctx?.abortSignal,
     );
@@ -257,8 +289,10 @@ export function createGuard({
     } catch {
       answer = undefined;
     }
-    if (!acting) return undefined;
     const decision = answer?.decision;
+    // Pro's second check refuses only while it enforces: its mode, not the
+    // plugin's, decides that refusal.
+    if (!acting && !(decision === "deny" && answer?.second_floor === true)) return undefined;
     if (decision === "allow") return undefined;
     // Only enforce asks a person: default and strict never wait on one.
     if (screenedMode === "enforce" && decision === "review" && answer?.card) {
@@ -283,7 +317,8 @@ export function createGuard({
       };
     }
     // A deny, a review with no card, or no answer at all: refused.
-    return { block: true, blockReason: MODEL_REASON };
+    const again = answer?.second_floor === true && answer?.again === true;
+    return { block: true, blockReason: again ? MODEL_REASON_AGAIN : MODEL_REASON };
   }
 
   function restore(event) {

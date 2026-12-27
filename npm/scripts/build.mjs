@@ -52,7 +52,7 @@ for (const t of TARGETS) {
     description: `InnerWarden Community prebuilt binary for ${t.os}-${t.cpu}.`,
     os: [t.os],
     cpu: [t.cpu],
-    files: ["bin", "LICENSE"],
+    files: ["bin", "LICENSE", "NOTICE", "ATR-MIT.txt"],
     license: "Apache-2.0",
     homepage: "https://innerwarden.com",
     repository: {
@@ -65,6 +65,10 @@ for (const t of TARGETS) {
   // Every platform package declares Apache-2.0; Apache-2.0 section 4(a) requires
   // shipping the licence text with it. None of them did.
   copyFileSync(join(ROOT, "..", "LICENSE"), join(pkgDir, "LICENSE"));
+  // The binary embeds rules under the MIT License (rules/atr), whose notice
+  // goes with every copy.
+  copyFileSync(join(ROOT, "..", "NOTICE"), join(pkgDir, "NOTICE"));
+  copyFileSync(join(ROOT, "..", "LICENSES", "ATR-MIT.txt"), join(pkgDir, "ATR-MIT.txt"));
 }
 
 // The wrapper must depend on the platform packages THIS run produced.

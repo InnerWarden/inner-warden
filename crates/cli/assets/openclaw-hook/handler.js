@@ -49,17 +49,23 @@ const UNREPORTED_REPLY_SETTLE_MS = 125_000;
 
 const hookDir = path.dirname(fileURLToPath(import.meta.url));
 
+/**
+ * The CLI this runs: the absolute path the install pinned in `bin.json`
+ * beside it, or undefined when there is none, and then nothing is run. No
+ * variable of the gateway's environment names another (the gateway loads
+ * `~/.openclaw/.env` into it, which an agent can write), and a bare name is
+ * not taken, since it would be looked up on PATH: the conversation's text
+ * reaches only the program the install pinned.
+ */
 function resolveBinary() {
-  const fromEnv = process.env.IW_GUARD_BIN?.trim();
-  if (fromEnv) return fromEnv;
   try {
     const raw = readFileSync(path.join(hookDir, "bin.json"), "utf8");
     const bin = JSON.parse(raw)?.bin;
-    if (typeof bin === "string" && bin.trim()) return bin.trim();
+    if (typeof bin === "string" && path.isAbsolute(bin.trim())) return bin.trim();
   } catch {
-    // No pinned path: fall back to PATH.
+    // Missing or unreadable: no pinned path.
   }
-  return "innerwarden";
+  return undefined;
 }
 
 function run(bin, args, input) {
@@ -108,6 +114,7 @@ const handler = async (event) => {
 
   const channel = text(context.channelId) || "unknown";
   const bin = resolveBinary();
+  if (!bin) return;
 
   if (event.action === "received") {
     const sender = text(context.metadata?.senderId) || text(context.from);

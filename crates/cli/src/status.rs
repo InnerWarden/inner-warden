@@ -237,6 +237,35 @@ pub fn second_floor_unnamed_finding(next: &str) -> Finding {
     }
 }
 
+/// PURE. The line for a hook that does not ask Pro's second check, which is
+/// on on this host: `why` is `second_floor_io::Unasked::words`. Its rules
+/// decide alone until Pro writes what the hook believes.
+pub fn second_floor_unasked_finding(why: &str) -> Finding {
+    Finding::NotWorking {
+        what: format!(
+            "second floor not asked: InnerWarden Pro's second check is on on this host, and \
+             the hook does not ask it: {why}. The guard's rules decide alone."
+        ),
+        next: "sudo innerwarden-ctl doctor".into(),
+    }
+}
+
+/// PURE. The line for a hook that asks Pro's second check without a key:
+/// the marker is from a Pro that writes none (before 0.17.27), so the hook
+/// asks the fixed address as 1.6.20 did, any certificate on loopback taken.
+/// The refusals go on; the route is not held to Pro until Pro is updated.
+pub fn second_floor_unpinned_finding() -> Finding {
+    Finding::NotWorking {
+        what: "second floor route held to Pro's key: the InnerWarden Pro on this host writes \
+               no key for its route (Pro before 0.17.27), so the hook asks 127.0.0.1:8787 \
+               as 1.6.20 did and takes any certificate there; a program that holds the port \
+               while Pro restarts would get the call. Update InnerWarden Pro to 0.17.27 or \
+               later."
+            .into(),
+        next: "sudo innerwarden-ctl doctor".into(),
+    }
+}
+
 /// PURE. The line for a Claude Code wiring with no hook on its MCP tools
 /// while Pro's second check is on: Claude Code never hands the hook an MCP
 /// call, so the second check never hears of one.
@@ -770,6 +799,16 @@ pub struct Facts {
     /// Pro's second check is on on this host and Claude Code's wiring has
     /// no hook on its MCP tools (`hook::iwguard_on_mcp_tools`).
     pub second_floor_mcp_unhooked: bool,
+    /// Pro's second check is on on this host and the hook does not ask it:
+    /// why (`second_floor_io::Unasked::words`). `None` otherwise.
+    pub second_floor_unasked: Option<String>,
+    /// Pro's second check is on on this host and the hook asks it without a
+    /// key (`second_floor_io::asks_unpinned`: a Pro before 0.17.27).
+    pub second_floor_unpinned: bool,
+    /// Whether a refusal of InnerWarden Pro's guardian reaches each agent
+    /// (`guardian_reach`), said only where Pro is installed or its second
+    /// check is on; empty otherwise.
+    pub guardian_reach: Vec<(String, crate::guardian_reach::Reach)>,
     /// Whether ANY agent process was visible, regardless of wiring.
     pub any_agent_seen: Option<bool>,
     /// Commands an agent's hook or the MCP proxy screened and recorded, allows
@@ -1293,7 +1332,28 @@ pub fn assess(facts: &Facts) -> Vec<Finding> {
         if facts.second_floor_mcp_unhooked {
             out.push(second_floor_mcp_unhooked_finding());
         }
+        out.extend(
+            facts
+                .second_floor_unasked
+                .as_deref()
+                .map(second_floor_unasked_finding),
+        );
+        if facts.second_floor_unpinned {
+            out.push(second_floor_unpinned_finding());
+        }
     }
+    // Whether a refusal of Pro's guardian reaches each agent. Claude Code's
+    // hook that names no agent has its own line above.
+    out.extend(
+        facts
+            .guardian_reach
+            .iter()
+            .filter(|(_, reach)| {
+                !(facts.second_floor_unnamed.is_some()
+                    && *reach == crate::guardian_reach::Reach::Unnamed)
+            })
+            .filter_map(|(agent, reach)| crate::guardian_reach::finding(agent, reach)),
+    );
     // Printed with no wired agent too: a hook that is in the file of an agent
     // with no MCP servers, and is not on, is the only line that agent gets.
     out.extend(facts.tool_classes.iter().map(tool_classes_finding));
@@ -1927,6 +1987,66 @@ mod tests {
             said[0].contains("try: innerwarden agents connect claude-code --monitor"),
             "{}",
             said[0]
+        );
+    }
+
+    /// While Pro's second check is on and the hook does not ask it, status
+    /// says why, with where to look; with nothing to say, no line.
+    ///
+    /// FAILS ON REVERT of the `second_floor_unasked` line in `assess`.
+    #[test]
+    fn status_says_why_the_hook_does_not_ask_the_second_check() {
+        let mut facts = healthy();
+        let said = |facts: &Facts| -> Vec<String> {
+            assess(facts)
+                .iter()
+                .map(ToString::to_string)
+                .filter(|f| f.contains("second floor not asked"))
+                .collect()
+        };
+        assert!(said(&facts).is_empty());
+        facts.second_floor_unasked = Some("Pro wrote no key for its route".into());
+        let lines = said(&facts);
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(
+            lines[0].contains("Pro wrote no key for its route"),
+            "{}",
+            lines[0]
+        );
+        assert!(lines[0].contains("rules decide alone"), "{}", lines[0]);
+        assert!(
+            lines[0].contains("try: sudo innerwarden-ctl doctor"),
+            "{}",
+            lines[0]
+        );
+    }
+
+    /// While the hook asks Pro's second check without a key (a Pro before
+    /// 0.17.27), status says the route is not held to Pro, why, and what
+    /// to update; asked with the key, or not asked, no line.
+    ///
+    /// FAILS ON REVERT of the `second_floor_unpinned` line in `assess`.
+    #[test]
+    fn status_says_the_route_is_not_held_to_a_key_for_an_older_pro() {
+        let mut facts = healthy();
+        let said = |facts: &Facts| -> Vec<String> {
+            assess(facts)
+                .iter()
+                .map(ToString::to_string)
+                .filter(|f| f.contains("held to Pro's key"))
+                .collect()
+        };
+        assert!(said(&facts).is_empty());
+        facts.second_floor_unpinned = true;
+        let lines = said(&facts);
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(lines[0].contains("[off]"), "{}", lines[0]);
+        assert!(lines[0].contains("before 0.17.27"), "{}", lines[0]);
+        assert!(lines[0].contains("any certificate"), "{}", lines[0]);
+        assert!(
+            lines[0].contains("try: sudo innerwarden-ctl doctor"),
+            "{}",
+            lines[0]
         );
     }
 
@@ -2710,6 +2830,9 @@ mod tests {
             hook_timeouts: vec![],
             second_floor_unnamed: None,
             second_floor_mcp_unhooked: false,
+            second_floor_unasked: None,
+            second_floor_unpinned: false,
+            guardian_reach: Vec::new(),
             any_agent_seen: Some(true),
             decisions_recorded: Some(42),
             newest_decision_age_secs: Some(90),
@@ -3201,6 +3324,9 @@ mod tests {
             hook_timeouts: vec![],
             second_floor_unnamed: None,
             second_floor_mcp_unhooked: false,
+            second_floor_unasked: None,
+            second_floor_unpinned: false,
+            guardian_reach: Vec::new(),
             any_agent_seen: None,
             decisions_recorded: None,
             newest_decision_age_secs: None,

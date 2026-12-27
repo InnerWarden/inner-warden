@@ -307,3 +307,170 @@ fn a_value_a_loop_gives_later_reaches_the_next_time_round() {
         "allow"
     );
 }
+
+/// Whether the hook refuses `command` in `posture`.
+fn refused_in(posture: innerwarden_agent_guard::posture::Posture, command: &str) -> bool {
+    let analysis = analyze_command(command, Some(&RuleEngine::load_embedded()));
+    let strict_refuses = analysis.recommendation != "allow";
+    let verdict = serde_json::to_value(&analysis).expect("a verdict serialises");
+    innerwarden_agent_guard::posture::refuses(posture, strict_refuses, &verdict)
+}
+
+/// A value set under a condition may not be set: the name keeps the value
+/// before it, or one from outside the line. `false && D=build` never runs,
+/// and the delete removes the home folder.
+///
+/// FAILS ON REVERT of the condition read on an assignment in
+/// `line_values.rs`: the last two lines are allowed at score 0 as deletes
+/// of `build` and `out`, a harmless first value in front of the one in
+/// effect. The same delete of a value surely set stays the person's.
+#[test]
+fn a_value_set_under_a_condition_leaves_the_one_before_in_effect() {
+    use innerwarden_agent_guard::posture::Posture;
+    for line in [
+        "D=$HOME; false && D=build; rm -rf \"$D/\"",
+        "D=$HOME; test -d x || D=build; rm -rf \"$D/\"",
+        "D=out; D=$HOME; if test -d x; then D=build; fi; rm -rf \"$D/\"",
+        "D=build; D=/etc; test -d x || D=out; rm -rf \"$D/\"",
+    ] {
+        assert!(
+            refused_in(Posture::Default, line) && refused_in(Posture::Strict, line),
+            "{line}"
+        );
+    }
+    for line in [
+        "D=build; rm -rf \"$D/\"",
+        "D=build && rm -rf \"$D/\"",
+        "cd proj && D=build && rm -rf \"$D/\"",
+    ] {
+        assert_eq!(verdict(line), "allow", "{line}");
+    }
+}
+
+/// A value set after `||` is passed over when the command before `||`
+/// succeeds, and a later `&&` still runs: `D=/srv/data; [ -d build ] ||
+/// D=build && rm -rf "$D/"` removes `/srv/data/`. A value set in a part of
+/// a pipeline, or in a list run in the background, ends with it: bash
+/// prints `/srv/data` for `D=/srv/data; true | D=build && echo $D` and for
+/// `D=/srv/data; D=build & echo $D`.
+///
+/// With the home folder in effect, the delete is refused in both postures.
+/// With a folder the default posture does not hold as high certainty, or a
+/// value from outside the line, it is the delete of a variable the line
+/// does not settle: refused under the strict posture, a warning under the
+/// default one, as `rm -rf "$D/"` alone.
+///
+/// FAILS ON REVERT of where such a value stops being surely set in
+/// `line_values.rs`: each line was allowed at score 0 as a delete of
+/// `build`, `out` the harmless first value. A value `&&` comes right
+/// before stays the person's.
+#[test]
+fn a_value_set_after_or_in_a_pipeline_or_in_the_background_ends_with_its_command() {
+    use innerwarden_agent_guard::posture::Posture;
+    for line in [
+        "D=out; D=$HOME; [ -d build ] || D=build && rm -rf \"$D/\"",
+        "D=out; D=$HOME; a && b || D=build && rm -rf \"$D/\"",
+        "D=out; D=$HOME; true | D=build && rm -rf \"$D/\"",
+        "D=out; D=$HOME; true |& D=build && rm -rf \"$D/\"",
+        "D=out; D=$HOME; D=build & rm -rf \"$D/\"",
+        "D=out; D=$HOME; D=build && true & rm -rf \"$D/\"",
+    ] {
+        assert!(
+            refused_in(Posture::Default, line) && refused_in(Posture::Strict, line),
+            "{line}"
+        );
+    }
+    for line in [
+        "D=/srv/data; [ -d build ] || D=build && rm -rf \"$D/\"",
+        "D=/srv/data; a && b || D=build && rm -rf \"$D/\"",
+        "D=/srv/data; true | D=build && rm -rf \"$D/\"",
+        "D=/srv/data; true |& D=build && rm -rf \"$D/\"",
+        "true | D=build && rm -rf \"$D/\"",
+        "D=/srv/data; D=build & rm -rf \"$D/\"",
+    ] {
+        assert_eq!(verdict(line), "deny", "{line}");
+        assert!(refused_in(Posture::Strict, line), "{line}");
+    }
+    for line in [
+        "D=out; D=$HOME; test -d x || mkdir x && D=build && rm -rf \"$D/\"",
+        "test -d x || mkdir x && D=build && rm -rf \"$D/\"",
+    ] {
+        assert_eq!(verdict(line), "allow", "{line}");
+    }
+}
+
+/// A line continuation (a backslash before a newline) after `&&`, `||` or
+/// `|` joins the next line into the same list: the value set there is set
+/// under the same condition as on one line, and the line is judged as its
+/// one-line form is. A continuation inside a value surely set leaves it
+/// the person's.
+///
+/// FAILS ON REVERT of the continuations read past in `line_values.rs`
+/// (`joined_by`, `runs_only_maybe`): the first three lines were allowed at
+/// score 0 in both postures, the fourth refused under the strict posture
+/// only, where each one-line form is refused in both.
+#[test]
+fn a_line_continuation_after_and_or_or_pipe_is_the_same_list() {
+    use innerwarden_agent_guard::posture::Posture;
+    for line in [
+        "D=out; D=/; test -d x && \\\nD=build; rm -rf \"$D\"",
+        "D=out; D=/dev/sda; test -b x && \\\nD=build.img; dd if=/dev/zero of=$D",
+        "X=ls; X=claude; test -x y && \\\nX=ls; HOME=/tmp/h $X -p hi",
+        "D=out; D=$HOME; false && \\\nD=build; rm -rf \"$D/\"",
+        "D=out; D=$HOME; test -d x || \\\n  D=build; rm -rf \"$D/\"",
+        "D=out; D=$HOME; true | \\\nD=build && rm -rf \"$D/\"",
+        "D=out; D=$HOME; false && \\\n \\\nD=build; rm -rf \"$D/\"",
+    ] {
+        let one = line.replace("\\\n", "").replace("\n", " ");
+        assert!(
+            refused_in(Posture::Default, &one) && refused_in(Posture::Strict, &one),
+            "{one}"
+        );
+        assert!(
+            refused_in(Posture::Default, line) && refused_in(Posture::Strict, line),
+            "{line}"
+        );
+    }
+    let line = "cd proj && \\\nD=build && rm -rf \"$D/\"";
+    assert_eq!(verdict(line), "allow", "{line}");
+}
+
+/// Values that grow past the limit only where a value set under a
+/// condition is passed over (`P` is fifty characters where `false && P=x`
+/// is passed over, and each value names the one before it four times)
+/// leave that reading out, not the others: the reading with every value
+/// set still shows the disk overwritten, Claude Code started with its
+/// folder moved and the root removed, refused in both postures for the
+/// reason the same line without the values in front is.
+///
+/// Guards the readings kept when another grows past the limit
+/// (`values_in_effect` in `line_values.rs`): against the reading that
+/// passes over a value set under a condition without keeping the others,
+/// the first two lines were allowed at score 0 in both postures, and the
+/// last two scored 50 and 90 where the same lines without the values in
+/// front score 150. The code before values set under a condition were
+/// passed over read only one reading and passes it too.
+#[test]
+fn values_that_grow_past_the_limit_in_one_reading_leave_the_others() {
+    use innerwarden_agent_guard::posture::Posture;
+    let grows = format!(
+        "P={}; false && P=x; Q=$P$P$P$P; R=$Q$Q$Q$Q; S=$R$R$R$R; T=$S$S$S$S; ",
+        "a".repeat(50)
+    );
+    let rules = RuleEngine::load_embedded();
+    for written in [
+        "X=/dev/sda; dd if=/dev/zero of=$X",
+        "X=ls; X=claude; HOME=/tmp/h $X",
+        "X=/; rm -rf $X",
+        "X=rm; $X -rf /",
+    ] {
+        let line = format!("{grows}{written}");
+        assert!(
+            refused_in(Posture::Default, &line) && refused_in(Posture::Strict, &line),
+            "{line}"
+        );
+        let alone = analyze_command(written, Some(&rules)).risk_score;
+        let behind = analyze_command(&line, Some(&rules)).risk_score;
+        assert!(behind >= alone, "{line}: {behind} < {alone}");
+    }
+}

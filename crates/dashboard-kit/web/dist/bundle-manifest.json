@@ -1,46 +1,46 @@
 {
   "schema": "innerwarden.dashboard.bundle.v1",
-  "source_digest": "sha256:2e405feb6d8dafd222f78121edfc8c11e0710d688d9d6a0a162881f0ed0ebd01",
+  "source_digest": "sha256:9f85d1bd2ce8ebead62574a98e3515ba5cd2ed8250020f112ce2dbf6f213b821",
   "entrypoint": "index.html",
   "assets": [
     {
-      "path": "assets/Agents-7bB9w7EV.js",
-      "sha256": "sha256:1d11b6aeb08863a4fe3f26744a55fc3fd92aeaa1e85ed780952fde722e17e1fe",
+      "path": "assets/Agents--YQ6KAHU.js",
+      "sha256": "sha256:f2983dd7cb317510241e2aa6858a0526695783f434fc68b06da7db138744fb17",
       "size": 9622
     },
     {
-      "path": "assets/Agents-BhKc3rDD.js",
-      "sha256": "sha256:76320c6277c0bb729b18bd3822c35950b36c0dfae6aa0d48d1578cbdd2e413c4",
-      "size": 16208
+      "path": "assets/Agents-Do6vX9r2.js",
+      "sha256": "sha256:ef4ffa904ada8c4eabe6d7246f4934364fa54c2ffc79ef3f7f32c6fca16aadd1",
+      "size": 16535
     },
     {
-      "path": "assets/Decisions-Ccqlx2J7.js",
-      "sha256": "sha256:5acfe86de1568230b832ef522c2d5393db074d86d8f0e98457ab5bb263a9b8c5",
+      "path": "assets/Decisions-6G7SdvLF.js",
+      "sha256": "sha256:53e19c579ad0b6449d5df153f09c351655a4d242b7ad33947ab6c06b2d146967",
       "size": 47523
     },
     {
-      "path": "assets/Posture-D_pZFunG.js",
-      "sha256": "sha256:937f73b0dad278a85d76375aee1c077b221b4cf71324829b25922b25e632889e",
-      "size": 68558
+      "path": "assets/Posture-D73-VNiV.js",
+      "sha256": "sha256:fb89ae92db48a0e1f423650805cd11591cb9c2b44c41d7e3d5c2088152f72f86",
+      "size": 68547
     },
     {
-      "path": "assets/Protection-CYeh38wm.js",
-      "sha256": "sha256:a973e86d2b6ac6ecd4f8df5b0e0dedd618e2b717ee89d2e31543fdec9eab575a",
+      "path": "assets/Protection-BqoMgQLX.js",
+      "sha256": "sha256:323f36391fc70df0f9182dc2539dc708555e7141e48170fa8370164598dae6ff",
       "size": 17442
     },
     {
-      "path": "assets/TokenIntelligence-CZ_BeqBk.js",
-      "sha256": "sha256:a627165e4fd7d0e08d7844cbb1671796447474277783445844f957092f27fff6",
+      "path": "assets/TokenIntelligence-J6IJR_Lo.js",
+      "sha256": "sha256:d6cbaf1a8a3015710d8f02d16c690bb15cbaddb40656ddfbef677f2d88d33372",
       "size": 4914
     },
     {
-      "path": "assets/Tokens-DMrvVyJX.js",
-      "sha256": "sha256:313bbdf05e75bec8ddb6abaa770f119ccf61402e8a48aa711b71ee69c3874f96",
+      "path": "assets/Tokens-BzKC3Rej.js",
+      "sha256": "sha256:59c07f8ebc4d26809337f0427e246101d948a80330b134fa2c4b5fe5960bd1bc",
       "size": 8265
     },
     {
-      "path": "assets/TourOverlay-BgyI9yZP.js",
-      "sha256": "sha256:41516c04fa61b995140f5c9171bd2fe5e11548a18ce088be12b12775613037a1",
+      "path": "assets/TourOverlay-Cjf-qSTB.js",
+      "sha256": "sha256:845ee98bc0539dde2fe6f19751f446f4cb31f6da3832c04e0363ee00561615bf",
       "size": 6043
     },
     {
@@ -49,8 +49,8 @@
       "size": 448
     },
     {
-      "path": "assets/icons-BiWaeWLs.js",
-      "sha256": "sha256:ff91b9c7381ff55070626e69a2919acebbff8509a8afb590263cd0a325ffac19",
+      "path": "assets/icons-CF8wHWys.js",
+      "sha256": "sha256:9df27e4fe72bc0f40e54e4d9d1947446ec5bd5cfd9115f4819d64e0de3f39440",
       "size": 2323
     },
     {
@@ -59,13 +59,13 @@
       "size": 53428
     },
     {
-      "path": "assets/index-DiRcs9Cw.js",
-      "sha256": "sha256:ee9fbd6c76fba107c9ea8f7af4f5607ab44afd1d89b7ea75406265a9c2e5b6d5",
-      "size": 495084
+      "path": "assets/index-ChaioFGL.js",
+      "sha256": "sha256:a2c00f511e5b9cf5c92d9ab9315a9433fbe09aee5789694abe71c5457e3a45be",
+      "size": 496297
     },
     {
       "path": "index.html",
-      "sha256": "sha256:dbf313ce5706b6f23c888b2f51ac9ef6e5e6fcc12c8cf24a63e0ab3985423837",
+      "sha256": "sha256:60abdf1168f71b0be51c077d2fc5b2c3afa59e3aa5df738b8d7c777fa5ae9725",
       "size": 543
     }
   ]

@@ -57,6 +57,10 @@ pub struct InstanceFacts {
     /// it wrote none or it was not a plain path of the record's project.
     /// Where the jail's hook keeps its graph.
     pub project_dir: Option<std::path::PathBuf>,
+    /// What this dashboard knows of the instance was read from that graph
+    /// ([`merge_project_activity`]), so none of its calls is in the lists
+    /// and counts served here.
+    pub record_in_project: bool,
 }
 
 /// PURE. Add what the graph in an instance's project holds about it, only
@@ -64,22 +68,24 @@ pub struct InstanceFacts {
 /// jail's to write, so it is the jail's own word: its label meets the same
 /// ceilings as any (never above `observed`, never above the dashboard's own
 /// reading of a live jail), and no session keeps a case id, since the case
-/// is in the project's graph and not one this dashboard serves.
+/// is in the project's graph and not one this dashboard serves. Whether it
+/// was added.
 pub fn merge_project_activity(
     activity: &mut BTreeMap<String, InstanceActivity>,
     instance_id: &str,
     found: Option<InstanceActivity>,
-) {
+) -> bool {
     let Some(mut found) = found else {
-        return;
+        return false;
     };
     if activity.contains_key(instance_id) {
-        return;
+        return false;
     }
     for session in &mut found.sessions {
         session.case_id = None;
     }
     activity.insert(instance_id.to_string(), found);
+    true
 }
 
 /// The wire word for a trust level (spec 104 D1): one vocabulary on every
@@ -216,7 +222,48 @@ pub struct LocalInstanceView {
     pub last_activity_at: Option<String>,
     pub live: bool,
     pub sessions: Vec<SessionView>,
+    /// Where the instance's calls are read, when they are in the record its
+    /// jail keeps in the project and not in the one served here; absent
+    /// otherwise.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub project_record: Option<ProjectRecordView>,
     pub technical: TechnicalView,
+}
+
+/// The record a jail keeps in its project: what this dashboard counts
+/// nowhere, and how to read it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ProjectRecordView {
+    /// The refusals that record holds for the instance. The jail's own word.
+    pub refused: u64,
+    /// The command that tells them; absent when the folder's name holds a
+    /// character a terminal would not show.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub command: Option<String>,
+}
+
+/// PURE. [`ProjectRecordView`] of an instance read from its project's record.
+fn project_record(
+    facts: &InstanceFacts,
+    activity: Option<&InstanceActivity>,
+) -> Option<ProjectRecordView> {
+    let activity = activity.filter(|_| facts.record_in_project)?;
+    let command = facts.project_dir.as_ref().and_then(|dir| {
+        let file = dir
+            .join(".innerwarden")
+            .join(crate::contain::JAIL_GRAPH_NAME);
+        let file = file.to_str()?;
+        (!reveal_hidden(file).1).then(|| {
+            format!(
+                "IW_GRAPH_FILE={} innerwarden graph",
+                crate::dashboard_community::shell_quote(file)
+            )
+        })
+    });
+    Some(ProjectRecordView {
+        refused: activity.refused,
+        command,
+    })
 }
 
 fn started_ms(record: &LaunchRecord) -> u64 {
@@ -266,6 +313,7 @@ pub fn instance_view(
         last_activity_at: activity.and_then(|a| a.last_at_ms).map(rfc3339),
         live: facts.live,
         sessions,
+        project_record: project_record(facts, activity),
         technical: TechnicalView {
             jail_pid: record.jail.pid,
             jail_start_ticks: record.jail.start_ticks,
@@ -437,11 +485,13 @@ mod tests {
             judged,
             user: Some("dev".into()),
             project_dir: None,
+            record_in_project: false,
         }
     }
 
     fn label(trust: &str, reason: &str) -> InstanceActivity {
         InstanceActivity {
+            refused: 0,
             trust: Some(trust.into()),
             trust_reason: Some(reason.into()),
             last_at_ms: Some(1_760_607_651_000),
@@ -586,6 +636,29 @@ mod tests {
             Some(label("confined", "confined_by_namespace")),
         );
         let added = activity.get(ID).expect("added");
+        // FAILS ON REVERT of `project_record`: the page said nothing of the
+        // refusals only the project's record holds.
+        let mut kept = facts(ID, false, None);
+        kept.project_dir = Some("/home/dev/pay ments".into());
+        assert_eq!(instance_view(&kept, Some(added)).project_record, None);
+        kept.record_in_project = true;
+        assert_eq!(
+            instance_view(
+                &kept,
+                Some(&InstanceActivity {
+                    refused: 3,
+                    ..added.clone()
+                })
+            )
+            .project_record,
+            Some(ProjectRecordView {
+                refused: 3,
+                command: Some(
+                    "IW_GRAPH_FILE='/home/dev/pay ments/.innerwarden/graph.json' innerwarden graph"
+                        .into()
+                ),
+            })
+        );
         assert_eq!(added.sessions[0].case_id, None);
         assert_eq!(added.last_at_ms, Some(1_760_607_651_000));
         let view = instance_view(&facts(ID, false, None), Some(added));
@@ -713,6 +786,7 @@ mod tests {
             judged: None,
             user: None,
             project_dir: None,
+            record_in_project: false,
         });
         let mut activity = BTreeMap::new();
         activity.insert(ID.to_string(), label("confined", "confined_by_namespace"));
@@ -756,6 +830,7 @@ mod tests {
                 judged: None,
                 user: None,
                 project_dir: None,
+                record_in_project: false,
             })
             .collect();
         let row = row_trust("claude-code", &many, &BTreeMap::new(), true);

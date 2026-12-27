@@ -30,7 +30,8 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use innerwarden_agent_guard::session::{
-    Alert, PersistedSession, TaintDropped, MAX_TAINTED_DESTINATIONS,
+    Alert, CallSpan, DownloadSum, PersistedSession, SavedInstaller, TaintDropped,
+    MAX_TAINTED_DESTINATIONS,
 };
 
 /// Sessions kept in the file. Old ones are evicted oldest-first so a machine
@@ -57,15 +58,13 @@ struct Entry {
     state: PersistedSession,
 }
 
+/// The file the MCP proxy reads the same session's state from too
+/// ([`innerwarden_agent_guard::session::recorded_session_in`]).
 fn store_path() -> Option<PathBuf> {
-    if let Some(explicit) = std::env::var_os("IW_SESSION_FILE") {
-        return Some(PathBuf::from(explicit));
-    }
-    let home = std::env::var_os("HOME")?;
-    Some(PathBuf::from(home).join(".config/innerwarden/sessions.json"))
+    innerwarden_agent_guard::session::sessions_file()
 }
 
-fn now_ms() -> i64 {
+pub(crate) fn now_ms() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis() as i64)
@@ -110,6 +109,125 @@ fn record_call_result_at(
         entry.last_seen_ms = now;
         let call: Vec<&str> = call.iter().map(String::as_str).collect();
         say_dropped(entry.state.record_call_result(&tool, &call, &result, now));
+    });
+}
+
+/// The files `session` downloaded ([`PersistedSession::downloads`]).
+pub fn downloads(session: &str) -> Vec<String> {
+    store_path()
+        .and_then(|path| {
+            let (mut store, _, _) = read_with_pending(&path, now_ms());
+            store.sessions.remove(session.trim())
+        })
+        .map(|entry| entry.state.downloads)
+        .unwrap_or_default()
+}
+
+/// Keep `files` as downloaded by `session`, after the answer.
+pub fn note_downloads(session: &str, files: Vec<String>) {
+    let (Some(path), session) = (store_path(), session.trim().to_string()) else {
+        return;
+    };
+    let now = now_ms();
+    if session.is_empty() {
+        return;
+    }
+    save_after_answer(path, now, move |store| {
+        let entry = store.sessions.entry(session).or_default();
+        entry.last_seen_ms = now;
+        let gone = entry.state.note_downloads(files);
+        if gone > 0 {
+            eprintln!("InnerWarden: {gone} files this session downloaded are no longer kept.");
+        }
+    });
+}
+
+/// What the files `session` downloaded held
+/// ([`PersistedSession::download_sums`]).
+pub fn download_sums(session: &str) -> Vec<DownloadSum> {
+    store_path()
+        .and_then(|path| {
+            let (mut store, _, _) = read_with_pending(&path, now_ms());
+            store.sessions.remove(session.trim())
+        })
+        .map(|entry| entry.state.download_sums)
+        .unwrap_or_default()
+}
+
+/// Keep `sums` for `session`, after the answer.
+pub fn note_download_sums(session: &str, sums: Vec<DownloadSum>) {
+    let (Some(path), session) = (store_path(), session.trim().to_string()) else {
+        return;
+    };
+    let now = now_ms();
+    if session.is_empty() || sums.is_empty() {
+        return;
+    }
+    save_after_answer(path, now, move |store| {
+        let entry = store.sessions.entry(session).or_default();
+        entry.last_seen_ms = now;
+        entry.state.note_download_sums(sums);
+    });
+}
+
+/// The known installers `session` saved ([`PersistedSession::installers`]).
+pub fn installers(session: &str) -> Vec<SavedInstaller> {
+    store_path()
+        .and_then(|path| {
+            let (mut store, _, _) = read_with_pending(&path, now_ms());
+            store.sessions.remove(session.trim())
+        })
+        .map(|entry| entry.state.installers)
+        .unwrap_or_default()
+}
+
+/// Keep `one` for `session`, after the answer.
+pub fn note_installer(session: &str, one: SavedInstaller) {
+    let (Some(path), session) = (store_path(), session.trim().to_string()) else {
+        return;
+    };
+    let now = now_ms();
+    if session.is_empty() {
+        return;
+    }
+    save_after_answer(path, now, move |store| {
+        let entry = store.sessions.entry(session).or_default();
+        entry.last_seen_ms = now;
+        entry.state.note_installer(one);
+    });
+}
+
+/// The calls of `session` that may matter to what it saved
+/// ([`PersistedSession::calls`]), `None` once one was let go for room.
+pub fn calls(session: &str) -> Option<Vec<CallSpan>> {
+    let entry = store_path().and_then(|path| {
+        let (mut store, _, _) = read_with_pending(&path, now_ms());
+        store.sessions.remove(session.trim())
+    });
+    let state = entry.map(|entry| entry.state).unwrap_or_default();
+    (!state.calls_lost).then_some(state.calls)
+}
+
+/// Keep that `one` of `session` began or ended, after the answer. One the
+/// hook refused does not run, and is not kept.
+pub fn note_call(session: &str, one: CallSpan) {
+    let (Some(path), session) = (store_path(), session.trim().to_string()) else {
+        return;
+    };
+    let now = now_ms();
+    if session.is_empty() {
+        return;
+    }
+    crate::hook_net::after_answer(move || {
+        if one.ended_ms == 0 && crate::hook_net::answer() == Some(2) {
+            return;
+        }
+        save_after_answer(path, now, move |store| {
+            let entry = store.sessions.entry(session).or_default();
+            entry.last_seen_ms = now;
+            entry.state.note_call(one);
+            entry.state.settle_calls();
+        });
     });
 }
 
@@ -641,7 +759,8 @@ fn write_pending(path: &Path, body: &str) -> std::io::Result<()> {
 const CALL_WINDOW_MS: i64 = 60_000;
 
 /// Whether a kept change still says something at `now`: a call inside the
-/// window calls are counted in, or a value still tainted.
+/// window calls are counted in, a value still tainted, or a call that began
+/// or ended as lately.
 fn live_at(change: &Store, now: i64) -> bool {
     use innerwarden_agent_guard::session::TAINT_TTL_MS;
     change.sessions.values().any(|entry| {
@@ -660,6 +779,11 @@ fn live_at(change: &Store, now: i64) -> bool {
                 .tainted_destinations
                 .iter()
                 .any(|kept| now.saturating_sub(kept.seen_ms) < TAINT_TTL_MS)
+            || entry
+                .state
+                .calls
+                .iter()
+                .any(|call| now.saturating_sub(call.began_ms.max(call.ended_ms)) < TAINT_TTL_MS)
     })
 }
 
@@ -696,6 +820,15 @@ fn merge(store: &mut Store, change: Store, now: i64) {
             .tainted_destinations
             .extend(from.state.tainted_destinations);
         state.settle_destinations();
+        state.note_downloads(from.state.downloads);
+        state.note_download_sums(from.state.download_sums);
+        for one in from.state.installers {
+            state.note_installer(one);
+        }
+        state.calls_lost |= from.state.calls_lost;
+        for one in from.state.calls {
+            state.note_call(one);
+        }
         say_dropped(state.expire_taint(now));
     }
 }

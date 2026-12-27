@@ -211,9 +211,9 @@ function Rules({ report }: { report: ProtectionMoreReport }) {
       <h3 id="protection-rules-title" className={TITLE}>Rules on</h3>
       <p className={SUB}>
         {whole
-          ? `${total} rules judge what happens here. Each one is a file you can read.`
+          ? `${total} rules judge what happens here. Each line says where its rules come from.`
           : total > 0
-            ? `At least ${total} rules judge what happens here. Each one is a file you can read.`
+            ? `At least ${total} rules judge what happens here. Each line says where its rules come from.`
             : "This server listed none of its rules here."}
       </p>
       <ul className="mt-3">
@@ -294,7 +294,7 @@ function Exceptions({ report }: { report: ProtectionMoreReport }) {
   return (
     <section aria-labelledby="protection-exceptions-title" data-exceptions-state={state} className={CARD}>
       <h3 id="protection-exceptions-title" className={TITLE}>Exceptions you made</h3>
-      <p className={SUB}>What a person told InnerWarden to let through or stop flagging. Each one stays until someone removes it.</p>
+      <p className={SUB}>What a person told InnerWarden to let through or stop flagging. Each line says how to remove it.</p>
       {listed === undefined ? (
         <p className="mt-3 text-sm text-slate-700">{`This server did not list its exceptions here. That does not mean there are none${check ? ": check them with the command below." : "."}`}</p>
       ) : state === "none" ? (

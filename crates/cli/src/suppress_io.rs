@@ -249,15 +249,29 @@ pub(crate) fn in_agent_shell() -> bool {
 
 /// Whether a change that WIDENS what the guard lets through may run here: in
 /// a terminal, or from an operator's script that says so with
-/// [`GUARD_OPERATOR_FLAG`] and runs outside an AI agent's shell.
+/// [`GUARD_OPERATOR_FLAG`], and never in an AI agent's shell
+/// ([`widen_allowed`]).
 ///
 /// An AI agent's shell has no terminal, and sets a marker. The guard already
 /// refuses the agent running these verbs; this holds where the guard cannot
 /// see the call (a renamed copy of the binary, a script the agent wrote). A
-/// same-user agent can still allocate a terminal or unset its markers, so
-/// this raises the cost, it does not close the route.
+/// same-user agent can still unset its markers, so this raises the cost, it
+/// does not close the route.
 pub(crate) fn may_widen(operator_flag: bool) -> bool {
-    std::io::IsTerminal::is_terminal(&std::io::stdin()) || (operator_flag && !in_agent_shell())
+    widen_allowed(
+        std::io::IsTerminal::is_terminal(&std::io::stdin()),
+        operator_flag,
+        in_agent_shell(),
+    )
+}
+
+/// PURE. [`may_widen`]'s decision: never where an agent's marker is set,
+/// with a terminal or without; else at a `terminal`, or for an operator's
+/// script that says so (`operator_flag`). A terminal used to be enough on
+/// its own, and an agent gets one by asking (`script -qc 'innerwarden allow
+/// "git *"' /dev/null`, a pty its own exec tool opens).
+pub(crate) fn widen_allowed(terminal: bool, operator_flag: bool, agent_shell: bool) -> bool {
+    !agent_shell && (terminal || operator_flag)
 }
 
 /// The refusal of a change that LOWERS the guard that screens an agent
@@ -351,6 +365,14 @@ pub fn cmd_allow(rest: &[String]) -> std::process::ExitCode {
                 return std::process::ExitCode::SUCCESS;
             }
             cfg.allow.push(pat.clone());
+            if pat.contains('*') {
+                // Said where the pattern is made: until 1.6.21 a `*` ran to
+                // the end of the line (`crate::suppress::allow_matches`).
+                println!(
+                    "innerwarden allow - a * covers the command it is written in, never what \
+                     comes after ;, &&, || or | on the same line"
+                );
+            }
             persist_or_fail(&cfg, &format!("commands matching \"{pat}\" now allowed"))
         }
     }
@@ -528,5 +550,29 @@ mod tests {
     #[test]
     fn counts_travel_with_the_event_so_a_reader_sees_the_resulting_posture() {
         assert_eq!(counts(&cfg(&["a", "b"], &["ATR-1"], &[])), (2, 1, 0));
+    }
+
+    /// A terminal widened the guard even in an agent's shell, and an agent
+    /// gets one by asking. Never where an agent's marker is set; else a
+    /// terminal or an operator's flag.
+    ///
+    /// FAILS ON REVERT: `terminal || (operator_flag && !agent_shell)`.
+    #[test]
+    fn nothing_widens_the_guard_in_an_agents_shell_terminal_or_not() {
+        for (terminal, operator, agent, allowed) in [
+            (true, false, true, false),
+            (true, true, true, false),
+            (false, true, true, false),
+            (false, false, true, false),
+            (true, false, false, true),
+            (false, true, false, true),
+            (false, false, false, false),
+        ] {
+            assert_eq!(
+                super::widen_allowed(terminal, operator, agent),
+                allowed,
+                "terminal {terminal} operator {operator} agent {agent}"
+            );
+        }
     }
 }

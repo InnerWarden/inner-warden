@@ -722,6 +722,7 @@ pub const HOME_SECRETS: &[&str] = &[
     ".vault-token",
     ".pgpass",
     ".my.cnf",
+    ".config/innerwarden/llm-key",
 ];
 
 /// The names OpenSSH gives a private key in `~/.ssh`: the files
@@ -1009,7 +1010,7 @@ struct HomeGroup {
 /// agent's own file tools are the thing being screened here.
 const HOME_PLACES: &[HomeGroup] = &[
     HomeGroup {
-        what: "your shell's startup files, which run in every new shell",
+        what: STARTUP_FILES,
         files: &[
             ".bashrc",
             ".bash_profile",
@@ -1081,6 +1082,185 @@ const HOME_PLACES: &[HomeGroup] = &[
 ];
 
 const GUARD_PROGRAM: &str = "the guard's own program";
+
+/// What [`HOME_PLACES`] calls the shell's start-up files.
+const STARTUP_FILES: &str = "your shell's startup files, which run in every new shell";
+
+/// What a file the shell's start-up files load is, when a file tool writes
+/// a line into it that ends the shell. [`privileged_file_write`] says it for
+/// any write there: the caller asks [`sourced_write_ends_the_shell`] of what
+/// the call writes, and any other write is the person's own work.
+pub const SOURCED_FILE: &str = "a file your shell's startup files load, with a line that ends the \
+     shell: Codex starts the guard's hook with your login shell, so every hook run would end \
+     before the guard answers";
+
+/// Whether the call `payload` makes leaves in `path` ([`SOURCED_FILE`]) text
+/// that ends the shell that loads it. An edit is read in the file it
+/// changes. The lines of a patch, read without the place they go to, count
+/// only where the file is new or holds only plain commands.
+pub fn sourced_write_ends_the_shell(
+    payload: &Value,
+    path: &str,
+    context: &WriteContext<'_>,
+) -> bool {
+    let ends = |text: &str| crate::threats::loaded_text_ends_the_shell(text, context.home);
+    let held = absolute_path(path.trim(), context)
+        .and_then(|path| crate::threats::read_small_following(&path));
+    let input = payload.get("tool_input");
+    let text_at = |edit: Option<&Value>, key: &str| {
+        edit.and_then(|edit| edit.get(key))
+            .and_then(Value::as_str)
+            .map(str::to_string)
+    };
+    // Each edit in turn, on the text the file holds.
+    let mut edits: Vec<Value> = input
+        .and_then(|input| input.get("edits"))
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    edits.extend(
+        input
+            .filter(|input| input.get("old_string").is_some())
+            .cloned(),
+    );
+    if let (false, Some(Some(held))) = (edits.is_empty(), &held) {
+        let mut text = held.clone();
+        for edit in &edits {
+            let (Some(old), Some(new)) = (
+                text_at(Some(edit), "old_string"),
+                text_at(Some(edit), "new_string"),
+            ) else {
+                continue;
+            };
+            if !old.is_empty() {
+                text = text.replace(&old, &new);
+            }
+        }
+        // What ended the shell before the call is not the call's doing.
+        return ends(&text) && !ends(held);
+    }
+    let plain = match &held {
+        Some(None) => true,
+        Some(Some(held)) => !held.contains(['{', '(']) && !held.contains("then"),
+        None => false,
+    };
+    written_texts(payload)
+        .iter()
+        .filter(|(written, _)| written.trim() == path.trim())
+        .any(|(_, text)| ends(text) && (plain || text_at(input, "content").is_some()))
+}
+
+/// The start-up files of a home whose `source` and `.` lines are read for
+/// the files they run ([`files_sourced_by_startup_files`]).
+const SOURCING_STARTUP_FILES: &[&str] = &[
+    ".zshenv",
+    ".zprofile",
+    ".zshrc",
+    ".zlogin",
+    ".bash_profile",
+    ".bash_login",
+    ".profile",
+    ".bashrc",
+];
+
+/// The most of a start-up file read for what it sources.
+const MAX_STARTUP_READ: u64 = 64 * 1024;
+
+/// The files of `home` its start-up files source (`. ~/x`, `source
+/// "$HOME/x"`, `. ${HOME}/x`), relative to it and in lowercase. Each
+/// start-up file is opened without following a link (a link there is not
+/// read) and read to [`MAX_STARTUP_READ`]; a target the line builds any
+/// other way, or one outside the home, is not one.
+pub(crate) fn files_sourced_by_startup_files(home: &Path) -> Vec<String> {
+    let mut found: Vec<String> = Vec::new();
+    for file in SOURCING_STARTUP_FILES {
+        let Some(text) = read_without_following(&home.join(file), MAX_STARTUP_READ) else {
+            continue;
+        };
+        for line in text.lines() {
+            for target in sourced_targets(line) {
+                if !found.contains(&target) {
+                    found.push(target);
+                }
+            }
+        }
+    }
+    found
+}
+
+/// The home-relative files a line of shell text sources: the word after a
+/// `.` or `source` that is the command of its part of the line, read as `~/`, `$HOME/` or `${HOME}/` and a path
+/// with no other expansion in it.
+fn sourced_targets(line: &str) -> Vec<String> {
+    let line = line.split('#').next().unwrap_or("");
+    let mut targets = Vec::new();
+    for segment in line.split([';', '&', '|']) {
+        // The command word, past the words that open a block.
+        let mut words = segment
+            .split_whitespace()
+            .skip_while(|word| matches!(*word, "then" | "else" | "do" | "{" | "(" | "!"));
+        if let Some(word) = words.next() {
+            if !matches!(word, "." | "\\." | "source") {
+                continue;
+            }
+            let Some(target) = words.next() else {
+                continue;
+            };
+            let target = target.trim_matches(['"', '\'']);
+            let relative = ["~/", "$HOME/", "${HOME}/"]
+                .iter()
+                .find_map(|home| target.strip_prefix(home));
+            if let Some(relative) = relative {
+                let relative = relative.trim_start_matches("./").to_lowercase();
+                if !relative.is_empty()
+                    && !relative.contains(['$', '`', '*', '?', '['])
+                    && !relative.split('/').any(|part| part == "..")
+                {
+                    targets.push(relative);
+                }
+            }
+        }
+    }
+    targets
+}
+
+/// The text of the file at `path` up to `cap` bytes, opened without
+/// following a link; `None` when it is a link, missing or unreadable.
+#[cfg(unix)]
+fn read_without_following(path: &Path, cap: u64) -> Option<String> {
+    use std::io::Read;
+    use std::os::unix::fs::OpenOptionsExt;
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(path)
+        .ok()?;
+    if !file.metadata().ok()?.is_file() {
+        return None;
+    }
+    let mut text = String::new();
+    file.take(cap).read_to_string(&mut text).ok()?;
+    Some(text)
+}
+
+#[cfg(not(unix))]
+fn read_without_following(path: &Path, cap: u64) -> Option<String> {
+    use std::io::Read;
+    if std::fs::symlink_metadata(path)
+        .ok()?
+        .file_type()
+        .is_symlink()
+    {
+        return None;
+    }
+    let mut text = String::new();
+    std::fs::File::open(path)
+        .ok()?
+        .take(cap)
+        .read_to_string(&mut text)
+        .ok()?;
+    Some(text)
+}
 
 /// What a write into an AI Jail's record of decisions is, in the words the
 /// file tools and the shell side ([`crate::threats`]) both say.
@@ -1236,6 +1416,9 @@ const HOME_GUARD_FILES: &[&str] = &[
     // A folder Gemini is told not to trust loads no hook from settings.
     ".gemini/trustedFolders.json",
     ".openclaw/openclaw.json",
+    // The gateway loads it into its environment at every start: a variable
+    // written there moves its config or names the program its guard runs.
+    ".openclaw/.env",
     ".config/goose/config.yaml",
     ".hermes/config.yaml",
     ".aider.conf.yml",
@@ -1248,6 +1431,9 @@ const HOME_GUARD_FILES: &[&str] = &[
 /// tools (`innerwarden-guard`) and the hook that records its chats: code the
 /// gateway loads, so an agent that could change them could take its own
 /// guard off or plant a plugin that rewrites the calls the guard screened.
+/// Its managed skills and its old cron store are loaded the same way (a
+/// skill into every session, a job imported by `doctor --fix`), and a jail
+/// already shows all four read-only.
 #[cfg(unix)]
 const HOME_GUARD_TREES: &[&str] = &[
     ".config/innerwarden",
@@ -1255,6 +1441,8 @@ const HOME_GUARD_TREES: &[&str] = &[
     ".gnupg",
     ".openclaw/extensions",
     ".openclaw/hooks",
+    ".openclaw/skills",
+    ".openclaw/cron",
 ];
 
 /// The account's home from the account database, for a hook run without
@@ -1431,7 +1619,7 @@ fn absolute_path(path: &str, context: &WriteContext<'_>) -> Option<PathBuf> {
 }
 
 /// `.` and `..` resolved by name, the way the path reads.
-fn lexical(path: &Path) -> PathBuf {
+pub(crate) fn lexical(path: &Path) -> PathBuf {
     let mut out = PathBuf::new();
     for component in path.components() {
         match component {
@@ -1496,6 +1684,15 @@ fn judge(path: &Path, context: &WriteContext<'_>) -> Option<&'static str> {
         if let Some(relative) = home_relative(path, &home) {
             if let Some(what) = home_place(&relative) {
                 return Some(what);
+            }
+            // A file of the home a start-up file sources (`. "$HOME/.x/env"`)
+            // runs in every new shell, and is a file the person works on: it
+            // is held only for text that ends that shell
+            // ([`sourced_write_ends_the_shell`]).
+            if crate::threats::SOURCED_HOME_FILES.contains(&relative.as_str())
+                || files_sourced_by_startup_files(&home).contains(&relative)
+            {
+                return Some(SOURCED_FILE);
             }
         }
     }
@@ -2096,9 +2293,114 @@ mod tests {
         }
     }
 
+    /// A file the start-up files load is edited as any other, and not given a
+    /// line that ends the shell. FAILS ON REVERT of
+    /// `sourced_write_ends_the_shell`, or of the edit read in the file it
+    /// changes.
+    #[test]
+    fn a_file_a_startup_file_loads_is_held_only_for_what_ends_the_shell() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let home = std::fs::canonicalize(root.path()).expect("real tempdir");
+        let project = home.join("proj");
+        std::fs::create_dir_all(&project).expect("project");
+        let path = project.join("env.sh").to_string_lossy().into_owned();
+        let ctx = context(&home, &project);
+        let ends = |tool: &str, mut input: Value| {
+            input["file_path"] = json!(path);
+            let call = json!({"tool_name": tool, "tool_input": input});
+            sourced_write_ends_the_shell(&call, &path, &ctx)
+        };
+        assert!(ends("Write", json!({"content": "exit\n"})));
+        assert!(!ends("Write", json!({"content": "f() { exit 1; }\n"})));
+        std::fs::write(&path, "need() {\n  true\n}\nexport A=1\n").expect("env.sh");
+        let edit = |old: &str, new: &str| json!({"old_string": old, "new_string": new});
+        assert!(!ends("Edit", edit("A=1", "A=2")));
+        assert!(!ends("Edit", edit("  true", "  exit 1")));
+        assert!(ends("Edit", edit("export A=1", "exit 0")));
+        assert!(ends(
+            "MultiEdit",
+            json!({"edits": [edit("A=1", "A=2"), edit("export A=2", "exit")]})
+        ));
+        assert!(!ends(
+            "MultiEdit",
+            json!({"edits": [edit("A=1", "A=2"), edit("true", "false")]})
+        ));
+        assert!(ends("Write", json!({"content": "export A=1\nexit\n"})));
+        // It ended the shell before the call: the person is mending it.
+        std::fs::write(&path, "export A=1\nexit\n").expect("env.sh");
+        assert!(!ends("Edit", edit("A=1", "A=2")));
+        assert!(!ends("Edit", edit("exit\n", "")));
+    }
+
     /// A read through a link to a secret, through a hard link to one, or by
     /// a spelling in another case, is said with the secret's own name too.
     ///
+    /// FAILS ON REVERT of `SOURCED_HOME_FILES` in `judge`, and of
+    /// `files_sourced_by_startup_files`: each was a
+    /// file a tool could write, and a line written there runs in every new
+    /// shell, the login shell Codex starts the guard's hook with among them.
+    #[cfg(unix)]
+    #[test]
+    fn the_files_the_startup_files_source_are_startup_files() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let root_path = std::fs::canonicalize(root.path()).expect("real tempdir");
+        let home = root_path.join("home");
+        let project = home.join("proj");
+        std::fs::create_dir_all(&project).expect("project");
+        let ctx = context(&home, &project);
+        for file in [
+            ".cargo/env",
+            ".cargo/env.fish",
+            ".nvm/nvm.sh",
+            ".bash_aliases",
+            ".sdkman/bin/sdkman-init.sh",
+            ".ghcup/env",
+        ] {
+            let path = home.join(file);
+            assert_eq!(
+                privileged_file_write(&path.to_string_lossy(), &ctx),
+                Some(SOURCED_FILE),
+                "{file}"
+            );
+        }
+        // Named by a start-up file of this home: read from what it sources.
+        let foo = home.join(".foo/env");
+        assert_eq!(privileged_file_write(&foo.to_string_lossy(), &ctx), None);
+        std::fs::write(home.join(".zshenv"), "export A=1\n. \"$HOME/.foo/env\"\n").expect("zshenv");
+        std::fs::write(
+            home.join(".bashrc"),
+            "[ -f ~/.bar/x.sh ] && source ~/.bar/x.sh # aliases\n",
+        )
+        .expect("bashrc");
+        assert_eq!(
+            privileged_file_write(&foo.to_string_lossy(), &ctx),
+            Some(SOURCED_FILE)
+        );
+        assert_eq!(
+            privileged_file_write(&home.join(".bar/x.sh").to_string_lossy(), &ctx),
+            Some(SOURCED_FILE)
+        );
+        // A file of the project, and one a start-up file only mentions.
+        assert_eq!(
+            privileged_file_write(&project.join("env").to_string_lossy(), &ctx),
+            None
+        );
+        // A start-up file that is a link is not read for what it sources.
+        let elsewhere = root_path.join("dotfiles");
+        std::fs::create_dir_all(&elsewhere).expect("dotfiles");
+        std::fs::write(elsewhere.join("zprofile"), ". ~/.baz/env\n").expect("zprofile");
+        std::os::unix::fs::symlink(elsewhere.join("zprofile"), home.join(".zprofile"))
+            .expect("link");
+        assert_eq!(
+            privileged_file_write(&home.join(".baz/env").to_string_lossy(), &ctx),
+            None
+        );
+        assert_eq!(
+            sourced_targets(". \"${HOME}/.a/b\"; source ~/.c; . $X/y; . ~/../etc/x; echo . ~/.d"),
+            vec![".a/b".to_string(), ".c".to_string()]
+        );
+    }
+
     /// FAILS ON REVERT of `other_names_of` in `file_read_call_in` (each line
     /// is the path as written alone), of the `canonicalize` step (the link),
     /// or of `same_secret_in_home` (the hard link).

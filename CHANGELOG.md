@@ -3,6 +3,127 @@
 All notable changes to InnerWarden are documented here. This project
 follows semantic versioning.
 
+## 1.6.21 - 2026-12-28
+
+You can now pause one agent with a single command, and InnerWarden Pro's
+guardian reaches more of what your agents do.
+
+### Pause one agent, keep the rest working
+
+- `innerwarden pause <agent>` makes one agent's hook refuse every tool call it
+  receives, in every mode, monitor included. Your other agents go on working,
+  and your own prompt is never held.
+- `innerwarden resume <agent>` lets it go on, from your own terminal.
+  `innerwarden pause --list` shows who is paused.
+
+### Your mode stays yours
+
+- Installing, connecting or upgrading again keeps the mode each agent is in,
+  and says so. Only a mode you ask for changes it.
+- `innerwarden agents connect <name> --enforce` turns on one agent that is in
+  monitor.
+
+### With InnerWarden Pro's guardian on the same host
+
+- **Claude Code's MCP calls go to the guardian too.** Once the guardian is on,
+  a connected Claude Code gets the entry by itself, from its next session.
+- **The MCP proxy asks the guardian** about the calls its own rules let
+  through.
+- **The guardian's refusal counts in monitor too**, on Claude Code, Codex,
+  Gemini CLI, Hermes and OpenClaw. Monitor is about the free guard's own
+  rules; the guardian follows the mode you chose for it in Pro.
+- **With Pro 0.17.27, the question goes only to your Pro.** The hook checks
+  the key Pro published on this host before it sends anything.
+- `innerwarden agents guardian` shows, agent by agent, whether the guardian
+  reaches it, and what is missing when it does not.
+- In the default and strict modes, the hook accepts from your agents a short
+  list of Pro's commands: the ones that read, and the set-up steps in our
+  docs. The rest are yours, from your own terminal.
+
+### Set up your work
+
+- In the default mode, ask Claude Code for Rust, uv, Bun, Deno or nvm, and it
+  can install it with the `curl` line its own site gives. You see the address
+  it came from in the hook's warning. Other agents do not tell the guard all
+  they run, so that line stays refused there, as in 1.6.20.
+- Ask for several git work trees, and your agent can create them in one line,
+  with each folder written out, and go on working in them.
+- A line that writes a file from a here-document inside braces or parentheses
+  is read as the shell reads it, and no longer refused for how it is spelled.
+- Long shell scripts that a command runs are read faster.
+- A Python file of up to 256 KiB that a command runs is read whole. One over
+  64 KiB was refused as unread before.
+- Ask whether an AWS profile is set up, and your agent can look for its name
+  with `grep`, in the usual ways of writing it. The keys stay refused.
+- A Python script your agent writes on the line may say `event.key` or
+  `row.key`: an attribute is no longer taken for a private key file.
+- Python that only reads and writes files may take the path of a folder
+  `mktemp -d` just made.
+- A script may clean up after itself with `trap 'rm -rf "$T"' EXIT` when
+  `T` is the folder its own `mktemp -d` made, also when it downloads there.
+- When a download handed to a shell is refused, the refusal says the one way
+  to do it: save the script, read the whole file, run it with the same shell,
+  in three calls.
+- In Claude Code, Ollama's and K3s's official installers run with a warning, as
+  those of rustup, uv, Bun, nvm and Deno do. With a variable or an option that changes
+  what they fetch or start, with curl settings of your own, or while another
+  command of the agent still runs, they are refused as any other script.
+- The official installers run with a warning from a saved file too, as they do
+  from their one line: saved from their own address, unchanged since, and run
+  alone in the call, with no other command or edit of the agent running
+  meanwhile or left running before. nvm's and Deno's are read as any script,
+  and run with a warning on that reading.
+- With InnerWarden Pro's guardian in enforce, the guardian is told when a
+  command of your agent runs a script it saved with curl, wget or the like,
+  and judges that run. A copy with the same bytes counts as the script itself,
+  under any name.
+
+### OpenClaw
+
+- The plugins run the exact InnerWarden CLI you connected.
+- `~/.openclaw/.env`, which the gateway loads at every start, is a guarded
+  file.
+- `innerwarden agents list` names the plugin and the mode it is in.
+- InnerWarden Pro's second check has the time it has with the other agents
+  (up to 10.5 s): the plugin waits 14 s for a screening, under the 15 s
+  OpenClaw gives it, and tells the CLI so.
+- A call held because the guardian has not read the whole session yet is said
+  to be one to try again.
+- An upgrade brings the plugin with it, and asks the gateway to load it. If it
+  has not, `innerwarden openclaw status` says so.
+
+### Your login files
+
+- A line that makes `~/.profile` or another login file load a script of yours
+  is refused only when that script ends the shell. One the guard cannot read
+  yet runs, with a note.
+- A script a login file loads can be edited as any other file. A write that
+  would leave it ending the shell is refused.
+
+### MCP proxy
+
+- A private key that a tool call would send off this host is refused in the
+  default mode, whichever tool carries it.
+- Error messages from a server are read for hidden orders to the model, as
+  its answers are.
+- For Claude Code, the hook and the proxy share one record of what the
+  session's results carried in.
+
+### AI Jail
+
+- On Linux, every jail runs its programs without root capabilities, also when
+  root starts it.
+
+### Upgrade
+
+1. If this host runs InnerWarden Pro, update Pro to 0.17.27 first.
+2. Run `innerwarden upgrade`, then `innerwarden status`.
+3. For Codex, Gemini CLI and Hermes, run `innerwarden agents connect <name>`
+   once. Then restart your agents, so they read the new set-up.
+4. To turn on an agent that is in monitor, name it:
+   `innerwarden agents connect <name> --enforce`, or `innerwarden enforce`
+   for all of them.
+
 ## 1.6.20 - 2026-12-17
 
 The hook's warning about a value that came from a tool result now names

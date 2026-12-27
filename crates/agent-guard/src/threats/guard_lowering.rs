@@ -1753,7 +1753,7 @@ pub const GUARD_SERVICE_LOWERED: &str =
 pub const MONITOR_SERVICE_LOWERED: &str = "disable a host security monitor";
 
 /// The options of `systemctl` that take the next word as their value.
-const SYSTEMCTL_VALUED: &[&str] = &[
+pub(super) const SYSTEMCTL_VALUED: &[&str] = &[
     "-H",
     "--host",
     "-M",
@@ -1905,7 +1905,7 @@ fn shortcut_unit(unit: &str) -> Option<&'static str> {
 }
 
 /// The units of the guard, as its installers name them.
-const GUARD_UNITS: &[&str] = &[
+pub(super) const GUARD_UNITS: &[&str] = &[
     "innerwarden",
     "innerwarden-sensor",
     "innerwarden-agent",

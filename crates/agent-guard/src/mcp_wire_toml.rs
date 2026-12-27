@@ -33,7 +33,9 @@ use toml_edit::{value, Array, DocumentMut, Item, Table, Value};
 use crate::mcp_proxy::remote::{
     is_env_name, is_header_name, is_remote_url, HEADER_ENV_PREFIX, MAX_HEADERS,
 };
-use crate::mcp_wire::{is_guard_command, is_wrapper_name, naming, proxy_agent, wrapper_blocks};
+use crate::mcp_wire::{
+    is_guard_command, is_wrapper_name, mode_word, naming, proxy_agent, wrapper_blocks,
+};
 
 /// Effective enforcement of MCP servers wired through the local proxy.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -233,7 +235,12 @@ fn wrap_server(server: &mut Table, guard_bin: &str, monitor: bool, agent: Option
         new_args.push(word);
     }
     new_args.push("--mode");
-    new_args.push(if monitor { "advisory" } else { "guard" });
+    let there: Vec<Option<&str>> = separator
+        .map(|separator| current_args[1..separator].iter().map(Value::as_str))
+        .into_iter()
+        .flatten()
+        .collect();
+    new_args.push(mode_word(&there, monitor));
     new_args.push("--");
     new_args.push(orig_cmd);
     for a in orig_args {

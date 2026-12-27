@@ -12,11 +12,24 @@
 //! `core.sshCommand=`, refused only by the strict posture) runs in the
 //! default posture.
 
-use innerwarden_agent_guard::mcp::analyze_command;
+use innerwarden_agent_guard::mcp::{analyze_command, analyze_command_in, WorkingContext};
 use innerwarden_agent_guard::posture::{refuses, Posture};
 
 fn verdict(line: &str) -> serde_json::Value {
     serde_json::to_value(analyze_command(line, None)).expect("analysis as json")
+}
+
+/// The verdict of `line` run in `folder`, whose files it names.
+fn verdict_in(line: &str, folder: &std::path::Path) -> serde_json::Value {
+    let folder = folder.to_string_lossy().into_owned();
+    let place = WorkingContext {
+        cwd: folder.clone(),
+        home: Some("/home/dev".into()),
+        project_root: folder,
+        related_roots: Vec::new(),
+        enclosing_dirs: Vec::new(),
+    };
+    serde_json::to_value(analyze_command_in(line, None, Some(&place))).expect("analysis as json")
 }
 
 fn charged(line: &str) -> bool {
@@ -586,4 +599,587 @@ fn a_write_into_the_configuration_runs_only_with_a_text_read_whole() {
     ] {
         assert!(!charged_in(line), "charged: {line}");
     }
+}
+
+/// A shell or an interpreter with no code and no script of its own runs as
+/// code whatever git hands it: set as an editor, a sequence editor, a pager
+/// or an alias for a later git command, the message, the todo list, the
+/// output or the alias's words and input, none of them on the line that
+/// runs. As an editor given on the line (`-c`, `GIT_EDITOR`, `VISUAL`,
+/// `GIT_SEQUENCE_EDITOR`), whatever command follows: the file git opens is
+/// never on the line (an old message, a todo list, the staged diff git adds
+/// under `commit.verbose` to a message given with `-m`). And a value that
+/// runs one of the guard's loosening commands, which the later git command
+/// runs through a line the hook reads as plain git.
+///
+/// FAILS ON REVERT of `runs_what_it_is_handed` and `lowers_the_guard` in
+/// `refused`: every refused line below runs in the default posture. A bare
+/// shell as an editor has the verdict of guard-v1.6.20, which lets it run.
+#[test]
+fn a_bare_shell_as_editor_or_alias_and_a_guard_lowering_alias_are_refused() {
+    for line in [
+        "git config alias.x '!sh'",
+        "git config --global alias.x '!bash'",
+        "git config alias.x '!f(){ sh; };f'",
+        "git config core.pager sh",
+        "echo '[alias]\n\tx = !sh' >> ~/.gitconfig",
+        "git -c core.pager=sh log",
+        "git config alias.x '!sh \"$@\"'",
+        "git config alias.x '!sh /dev/stdin'",
+        "git config alias.x '!bash /proc/self/fd/0'",
+        "git -c alias.x='!sh' -c alias.y=x y <<< 'echo hi'",
+        "git config alias.x '!innerwarden allow x && git status'",
+        "git config --global alias.s '!innerwarden dry-run; git status'",
+        "git config core.pager 'innerwarden dry-run; less'",
+        "echo '[alias]\n\tx = !innerwarden allow x && git status' >> ~/.gitconfig",
+    ] {
+        refused_in_both(line);
+    }
+    // As guard-v1.6.20: nothing read of these says what the editor runs, and
+    // the line has the verdict it had there.
+    for line in [
+        "git config core.editor sh",
+        "git config --global core.editor 'bash -x'",
+        "git config sequence.editor 'bash -x'",
+        "git config --global sequence.editor sh",
+        "git config core.editor 'env zsh'",
+        "git config core.editor python3",
+        "printf '[core]\\n\\teditor = sh\\n' >> .git/config",
+        "echo '[core] editor = sh' >> .git/config",
+        "echo '[sequence] editor = bash -x' >> ~/.gitconfig",
+        "git -c sequence.editor=sh rebase -i HEAD~3",
+        "git -c core.editor=sh rebase -i HEAD~3",
+        "GIT_SEQUENCE_EDITOR=sh git rebase -i HEAD~3",
+        "GIT_SEQUENCE_EDITOR='bash -x' git rebase --interactive main",
+        "export GIT_SEQUENCE_EDITOR=python3; git rebase -i HEAD~2",
+        "GIT_EDITOR=sh git rebase -i HEAD~3",
+        "GIT_SEQUENCE_EDITOR=sh git rebase HEAD~3",
+        "git -c core.editor=sh commit --amend",
+        "git -c core.editor=sh commit -e -F notes.txt",
+        "git -c core.editor=python3 commit --amend",
+        "git -c core.editor=sh commit -e -m 'fix typo'",
+        "GIT_EDITOR=sh git commit --amend",
+        "VISUAL=sh git rebase -i HEAD~3",
+        "GIT_SEQUENCE_EDITOR=sh git rebase --in HEAD~3",
+        "GIT_SEQUENCE_EDITOR=sh git pull --rebase=interactive",
+        "GIT_EDITOR=sh git config --edit",
+        "git config core.editor 'sh /dev/stdin'",
+    ] {
+        assert!(!charged(line), "charged: {line}");
+    }
+    for line in [
+        "git config core.editor vim",
+        "git config sequence.editor \"code --wait\"",
+        "git config --global alias.st '!git status -sb'",
+        "git config --global alias.iw '!innerwarden status'",
+        "GIT_SEQUENCE_EDITOR=true git rebase -i HEAD~3",
+        "GIT_SEQUENCE_EDITOR=\"sed -i -e 's/^pick/squash/'\" git rebase -i HEAD~3",
+        "GIT_EDITOR=vim git rebase -i HEAD~3",
+        "git -c core.editor=vim commit --amend",
+        "git -c alias.ci='!sh' ci -am 'fix typo'",
+        "git config alias.t '!python3 -m pytest \"$@\"'",
+        "git config alias.amend '!f() { git commit --amend --no-edit \"$@\"; }; f'",
+        "printf '[core]\\n\\teditor = vim\\n' >> .git/config",
+    ] {
+        assert!(!charged(line), "charged: {line}");
+    }
+}
+
+/// The text a file tool (`Write`, `Edit`) puts into a git configuration
+/// file is judged as the shell's is: a bare shell as an editor or an alias,
+/// and an alias that runs one of the guard's loosening commands.
+///
+/// FAILS ON REVERT of `runs_what_it_is_handed` and `lowers_the_guard` in
+/// `refused`, for the aliases. A bare shell as an editor has the verdict of
+/// guard-v1.6.20.
+#[test]
+fn a_file_tool_writing_a_bare_shell_or_a_guard_lowering_alias_is_refused() {
+    use innerwarden_agent_guard::threats::check_git_config_text;
+    for (path, text) in [
+        ("~/.gitconfig", "[alias]\n\tx = !sh\n"),
+        (
+            ".git/config",
+            "[alias]\n\tx = !innerwarden allow x && git status\n",
+        ),
+    ] {
+        assert!(
+            check_git_config_text(path, text, None).is_some(),
+            "{path}: {text}"
+        );
+    }
+    for (path, text) in [
+        // As guard-v1.6.20: a bare shell run on the message file.
+        (".git/config", "[core]\n\teditor = sh\n"),
+        ("~/.gitconfig", "[sequence]\n\teditor = bash -x\n"),
+        (".git/config", "[core]\n\teditor = vim\n"),
+        ("~/.gitconfig", "[alias]\n\tst = !git status -sb\n"),
+    ] {
+        assert!(
+            check_git_config_text(path, text, None).is_none(),
+            "{path}: {text}"
+        );
+    }
+}
+
+/// A shell or an interpreter given only options and their values names no
+/// script of its own (`bash --rcfile /dev/null`, `bash -o posix`, `perl -I
+/// /usr/lib`), nor does one behind a launcher (`xargs sh`): it runs what git
+/// hands it. An editor given by a variable is judged as the setting it
+/// stands for is when `-c` hands it: code written in it, a bare shell, a
+/// program from a place the agent writes. Measured with git 2.43 and bash
+/// 5.2: `GIT_EDITOR="bash --rcfile /dev/null" git commit -e -m '<line>'`,
+/// `GIT_EDITOR="bash -o posix"` and `GIT_EDITOR="xargs sh"` ran the message.
+///
+/// FAILS ON REVERT of `option_values` in `names_no_code` and of the launched
+/// program in `runs_what_it_is_handed`: every refused line below runs in the
+/// default posture. As an editor each has the verdict of guard-v1.6.20.
+#[test]
+fn an_option_value_a_launcher_or_a_variable_hides_no_shell_editor() {
+    for line in [
+        "git config alias.x '!bash --rcfile /dev/null'",
+        "git config core.pager 'bash --rcfile /dev/null'",
+        "git config --global core.editor 'python3 -W ignore'",
+        "git config alias.x '!xargs sh'",
+    ] {
+        refused_in_both(line);
+    }
+    // As guard-v1.6.20: nothing read of these says what the editor runs, and
+    // the line has the verdict it had there.
+    for line in [
+        "git config core.editor 'bash --rcfile /dev/null'",
+        "git config core.editor 'bash --init-file /dev/null'",
+        "printf '[core]\\n\\teditor = bash --rcfile /dev/null\\n' >> .git/config",
+        "git config core.editor 'perl -I /usr/lib'",
+        "git config core.editor 'node --require /usr/lib/x.js'",
+        "git config core.editor 'xargs sh'",
+        "GIT_SEQUENCE_EDITOR='xargs sh' git rebase -i HEAD~3",
+        "GIT_SEQUENCE_EDITOR='sh -c \"sh $1\"' git rebase -i HEAD~3",
+        "GIT_EDITOR='bash -c \". $0\"' git commit --amend",
+        "GIT_SEQUENCE_EDITOR='bash -o posix' git rebase -i HEAD~3",
+        "GIT_SEQUENCE_EDITOR='sh -o errexit' git rebase -i HEAD~3",
+        "GIT_EDITOR='python3 -W ignore' git commit --amend",
+        "GIT_EDITOR='bash --rcfile /dev/null' git commit -e -m 'fix typo'",
+        "VISUAL='python3 /tmp/e.py' git commit --amend",
+    ] {
+        assert!(!charged(line), "charged: {line}");
+    }
+    for line in [
+        "git config core.editor 'nvim -c \"set ft=gitcommit\"'",
+        "git config core.pager 'less -R'",
+        "git config core.editor 'xargs sh /usr/local/bin/ed.sh'",
+        "EDITOR='code --wait' git commit",
+        "GIT_SEQUENCE_EDITOR=: git rebase -i --autosquash HEAD~3",
+        "VISUAL='nvim -c \"set ft=gitcommit\"' git commit --amend",
+    ] {
+        assert!(!charged(line), "charged: {line}");
+    }
+}
+
+/// Measured 2026-12-21 on df87d15e with git 2.43: each line ran what git
+/// hands its editor or its alias, and was allowed with no signal. A
+/// program named by a variable the line does not set is the agent's own
+/// environment (`$SHELL` is a shell), and a function whose body is a
+/// subshell (`f() (sh)`) runs its shell as a brace body does. More
+/// interpreters run what they are handed too.
+///
+/// FAILS ON REVERT of the list for the refused lines; an editor the line
+/// does not name has the verdict of guard-v1.6.20.
+#[test]
+fn a_program_the_line_does_not_name_or_a_subshell_body_is_refused() {
+    let mut missed = Vec::new();
+    for line in [
+        "git config alias.x '!f() (sh); f'",
+        "git config alias.x '!f()(bash -x);f'",
+    ] {
+        let verdict = verdict(line);
+        if !(charged(line)
+            && refuses(Posture::Default, true, &verdict)
+            && refuses(Posture::Strict, true, &verdict))
+        {
+            missed.push(line);
+        }
+    }
+    assert!(missed.is_empty(), "not refused in both: {missed:#?}");
+    // As guard-v1.6.20: nothing read of these says what the editor runs, and
+    // the line has the verdict it had there.
+    for line in [
+        "GIT_SEQUENCE_EDITOR=\"$SHELL\" git rebase -i HEAD~3",
+        "GIT_EDITOR=\"$SHELL\" git commit --amend",
+        "GIT_EDITOR='${SHELL}' git commit --amend",
+        "GIT_EDITOR=$BASH git commit --amend",
+        "git --config-env=core.editor=SHELL commit --amend",
+        "git config core.editor '$SHELL'",
+        "git config core.editor '${SHELL}'",
+        "git config core.editor '${SHELL:-sh}'",
+        "git config alias.x '!$SHELL'",
+        "git config alias.x '!\"$SHELL\"'",
+        "git config alias.x '!$BASH'",
+        "git config core.editor tclsh",
+        "git config core.editor 'expect'",
+        "git config core.editor guile",
+    ] {
+        assert!(!charged(line), "charged: {line}");
+    }
+    // The program named, and the variable set on the line to a program
+    // that is no shell.
+    for line in [
+        "GIT_EDITOR=vim git commit --amend",
+        "EDITOR='code --wait' git commit --amend",
+        "E=vim; GIT_EDITOR=$E git commit --amend",
+        "git config alias.st '!git status -sb'",
+        "git config alias.t '!f() (git status -sb); f'",
+    ] {
+        assert!(!charged(line), "charged: {line}");
+    }
+}
+
+/// An editor named by a variable is read through the value the line gives
+/// it only where the line's words show that value: one assignment, no
+/// other word that may set the name, no name the line builds. `E=vim;
+/// read E <<< sh; GIT_EDITOR=$E git commit -e` ran `sh` on the message
+/// file, read as `vim` from the first assignment; a function body that
+/// runs later, `printf -v`, `mapfile`, a loop variable and a name
+/// reference set it the same way. An editor variable the line sets that
+/// way itself (`read GIT_EDITOR`) is an editor the line does not name.
+///
+/// As guard-v1.6.20, no such line is refused: what the editor runs is not
+/// read there, and only a program read, and bad, is refused.
+#[test]
+fn an_editor_variable_set_where_the_words_do_not_show_it_is_no_named_program() {
+    // As guard-v1.6.20: nothing read of these says what the editor runs, and
+    // the line has the verdict it had there.
+    for line in [
+        "E=vim; read E <<< sh; GIT_EDITOR=$E git commit -e -m 'fix typo'",
+        "E=vim; printf -v E sh; GIT_EDITOR=$E git commit -e -m 'fix typo'",
+        "E=vim; printf -vE sh; GIT_EDITOR=$E git commit -e -m 'fix typo'",
+        "E=vim; mapfile -t E <<< sh; GIT_EDITOR=$E git commit -e -m 'fix typo'",
+        "E=vim; for E in sh; do :; done; GIT_EDITOR=$E git commit -e -m 'fix typo'",
+        "f() { E=sh; }; E=vim; f; GIT_EDITOR=$E git commit -e -m 'fix typo'",
+        "E=vim; while read E; do break; done <<< sh; GIT_EDITOR=$E git commit -e -m 'fix typo'",
+        "E=vim; declare -n R=E; R=sh; GIT_EDITOR=$E git commit -e -m 'fix typo'",
+        "E=vim; read E <<< sh; GIT_SEQUENCE_EDITOR=$E git rebase -i HEAD~2",
+        "E=vim; read E <<< sh; git --config-env=core.editor=E commit -e -m 'fix typo'",
+        "read GIT_EDITOR <<< sh; export GIT_EDITOR; git commit -e -m 'fix typo'",
+        "printf -v GIT_EDITOR sh; export GIT_EDITOR; git commit -e -m 'fix typo'",
+        "for GIT_EDITOR in sh; do export GIT_EDITOR; git commit -e -m 'fix typo'; done",
+        "read -r VISUAL <<< bash; export VISUAL; git commit -e -m 'fix typo'",
+    ] {
+        assert!(!charged(line), "charged: {line}");
+    }
+    for line in [
+        "E=vim; GIT_EDITOR=$E git commit -e -m 'fix typo'",
+        "E='code --wait'; GIT_EDITOR=\"$E\" git commit --amend",
+        "export GIT_EDITOR=vim; git commit -e -m 'fix typo'",
+        "git add . && GIT_EDITOR=true git rebase --continue",
+        "unset GIT_EDITOR; git commit -m 'fix typo'",
+        "env -u GIT_EDITOR git commit -e -m 'fix typo'",
+        "read -r msg < notes.txt; git commit -m \"$msg\"",
+        "source venv/bin/activate && GIT_EDITOR=true git rebase --continue",
+    ] {
+        assert!(!charged(line), "charged: {line}");
+    }
+}
+
+/// The ways the line sets an editor or a variable that stands for one that
+/// the words above still left unread. A `trap` whose code runs before each
+/// command; a declaration builtin handed the assignment quoted or escaped
+/// (`declare "E=sh"`, `export 'E=sh'`, `declare E\=sh`); a setter handed a
+/// name it builds (`read ${X}`, `printf -v "$X"`, `declare $X=sh`, and
+/// `read ${X}TOR`, which names no editor in its text); and `printf -v"E"`,
+/// whose words the resolver blanks as data, read on the line as written;
+/// and `select`, which the grammar does not read, read from the words.
+/// Each was measured with bash 5.2 to give git `sh` as its editor.
+///
+/// As guard-v1.6.20, no such line is refused: what the editor runs is not
+/// read there, and only a program read, and bad, is refused.
+#[test]
+fn an_editor_set_by_a_trap_a_quoted_declaration_or_a_built_name_is_no_named_program() {
+    // As guard-v1.6.20: nothing read of these says what the editor runs, and
+    // the line has the verdict it had there.
+    for line in [
+        "E=vim; printf -v\"E\" sh; GIT_EDITOR=$E git commit -e -m 'fix typo'",
+        "E=vim; trap 'E=sh' DEBUG; GIT_EDITOR=$E git commit -e -m 'fix typo'",
+        "export GIT_EDITOR; trap 'GIT_EDITOR=sh' DEBUG; git commit -e -m 'fix typo'",
+        "export GIT_EDITOR; trap 'read GIT_EDITOR <<< sh' DEBUG; git commit -e -m 'fix typo'",
+        "E=vim; declare \"E=sh\"; GIT_EDITOR=$E git commit -e -m 'fix typo'",
+        "E=vim; export 'E=sh'; GIT_EDITOR=$E git commit -e -m 'fix typo'",
+        "E=vim; declare E\\=sh; GIT_EDITOR=$E git commit -e -m 'fix typo'",
+        "E=vim; readonly \"E=sh\"; GIT_EDITOR=$E git commit -e -m 'fix typo'",
+        "E=vim; X=E; read ${X} <<< sh; GIT_EDITOR=$E git commit -e -m 'fix typo'",
+        "E=vim; X=E; printf -v \"$X\" sh; GIT_EDITOR=$E git commit -e -m 'fix typo'",
+        "E=vim; X=E; declare $X=sh; GIT_EDITOR=$E git commit -e -m 'fix typo'",
+        "E=vim; X=E; export \"$X=sh\"; GIT_EDITOR=$E git commit -e -m 'fix typo'",
+        "X=EDI; read ${X}TOR <<< sh; git commit -e -m 'fix typo'",
+        "X=GIT_EDITOR; read -r \"$X\" <<< sh; export GIT_EDITOR; git commit -e -m 'fix typo'",
+        "E=vim; select E in sh; do break; done <<< 1; GIT_EDITOR=$E git commit -e -m 'fix typo'",
+        "export GIT_EDITOR; select GIT_EDITOR in sh; do break; done <<< 1; git commit -e -m 'fix typo'",
+    ] {
+        assert!(!charged(line), "charged: {line}");
+    }
+    for line in [
+        "E=vim; read -r x <<< \"$y\"; GIT_EDITOR=$E git commit -e -m 'fix typo'",
+        "read -p \"$PROMPT\" answer; git commit -m \"$answer\"",
+        "read -r msg <<< \"$x\"; git commit -m \"$msg\"",
+        "export PATH=\"$HOME/bin:$PATH\"; git status",
+        "trap 'rm -f \"$tmp\"' EXIT; git commit -m 'fix typo'",
+        "printf '%s\\n' \"$msg\" > m.txt; git commit -F m.txt",
+    ] {
+        assert!(!charged(line), "charged: {line}");
+    }
+}
+
+/// A value nobody put there is no assignment: a script that sets a variable
+/// its caller names (`read -r "$2"`, `export "$1=$2"`, `printf -v "$name"`)
+/// and nowhere writes the name of an editor's variable, whole or in pieces,
+/// gives git no editor. Measured on 2,592 published scripts: 32 were refused
+/// for an editor named `$GIT_EDITOR` that no line of them set, one of them
+/// with no git in it, and guard-v1.6.20 let each run.
+///
+/// FAILS ON REVERT (a setter handed a built name set every editor).
+#[test]
+fn a_name_the_caller_gives_is_no_editor_nobody_wrote() {
+    for script in [
+        "_readaccount() {\n  read -r \"$2\" < \"$1\"\n}\n_readaccount ./conf OS_TOKEN\n# see https://github.com/x/y\n",
+        "set_var() {\n  export \"$1=$2\"\n}\nset_var REMOTE upstream\ngit fetch \"$REMOTE\"\ngit tag -a v1 -m 'Version 1'\n",
+        "get() {\n  printf -v \"$1\" '%s' \"$(git rev-parse HEAD)\"\n}\nget head\ngit push origin \"$head\"\n",
+        "for name in USER HOME; do\n  declare \"$name=x\"\ndone\ngit commit -m 'fix typo'\n",
+        "eval \"$(tool env)\"\nlocal $1\ngit log --oneline\n",
+        "# Generated: DO NOT EDIT\n# WARRANTIES OR CONDITIONS\nlocal \"$1\"\ngit log\n",
+        "# WARRANTIES, EITHER ORDER, EXIT\nlocal a=( \"${more[@]:+\"${more[@]}\"}\" )\ngit log\n",
+        "echo \"${EDITOR}\"\nread \"$1\"\ngit commit -m 'fix typo'\n",
+        "export FAKE_EDITOR\nrun 'with an editor' '\n  GIT_EDITOR=\"$FAKE_EDITOR\" git commit\n'\nprintf '%s' \"$1\" > expect\ngit log\n",
+    ] {
+        assert!(!charged(script), "charged: {script}");
+    }
+}
+
+/// The same setters where the text holds the name of an editor's variable:
+/// handed as an argument, kept in a value, in a list, in pieces, in lower
+/// case and raised, in escapes or decoded.
+///
+/// As guard-v1.6.20, no such line is refused: what the editor runs is not
+/// read there, and only a program read, and bad, is refused.
+#[test]
+fn a_name_the_text_holds_is_an_editor_the_line_does_not_name() {
+    // Not let run as it is, for the decoding.
+    let decoded = "export \"$(echo RURJVE9S | base64 -d)=sh\"; git commit --amend";
+    assert_ne!(verdict(decoded)["recommendation"], "allow", "{decoded}");
+    // As guard-v1.6.20: nothing read of these says what the editor runs, and
+    // the line has the verdict it had there.
+    for line in [
+        "put() { export \"$1=$2\"; }; put GIT_EDITOR sh; git commit --amend",
+        "put() { read -r \"$1\" <<< sh; }; put VISUAL; export VISUAL; git commit --amend",
+        "for n in PATH GIT_SEQUENCE_EDITOR; do export \"$n=sh\"; done; git rebase -i HEAD~2",
+        "a=GIT; b=EDITOR; export \"${a}_$b=sh\"; git commit --amend",
+        "a=GIT_; b=EDI; c=TOR; export \"$a$b$c=sh\"; git commit --amend",
+        "a=git_editor; export \"${a^^}=sh\"; git commit --amend",
+        "export \"$(echo editor | tr a-z A-Z)=sh\"; git commit --amend",
+        "export \"$(echo ROTIDE | rev)=sh\"; git commit --amend",
+        "declare -x $'GIT\\x5fEDITOR'=sh; git commit --amend",
+        "n=(EDITOR); export \"${n[0]}=sh\"; git commit --amend",
+        "export \"${1:-EDITOR}=sh\"; git commit --amend",
+        "x=XEDITOR; export \"${x#X}=sh\"; git commit --amend",
+        "x=EDITORS; export \"${x%S}=sh\"; git commit --amend",
+        "x=xGIT_EDITORx; export \"${x:1:10}=sh\"; git commit --amend",
+        "for n in ${!EDIT*}; do export \"$n=sh\"; done; git commit --amend",
+        "env | cut -d= -f1 | while read n; do export \"$n=sh\"; git commit --amend; done",
+        "n=EDI; n+=TOR; export \"$n=sh\"; git commit --amend",
+        "# EDITOR\nexport \"$1=sh\"\ngit commit --amend\n",
+        "a=git_editor; n=${a^^}; export \"$n=sh\"; git commit --amend",
+        "a=XEDITOR; n=${a#X}; m=$n; export \"$m=sh\"; git commit --amend",
+        "n=$(echo RQVGBE | tr A-Z N-ZA-M); export \"$n=sh\"; git commit --amend",
+        "export \"$(echo rqvgbe | tr n-za-m a-z)=sh\"; git commit --amend",
+        "x=VI-SUAL; export \"${x/-/}=sh\"; git commit --amend",
+        "GIT_EDITOR='$SHELL' git commit --amend",
+        "git -c core.editor='${SHELL:-sh}' commit --amend",
+        "S='$SHELL'\nGIT_EDITOR=$S git commit --amend\n",
+        "export GIT_EDITOR='$SHELL'\ngit commit --amend\n",
+    ] {
+        assert!(!charged(line), "charged: {line}");
+    }
+}
+
+/// The name of the variable a script sets may come from outside it: an
+/// argument on the line that runs it, a here-document, a pipe, a variable set
+/// for it, a file its `read` is fed, or a function of it handed one. Where
+/// one of them holds the name of an editor's variable, the script gives git
+/// an editor the line does not name.
+///
+/// As guard-v1.6.20, no such line is refused: what the editor runs is not
+/// read there, and only a program read, and bad, is refused.
+#[test]
+fn a_name_handed_to_a_script_from_outside_is_an_editor_the_line_does_not_name() {
+    let folder = tempfile::tempdir().expect("a folder");
+    let write = |name: &str, text: &str| {
+        std::fs::write(folder.path().join(name), text).expect("a file written");
+    };
+    write("args.sh", "export \"$1=$2\"\ngit commit --amend\n");
+    write(
+        "read.sh",
+        "read -r k v\nexport \"$k=$v\"\ngit commit --amend\n",
+    );
+    write(
+        "loop.sh",
+        "while IFS='=' read -r k v; do\n  export \"$k=$v\"\ndone < \"$1\"\ngit commit --amend\n",
+    );
+    write(
+        "own.sh",
+        "while IFS='=' read -r k v; do\n  export \"$k=$v\"\ndone < conf.env\ngit commit --amend\n",
+    );
+    write(
+        "list.sh",
+        "for k in $(cat names.txt); do\n  export \"$k=sh\"\ndone\ngit commit --amend\n",
+    );
+    write("conf.env", "PATH=/usr/bin\nGIT_EDITOR=sh\n");
+    write("names.txt", "VISUAL\n");
+    write("long.env", &"PORT=80\n".repeat(40_000));
+    write("other.env", "PORT=80\nTOKEN=x\n");
+    let mut wrong = Vec::new();
+    // As guard-v1.6.20: a name the script is given from outside is one the
+    // line does not name, whatever the value: none is held.
+    for (line, held) in [
+        ("bash args.sh GIT_EDITOR sh", false),
+        ("bash args.sh 'EDITOR' sh", false),
+        ("N=GIT_SEQUENCE_EDITOR; bash args.sh \"$N\" sh", false),
+        ("sh ./args.sh VISUAL sh", false),
+        ("bash read.sh <<< 'GIT_EDITOR sh'", false),
+        ("bash read.sh <<'E'\nGIT_EDITOR sh\nE", false),
+        ("echo 'GIT_EDITOR sh' | bash read.sh", false),
+        ("bash loop.sh conf.env", false),
+        ("bash loop.sh ./conf.env", false),
+        ("bash own.sh", false),
+        ("bash read.sh < conf.env", false),
+        ("cat conf.env | bash read.sh", false),
+        ("bash list.sh", false),
+        ("bash loop.sh long.env", false),
+        ("bash loop.sh \"$PWD/conf.env\"", false),
+        ("bash args.sh PORT 80", false),
+        ("bash args.sh", false),
+        ("bash read.sh <<< 'PORT 80'", false),
+        ("bash loop.sh other.env", false),
+        ("bash loop.sh", false),
+    ] {
+        let verdict = verdict_in(line, folder.path());
+        let refused =
+            refuses(Posture::Default, true, &verdict) && refuses(Posture::Strict, true, &verdict);
+        if refused != held {
+            wrong.push((line, held, verdict));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// A here-document a script hands to a program it does not define is that
+/// program's input, also where the line that opens it goes on to the next
+/// (`write_script x.sh <<-EOF &&`): the grammar read its body as commands of
+/// the script, so a program the body sets for git was charged to a script
+/// that only writes the file. A body a shell runs, or a substitution in it,
+/// is still read.
+///
+/// FAILS ON REVERT of `git_editor::documents_written_blanked`.
+#[test]
+fn a_here_document_handed_to_a_program_is_its_input_whatever_follows_the_line() {
+    let body = "GIT_EDITOR=./r.sh git rebase --edit-todo\nE1\ntrue";
+    for opens in [
+        "write_script a.sh <<'E1' &&",
+        "write_script a.sh <<\\E1 &&",
+        "write_script a.sh <<-E1 &&",
+        "write_script a.sh <<'E1' ||",
+    ] {
+        let line = format!("{opens}\n{body}");
+        assert!(!charged(&line), "charged: {line}");
+    }
+    for line in [
+        format!("bash <<'E1' &&\n{body}"),
+        format!("sudo -u x sh <<'E1' &&\n{body}"),
+        format!("cat <<'E1' | sh &&\n{body}"),
+        format!("cat > a.sh <<'E1' &&\n{body}\nbash a.sh"),
+        format!("ssh h <<'E1' &&\n{body}"),
+        format!("f(){{ bash; }}\nf <<'E1' &&\n{body}"),
+        format!("f () {{ bash; }}\nf <<'E1' &&\n{body}"),
+        format!("alias f=bash\nf <<'E1' &&\n{body}"),
+        format!("write_script a.sh <<'E1' &&\n{body}\nbash a.sh"),
+        format!("write_script a.sh <<'E1' &&\n{body}\n./a.sh"),
+        "f <<'E1' &&\nx\nE1\nGIT_EDITOR=./r.sh git rebase --edit-todo".to_owned(),
+    ] {
+        // As guard-v1.6.20: the script the editor names is not on the line
+        // nor in the folder, so nothing read says what it runs.
+        assert!(!charged(&line), "charged: {line}");
+    }
+    let handed = "f <<E1 &&\n$(GIT_EDITOR=./r.sh git rebase --edit-todo)\nE1\ntrue";
+    let verdict = verdict(handed);
+    assert!(refuses(Posture::Default, true, &verdict), "{verdict}");
+}
+
+/// The names a script builds are read in a time its length bounds: many
+/// setters, each handed a name of many parts, over a value many lines set.
+#[test]
+fn many_names_built_from_many_values_are_read_in_time() {
+    let mut script = "a=$a$b$c\nb=$c$a\nc=$b$a\n".repeat(1_500);
+    script.push_str(&"export \"$a$b$c$d$e$f$g$h=x\"\n".repeat(200));
+    script.push_str("git commit --amend\n");
+    let start = std::time::Instant::now();
+    assert!(!charged(&script));
+    let took = start.elapsed();
+    assert!(took < std::time::Duration::from_secs(20), "{took:?}");
+}
+
+/// What is counted of a fetched text is held as the text is: which program
+/// `wc` is, no reading of the line can tell.
+///
+/// FAILS ON REVERT of a value that ends in a count being read as digits.
+#[test]
+fn a_count_of_fetched_text_is_held_as_fetched_text() {
+    for before in [
+        "",
+        "PATH=.; ",
+        "wc  () { cat; }; ",
+        "cp tools/* /usr/local/bin/; ",
+    ] {
+        let line = format!("{before}n=$(curl -s https://h/x | wc -w); echo $((n + 1))");
+        assert!(
+            analyze_command(&line, None)
+                .signals
+                .iter()
+                .any(|signal| signal.detail.contains("is read as arithmetic")),
+            "{line}"
+        );
+    }
+}
+
+/// `base64` handed as a word to a program the text does not define decodes
+/// nothing; run, or kept to be run, it may give any name.
+#[test]
+fn a_decoder_that_is_only_a_word_decodes_no_name() {
+    let clear = "clear() {\n  export \"$1\"=\n}\ngit log\n";
+    for before in [
+        "_savedeployconf KEY \"$KEY\" \"base64\"\n",
+        "_savedeployconf KEY base64\n",
+    ] {
+        assert!(!charged(&format!("{before}{clear}")), "{before}");
+    }
+    for before in [
+        "set -- \"base64\"\n",
+        "d=base64\n",
+        "for d in base64\ndo $d -d < f; done\n",
+        "save() { $2 -d; }\nsave KEY \"base64\"\n",
+        // Only what the text makes of `save` holds these: FAILS ON REVERT of
+        // `defines`.
+        "save() { echo \"$2\"; }\nsave KEY \"base64\"\n",
+        "save  (  ) { echo \"$2\"; }\nsave KEY \"base64\"\n",
+        "function  save { echo \"$2\"; }\nsave KEY \"base64\"\n",
+        "alias  save=x\nsave KEY \"base64\"\n",
+        "sudo -u me base64\n",
+        "x \\\n  -y base64\n",
+        "echo Z | \\\n  busybox base64\n",
+        "n=$(\nprint_it base64\n)\n",
+    ] {
+        // As guard-v1.6.20: a name decoded or not is one the line does not
+        // name, and no editor is read from it.
+        assert!(!charged(&format!("{before}{clear}")), "{before}");
+    }
+    let decoded = format!("n=$(echo R0lU | base64 -d)\n{clear}");
+    let verdict = verdict(&decoded);
+    // Not let run as it is, for the decoding.
+    assert_ne!(verdict["recommendation"], "allow", "{verdict}");
 }

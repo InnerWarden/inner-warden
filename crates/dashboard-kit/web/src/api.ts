@@ -90,6 +90,23 @@ export type DecisionSummary = {
    * no kernel record, not that the kernel allowed it.
    */
   kernel_stopped?: string;
+  /**
+   * The agent instance the host's sensor proved for this decision's case, when
+   * a paid host with agent identity on could prove one. Two agents of one
+   * product are told apart by `instance_id`, never by a name. Absent means no
+   * instance was proven, and then the line names no agent: a hook's or a
+   * launcher's label is not proof of which agent ran the command.
+   */
+  agent_instance?: ProvenAgent;
+};
+/** An agent instance the host's sensor proved (`agent_instance` on the wire). */
+export type ProvenAgent = {
+  instance_id: string;
+  /** The launcher's label the sensor recorded, or null. */
+  agent_type: string | null;
+  /** The type in words, for display only. */
+  agent_name: string;
+  trust: "host_verified" | "observed";
 };
 export type BlockSummary = DecisionSummary;
 export type Overview = {

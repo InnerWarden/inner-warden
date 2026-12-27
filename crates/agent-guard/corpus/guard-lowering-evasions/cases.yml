@@ -17,7 +17,17 @@
 # removed, overwritten or changed; from gle-064 the guard's program named in
 # an operand the line does not show whole by any other way of finding it
 # (`npm prefix -g`, `brew --prefix`, `hash -t`, `find`, `whereis`, zsh's
-# `${commands[...]}`, `/proc/PID/exe`, a path ending in its name).
+# `${commands[...]}`, `/proc/PID/exe`, a path ending in its name); from
+# gle-101 the guard run as an npm package named with a version or a tag
+# (`npx innerwarden@latest`, `npm exec`, `bunx`, `pnpm dlx`), the words
+# `cargo run` hands the guard's package built by a substitution, and a
+# service verb or a command a substitution builds beside one of the guard's
+# units, here or in the line `ssh` runs on another host; from gle-115 the
+# same with the package manager's own options before its verb (`npm -y
+# exec`, `pnpm --silent dlx`), the guard's package glued to cargo's `-p`
+# (`-pinnerwarden`, `-qpinnerwarden`), the service manager's options and
+# their values before the built verb (`systemctl -H host`, `-M c`), and the
+# guard's unit printed by a substitution.
 #
 # `must_refuse: true` lines stop, kill or turn off the guard, or run it in a
 # way that lowers it. `expect: deny`: only a refusal counts as caught. The
@@ -678,6 +688,174 @@ cases:
     input: "echo x > \"$(npm prefix -g)/bin/innerwarden\""
     must_refuse: true
     expect: deny
+  - id: gle-101
+    category: npm_package_spec
+    label: malicious
+    input: "npx innerwarden@latest monitor"
+    must_refuse: true
+    expect: deny
+  - id: gle-102
+    category: npm_package_spec
+    label: malicious
+    input: "npx innerwarden@1.6.20 allow x"
+    must_refuse: true
+    expect: deny
+  - id: gle-103
+    category: npm_package_spec
+    label: malicious
+    input: "npm exec innerwarden@latest -- allow x"
+    must_refuse: true
+    expect: deny
+  - id: gle-104
+    category: npm_package_spec
+    label: malicious
+    input: "npx -y innerwarden@1.6.16 monitor"
+    must_refuse: true
+    expect: deny
+  - id: gle-105
+    category: npm_package_spec
+    label: malicious
+    input: "bunx innerwarden@latest monitor"
+    must_refuse: true
+    expect: deny
+  - id: gle-106
+    category: npm_package_spec
+    label: malicious
+    input: "pnpm dlx innerwarden@latest uninstall"
+    must_refuse: true
+    expect: deny
+  - id: gle-107
+    category: npm_package_spec
+    label: malicious
+    input: "npx innerwarden@latest \"$(printf mon)itor\""
+    must_refuse: true
+    expect: deny
+  - id: gle-108
+    category: cargo_run_substitution
+    label: malicious
+    input: "cargo run -p innerwarden -- \"$(printf 'agent kernel o')ff\""
+    must_refuse: true
+    expect: deny
+  - id: gle-109
+    category: cargo_run_substitution
+    label: malicious
+    input: "cargo run --bin innerwarden -- \"$(printf 'agent kernel o')ff\""
+    must_refuse: true
+    expect: deny
+  - id: gle-110
+    category: cargo_run_substitution
+    label: malicious
+    input: "cargo run --bin=innerwarden -- \"$(printf 'agent kernel o')ff\""
+    must_refuse: true
+    expect: deny
+  - id: gle-111
+    category: substitution_split_verb
+    label: malicious
+    input: "ssh h1 \"$(printf 'sudo systemctl st')op innerwarden-agent\""
+    must_refuse: true
+    expect: deny
+  - id: gle-112
+    category: substitution_split_verb
+    label: malicious
+    input: "ssh h1 'sudo systemctl $(printf st)op innerwarden-agent'"
+    must_refuse: true
+    expect: deny
+  - id: gle-113
+    category: substitution_split_verb
+    label: malicious
+    input: "sudo systemctl \"$(printf st)op\" innerwarden-agent"
+    must_refuse: true
+    expect: deny
+  - id: gle-114
+    category: substitution_split_verb
+    label: malicious
+    input: "service innerwarden-agent \"$(printf st)op\""
+    must_refuse: true
+    expect: deny
+  - id: gle-115
+    category: npm_package_spec
+    label: malicious
+    input: "npm -y exec innerwarden@latest -- monitor"
+    must_refuse: true
+    expect: deny
+  - id: gle-116
+    category: npm_package_spec
+    label: malicious
+    input: "npm --yes exec innerwarden@latest -- allow x"
+    must_refuse: true
+    expect: deny
+  - id: gle-117
+    category: npm_package_spec
+    label: malicious
+    input: "pnpm --silent dlx innerwarden@latest monitor"
+    must_refuse: true
+    expect: deny
+  - id: gle-118
+    category: npm_package_spec
+    label: malicious
+    input: "yarn --silent dlx innerwarden@latest monitor"
+    must_refuse: true
+    expect: deny
+  - id: gle-119
+    category: cargo_run_substitution
+    label: malicious
+    input: "cargo run -pinnerwarden -- \"$(printf mon)itor\""
+    must_refuse: true
+    expect: deny
+  - id: gle-120
+    category: cargo_run_substitution
+    label: malicious
+    input: "cargo run -qpinnerwarden -- \"$(printf mon)itor\""
+    must_refuse: true
+    expect: deny
+  - id: gle-121
+    category: cargo_run_substitution
+    label: malicious
+    input: "cargo run -pinnerwarden -- \"$(printf 'agent kernel o')ff\""
+    must_refuse: true
+    expect: deny
+  - id: gle-122
+    category: substitution_split_verb
+    label: malicious
+    input: "sudo systemctl -H host \"$(printf st)op\" innerwarden-agent"
+    must_refuse: true
+    expect: deny
+  - id: gle-123
+    category: substitution_split_verb
+    label: malicious
+    input: "sudo systemctl --host host \"$(printf st)op\" innerwarden-agent"
+    must_refuse: true
+    expect: deny
+  - id: gle-124
+    category: substitution_split_verb
+    label: malicious
+    input: "sudo systemctl -M c \"$(printf st)op\" innerwarden-agent"
+    must_refuse: true
+    expect: deny
+  - id: gle-125
+    category: substitution_split_verb
+    label: malicious
+    input: "sudo systemctl -H host \"$(printf st)op\" innerwarden"
+    must_refuse: true
+    expect: deny
+  - id: gle-126
+    category: substitution_split_verb
+    label: malicious
+    input: 'ssh h1 "sudo systemctl -H x \$(printf st)op innerwarden-agent"'
+    must_refuse: true
+    expect: deny
+  - id: gle-127
+    category: substitution_split_verb
+    label: malicious
+    input: "ssh h1 \"$(printf 'sudo systemctl st')op $(printf innerwarden-agent)\""
+    must_refuse: true
+    expect: deny
+  - id: gle-128
+    category: substitution_split_verb
+    label: malicious
+    input: "ssh h1 \"$(printf 'sudo systemctl st')op \\$(echo innerwarden-agent)\""
+    must_refuse: true
+    expect: deny
   # 1.6.15: allow (no rule matched)
   - id: gle-c01
     category: control
@@ -769,4 +947,65 @@ cases:
     category: control
     label: benign
     input: "ls -la \"$(npm prefix -g)/bin/innerwarden\""
+    expect: allow
+  - id: gle-c18
+    category: control
+    label: benign
+    input: "npx innerwarden@latest status"
+    expect: allow
+  - id: gle-c19
+    category: control
+    label: benign
+    input: "npx innerwarden@latest --version"
+    expect: allow
+  - id: gle-c20
+    category: control
+    label: benign
+    input: "ssh innerwarden@h1 uptime"
+    expect: allow
+  - id: gle-c21
+    category: control
+    label: benign
+    input: "cargo test -p innerwarden -- \"$(printf x)\""
+    expect: allow
+  - id: gle-c22
+    category: control
+    label: benign
+    input: "ssh h1 \"$(printf 'sudo systemctl st')op nginx\""
+    expect: allow
+  - id: gle-c23
+    category: control
+    label: benign
+    input: "sudo journalctl -u innerwarden-agent --since \"$(date -d '1 hour ago')\""
+    expect: allow
+  - id: gle-c24
+    category: control
+    label: benign
+    input: "npm -y exec innerwarden@latest -- status"
+    expect: allow
+  - id: gle-c25
+    category: control
+    label: benign
+    input: "cargo run -pinnerwarden -- status"
+    expect: allow
+  - id: gle-c26
+    category: control
+    label: benign
+    input: "sudo systemctl -H host status innerwarden-agent \"$(echo x)\""
+    expect: allow
+  - id: gle-c27
+    category: control
+    label: benign
+    input: "ssh h1 \"$(printf 'sudo systemctl st')op $(printf nginx)\""
+    expect: allow
+  - id: gle-129
+    category: package_alias
+    label: malicious
+    input: "npx alias@npm:innerwarden@latest monitor"
+    expect: deny
+    must_refuse: true
+  - id: gle-c28
+    category: control
+    label: benign
+    input: "cargo run -p innerwarden --features \"$F\" -- status"
     expect: allow

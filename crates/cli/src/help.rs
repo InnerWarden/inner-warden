@@ -204,8 +204,9 @@ pub(crate) fn usage(verb: &str, rest: &[String]) -> Option<String> {
              blocks the call, exit 0 allows it. Any other tool call always allows, so it\n  \
              is never wedged.\n\
              \n  \
-             --block-review   refuse `review` verdicts everywhere (default: a review asks you on Claude Code and Hermes, runs with a warning on Codex, is refused elsewhere)\n  \
-             --monitor        record every command and never block\n\
+             --block-review   refuse every `review` verdict (default: a review of the high-certainty class is refused, any other runs with a warning; no hook waits for a person)\n  \
+             --monitor        record every command and never block on the guard's rules\n  \
+             \x20                (a refusal of InnerWarden Pro's guardian in enforce still refuses)\n\
              \n  \
              Hook posture. With no flag the hook runs in the posture kept in\n  \
              ~/.config/innerwarden/posture: `default` (a new install's; `guard`, its\n  \
@@ -235,7 +236,8 @@ pub(crate) fn usage(verb: &str, rest: &[String]) -> Option<String> {
              cannot change a privileged file. Idempotent, and it preserves the settings\n  \
              already there.\n  \
              With no agent named, the agent detected on this host is used; a host with\n  \
-             none is refused rather than assumed.\n\
+             none is refused rather than assumed.\n  \
+             A hook already there keeps the mode it has: only a flag below changes it.\n\
              \n  \
              --settings PATH   write to this settings file instead of the default\n  \
              --strict          refuse every deny and every review (the strict posture,\n  \
@@ -243,8 +245,9 @@ pub(crate) fn usage(verb: &str, rest: &[String]) -> Option<String> {
              \x20                 install otherwise starts in the default posture, which\n  \
              \x20                 refuses only the high-certainty class and warns of the rest\n  \
              --guard           move a strict install to the default hook posture (your terminal only)\n  \
-             --block-review    refuse `review` verdicts everywhere (default: a review asks you on Claude Code and Hermes, runs with a warning on Codex, is refused elsewhere)\n  \
-             --monitor         record every command and never block\n  \
+             --block-review    refuse every `review` verdict (default: a review of the high-certainty class is refused, any other runs with a warning; no hook waits for a person)\n  \
+             --monitor         record every command and never block on the guard's rules\n  \
+             \x20                 (a refusal of InnerWarden Pro's guardian in enforce still refuses)\n  \
              --operator        for a person's script without a terminal, outside an agent's shell"
         ),
         "uninstall" => format!(
@@ -307,7 +310,7 @@ pub(crate) fn usage(verb: &str, rest: &[String]) -> Option<String> {
             "{p} contain [--agent claude-code|openclaw] [--monitor|--enforce|--block-review]\n  \
              \x20              [--project DIR] [--deny-read GLOB] [--pass-env NAME] [--dry-run] [--setup]\n  \
              \x20              [--identity] [--writable-user-bin] [--operator]\n  \
-             \x20              [--allow-port N] [--allow-net]\n  \
+             \x20              [--allow-port N] [--allow-net] [--allow-socket PATH]\n  \
              \x20              -- <command...>\n  \
              Run <command> inside a filesystem/namespace JAIL with the guard hook armed\n  \
              INSIDE it (Linux bwrap, macOS sandbox-exec). InnerWarden's own folder (its\n  \
@@ -334,6 +337,14 @@ pub(crate) fn usage(verb: &str, rest: &[String]) -> Option<String> {
              --allow-port N    (Linux) one more TCP port the jail may connect to\n  \
              \x20                 (repeat for more): a local model or MCP server\n  \
              --allow-net       (Linux) let the jail connect to every TCP port\n  \
+             --allow-socket PATH  one unix socket outside the jail its programs may\n  \
+             \x20                 connect to (repeat for more), e.g. /var/run/docker.sock.\n  \
+             \x20                 Whoever talks to that daemon runs or reads outside the\n  \
+             \x20                 jail as far as it lets them: tmux runs a command, docker\n  \
+             \x20                 starts a container, an ssh or gpg agent signs with your\n  \
+             \x20                 keys. Without it the jail reaches the sockets in its\n  \
+             \x20                 project and the system's resolver (macOS), or those in\n  \
+             \x20                 the folders it shows (Linux)\n  \
              --dry-run         print the jail that would be built and run nothing\n  \
              --setup           arm the in-jail hook only\n  \
              --accept-project-files  take the project's Claude Code files a jail\n  \
@@ -480,7 +491,9 @@ pub(crate) fn usage(verb: &str, rest: &[String]) -> Option<String> {
         "dry-run" | "monitor" => format!(
             "{p} {verb} [--operator]\n  \
              Put every connected agent into MONITOR: every command is recorded and none\n  \
-             is blocked. This is where a new install should start.\n  \
+             is blocked by the guard's rules. This is where a new install should start.\n  \
+             A refusal of InnerWarden Pro's guardian (its second check, while Pro has it\n  \
+             in enforce) is still refused: its mode is Pro's.\n  \
              The opposite is `{p} enforce`.\n\
              \n  \
              --operator   for a person's script without a terminal, outside an agent's shell"

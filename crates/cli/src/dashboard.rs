@@ -485,7 +485,7 @@ fn agent_mode_steps(
     let enforce = || {
         AgentNextStep {
         label: "To refuse a deny for this agent only:",
-        command: format!("innerwarden agents connect {name}"),
+        command: format!("innerwarden agents connect {name} --enforce"),
         line: "Switches this agent to Enforce: a deny is refused before it runs. Your other agents keep their mode.",
     }
     };

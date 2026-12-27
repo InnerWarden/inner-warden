@@ -120,7 +120,64 @@ describe("the ring, the Host guards card and the panel say the host's verdict", 
     expect(html).toContain("of 1 on</span>");
     expect(html).not.toContain("host controls working");
     const without = renderToStaticMarkup(<Posture bootstrap={fullBootstrap} posture={{ ...posture, verdict: undefined }} current evaluatedAt={GENERATED} />);
-    expect(without).toContain("1 of 1 host controls working");
+    expect(without).toContain("1 of 1 host controls on");
+    expect(without).not.toContain("host controls working");
+  });
+});
+
+/**
+ * A host that sends no verdict (Community, or a paid host older than the
+ * verdict) whose assurance veto softened three proven controls: the page said
+ * "5 of 5 working" in the ring beside "5 host controls: 3 containing but not
+ * proven, 2 working" in the headline, two counts of the same five controls.
+ *
+ * FAILS ON REVERT: with the ring's fallback word back to "working" the ring
+ * reads "5 of 5 host controls working".
+ */
+describe("without a verdict the ring and the headline count the same controls", () => {
+  const proven = (id: string): ProtectionLayer => ({ ...layer(), id, label: id });
+  const working = (id: string, capabilityId: string): ProtectionLayer => ({
+    ...layer(),
+    id,
+    label: id,
+    capability_ids: [capabilityId],
+    claim_state: "not_covered",
+    disposition: "working_as_configured",
+    covered_action_classes: [],
+    convergence: {
+      ...converged(),
+      enforcing: { state: "not_applicable", evidence: [{ ...evidence }], reason_code: "visibility_capability" },
+      verified_effective: { state: "not_applicable", evidence: [{ ...evidence }], reason_code: "visibility_capability" },
+    },
+  });
+  // No matrix pinned: the veto cannot vouch for a proof, so every proven
+  // control is softened to "Containing, not proven".
+  const unpinned: DashboardBootstrap = { ...fullBootstrap, assurance_matrix: null };
+  const posture: DashboardPosture = {
+    schema_version: "innerwarden.dashboard.v1",
+    generated_at: GENERATED,
+    layers: [proven("gate-a"), proven("gate-b"), proven("gate-c"), working("watch-a", "host_visibility"), working("watch-b", "host_visibility")],
+    gaps: [],
+    summary: "3 protecting, 2 working.",
+  };
+  const html = renderToStaticMarkup(<Posture bootstrap={unpinned} posture={posture} current evaluatedAt={GENERATED} />);
+  const ring = /role="img" aria-label="(\d+) of (\d+) host controls ([a-z ]+)"/.exec(html);
+  const headline = /<h3 id="posture-verdict-title"[^>]*>([^<]*)<\/h3>/.exec(html)?.[1];
+
+  it("is the case this pins: three softened, two plainly working", () => {
+    expect(headline).toBe("5 host controls: 3 containing but not proven, 2 working. Nothing needs you.");
+    expect(ring).not.toBeNull();
+  });
+
+  it("lights the five the headline names and never calls them working", () => {
+    const [, lit, total, word] = ring ?? [];
+    expect(`${lit} of ${total} ${word}`).toBe("5 of 5 on");
+    // The headline's own parts add up to what the ring lights.
+    const parts = [...(headline ?? "").matchAll(/(\d+) (?:protecting|containing but not proven|working)/g)].map((match) => Number(match[1]));
+    expect(parts.reduce((sum, count) => sum + count, 0)).toBe(Number(lit));
+    expect(html).not.toContain("host controls working");
+    expect(html).not.toContain("of 5 working</span>");
+    expect(html).toContain("of 5 on</span>");
   });
 });
 

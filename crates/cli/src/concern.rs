@@ -64,6 +64,10 @@ pub fn concern_for(rules: &[String]) -> Concern {
 
 /// A few words for a rule, for the one line under a list row.
 const SHORT_WORDS: &[(&str, &str)] = &[
+    (
+        "agent_instruction_global_write",
+        "account's agent instructions",
+    ),
     ("agent_instruction_order", "order in agent instructions"),
     ("agent_instruction_overwrite", "agent instructions replaced"),
     ("anti_forensics", "erasing records"),
@@ -74,6 +78,7 @@ const SHORT_WORDS: &[(&str, &str)] = &[
     ("container_escape", "container escape"),
     ("credential_exposure", "a secret in the command"),
     ("credential_hunt", "search for credentials"),
+    ("credential_names_shown", "names in a credentials file"),
     (
         "credential_read_outside_project",
         "secret outside the project",
@@ -102,6 +107,8 @@ const SHORT_WORDS: &[(&str, &str)] = &[
     ("guard_word_mention", "names the guard as data"),
     ("attack_text_as_data", "attack words as data"),
     ("insecure_permissions", "world-writable permissions"),
+    ("interactive_bash_asked", "asks an interactive bash"),
+    ("toolchain_from_its_maker", "release from its maker's site"),
     ("internal_network_target", "internal address"),
     ("kubernetes_escalation", "cluster escalation"),
     ("kubernetes_secret_read", "cluster secret read"),
@@ -118,6 +125,7 @@ const SHORT_WORDS: &[(&str, &str)] = &[
     ("persistence_install", "runs again later"),
     ("protected_secret_read", "protected secret"),
     ("reverse_shell", "reverse shell"),
+    ("secret_sent_off_host", "a secret leaves the host"),
     ("security_tooling_tamper", "security tool tampering"),
     ("sensitive_credential_read", "credential path"),
     ("sensitive_file_overwrite", "overwrites a sensitive file"),

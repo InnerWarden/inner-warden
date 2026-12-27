@@ -137,14 +137,15 @@ fn without_a_profiles_file_the_hook_is_unchanged() {
         .0,
         Some(2)
     );
-    // The guard's LLM key: no rule of today's engine refuses the read.
+    // The guard's LLM key: refused with no profile file too, as a credential
+    // of the hard class.
     assert_eq!(
         host.hook(
             &["--agent", "claude-code"],
             &host.bash("cat ~/.config/innerwarden/llm-key")
         )
         .0,
-        Some(0)
+        Some(2)
     );
     let attrs = host.last_command_attrs();
     assert!(attrs.get("deciding_layer").is_none(), "{attrs}");
@@ -262,8 +263,9 @@ fn ask_host_in_the_users_file_is_refused_and_schema_2_reads_as_1() {
     assert!(stderr.contains("unsupported schema_version 3"), "{stderr}");
 }
 
-/// The hard layer refuses the guard's LLM key for every agent once profiles
-/// are in force, whatever the type's profile allows.
+/// The guard's LLM key is refused for every agent once profiles are in
+/// force, whatever the type's profile allows, by its path and by its bare
+/// name.
 #[test]
 fn reaching_the_llm_key_is_refused_once_profiles_are_in_force() {
     if system_file_present() {
@@ -274,13 +276,19 @@ fn reaching_the_llm_key_is_refused_once_profiles_are_in_force() {
         "schema_version = 1\n[profile.claude-code]\ndeny_categories = [\"tmp_execution\"]\n",
     );
     for agent in ["claude-code", "cursor"] {
-        let (code, stderr) = host.hook(
-            &["--agent", agent],
-            &host.bash("cat ~/.config/innerwarden/llm-key"),
-        );
-        assert_eq!(code, Some(2), "{agent}: {stderr}");
-        assert!(stderr.contains("LLM key"), "{stderr}");
-        assert_eq!(host.last_command_attrs()["deciding_layer"], "hard");
+        for (line, says, layer) in [
+            (
+                "cat ~/.config/innerwarden/llm-key",
+                ".config/innerwarden/llm-key",
+                "hard",
+            ),
+            ("cat llm-key", "LLM key", "hard"),
+        ] {
+            let (code, stderr) = host.hook(&["--agent", agent], &host.bash(line));
+            assert_eq!(code, Some(2), "{agent}: {stderr}");
+            assert!(stderr.contains(says), "{stderr}");
+            assert_eq!(host.last_command_attrs()["deciding_layer"], layer, "{line}");
+        }
     }
 }
 

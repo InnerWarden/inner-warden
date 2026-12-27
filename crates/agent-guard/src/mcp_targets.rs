@@ -114,7 +114,7 @@ const KEY_STORES: &[&[&str]] = &[
 
 /// The lowercase words of a tool's name, split at anything that is not a
 /// letter or a digit and at lower-to-upper case changes.
-fn name_words(name: &str) -> Vec<String> {
+pub(crate) fn name_words(name: &str) -> Vec<String> {
     let mut words: Vec<String> = Vec::new();
     let mut word = String::new();
     let mut previous_lower = false;

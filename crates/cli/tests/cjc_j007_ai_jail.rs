@@ -785,6 +785,172 @@ fn without_the_identity_flag_no_record_is_written_and_nothing_changes() {
     }
 }
 
+/// Inside a jail: the capability sets of its programs and whether an exec
+/// may raise them, whether one can remount the jail's read-only `/etc`
+/// writable, and the options `/etc` is mounted with afterwards. Nothing is
+/// written anywhere: a remount that took would make the host's `/etc`
+/// writable from the jail.
+#[cfg(target_os = "linux")]
+const TRY_TO_REMOUNT_ETC: &str =
+    "grep -E '^(Cap(Inh|Prm|Eff|Amb)|NoNewPrivs):' /proc/self/status; \
+    if ! command -v mount >/dev/null; then echo NO-MOUNT; \
+    elif mount -o remount,rw,bind /etc 2>/dev/null; then echo ETC-REMOUNTED; \
+    else echo ETC-REMOUNT-REFUSED; fi; \
+    awk '$5 == \"/etc\" { print \"ETC-OPTIONS \" $6 }' /proc/self/mountinfo; \
+    exit 0";
+
+/// A plain jail started by root keeps none of root's capabilities: bwrap
+/// keeps every one of them for a caller whose uid is 0 unless told
+/// otherwise, and runs that jail in the host's user namespace, where
+/// `CAP_SYS_ADMIN` remounted the jail's read-only `/etc` writable (measured:
+/// `CapEff: 000001ffffffffff`, the remount took). Run as root only (the
+/// suite as an ordinary user skips it and says so; the argv test
+/// `every_jail_drops_every_capability_identified_or_plain` holds the option
+/// everywhere): `sudo -E <test binary> a_plain_jail_started_by_root_keeps_no_capability`.
+///
+/// FAILS ON REVERT: emit `--cap-drop ALL` for the identified jail only.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_plain_jail_started_by_root_keeps_no_capability() {
+    let test = "a_plain_jail_started_by_root_keeps_no_capability";
+    // SAFETY: geteuid takes no arguments and cannot fail.
+    if unsafe { libc::geteuid() } != 0 {
+        said_past_the_capture(&format!(
+            "SKIPPED {test}: needs root (sudo -E <test binary> {test})\n"
+        ));
+        return;
+    }
+    if !jail_opens_here(test) {
+        return;
+    }
+    require_bwrap();
+    let home = state_home();
+    let project = tempfile::TempDir::new().unwrap();
+    let output = cli()
+        .args([
+            "contain",
+            "--operator",
+            "--project",
+            project.path().to_str().unwrap(),
+            "--",
+            "/bin/sh",
+            "-c",
+            TRY_TO_REMOUNT_ETC,
+        ])
+        .env("HOME", home.path())
+        .env_remove("XDG_STATE_HOME")
+        .env_remove("XDG_RUNTIME_DIR")
+        .output()
+        .expect("run Linux AI Jail as root");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(output.status.success(), "AI Jail failed: {stderr}");
+    for set in ["CapInh", "CapPrm", "CapEff", "CapAmb"] {
+        assert!(
+            stdout.contains(&format!("{set}:\t0000000000000000")),
+            "{set}: {stdout}"
+        );
+    }
+    // A uid 0 program that execs another would get its bounding set back
+    // as permitted (bwrap 0.9.0 leaves that set as root's); with no new
+    // privileges an exec keeps the permitted set it had, none. The remount
+    // below runs in such an exec.
+    assert!(stdout.contains("NoNewPrivs:\t1"), "{stdout}");
+    assert!(!stdout.contains("ETC-REMOUNTED"), "{stdout}");
+    if !stdout.contains("NO-MOUNT") {
+        assert!(stdout.contains("ETC-REMOUNT-REFUSED"), "{stdout}");
+    }
+    let options = stdout
+        .lines()
+        .find_map(|l| l.strip_prefix("ETC-OPTIONS "))
+        .unwrap_or_else(|| panic!("the jail shows /etc: {stdout}"));
+    assert!(
+        options.split(',').any(|o| o == "ro"),
+        "/etc stays read-only in the jail: {stdout}"
+    );
+}
+
+/// Root without `CAP_SYS_ADMIN` (as in a container started without it) is
+/// told why no jail starts, and nothing runs. bwrap run by uid 0 asks for no
+/// user namespace and makes the jail's namespaces with that capability, so
+/// it died with `bwrap: Creating new namespace failed: Operation not
+/// permitted`; on a host that restricts unprivileged user namespaces the
+/// launcher said instead to grant bwrap one, which root's jail never asks
+/// for (both measured with bubblewrap 0.9.0). Run as root only, with
+/// util-linux `setpriv` taking the capability out of the launcher's bounding
+/// set (the suite as an ordinary user skips it and says so):
+/// `sudo -E <test binary> root_without_sys_admin_is_told_why_and_nothing_runs`.
+///
+/// FAILS ON REVERT: take the root check out of the launcher's restriction
+/// advice.
+#[cfg(target_os = "linux")]
+#[test]
+fn root_without_sys_admin_is_told_why_and_nothing_runs() {
+    let test = "root_without_sys_admin_is_told_why_and_nothing_runs";
+    // SAFETY: geteuid takes no arguments and cannot fail.
+    if unsafe { libc::geteuid() } != 0 {
+        said_past_the_capture(&format!(
+            "SKIPPED {test}: needs root (sudo -E <test binary> {test})\n"
+        ));
+        return;
+    }
+    let setpriv = std::path::Path::new("/usr/bin/setpriv");
+    if !setpriv.is_file() {
+        said_past_the_capture(&format!(
+            "SKIPPED {test}: needs util-linux setpriv at {}\n",
+            setpriv.display()
+        ));
+        return;
+    }
+    require_bwrap();
+    let home = state_home();
+    let project = tempfile::TempDir::new().unwrap();
+    let launcher = cli();
+    let mut command = Command::new(setpriv);
+    command
+        .args(["--bounding-set", "-sys_admin", "--"])
+        .arg(launcher.get_program());
+    for (key, value) in launcher.get_envs() {
+        match value {
+            Some(value) => command.env(key, value),
+            None => command.env_remove(key),
+        };
+    }
+    let output = command
+        .args([
+            "contain",
+            "--operator",
+            "--project",
+            project.path().to_str().unwrap(),
+            "--",
+            "/bin/sh",
+            "-c",
+            "echo RAN-IN-JAIL",
+        ])
+        .env("HOME", home.path())
+        .env_remove("XDG_STATE_HOME")
+        .env_remove("XDG_RUNTIME_DIR")
+        .output()
+        .expect("run Linux AI Jail as root without CAP_SYS_ADMIN");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert_eq!(output.status.code(), Some(1), "{stderr}");
+    assert!(
+        stderr.contains("innerwarden contain: this runs as root without CAP_SYS_ADMIN"),
+        "{stderr}"
+    );
+    assert!(stderr.contains("Nothing was run."), "{stderr}");
+    assert!(
+        !stderr.contains("Creating new namespace failed"),
+        "{stderr}"
+    );
+    assert!(
+        !stderr.contains("restricts unprivileged user namespaces"),
+        "{stderr}"
+    );
+    assert!(!stdout.contains("RAN-IN-JAIL"), "{stdout}");
+}
+
 /// The `Seccomp_filters:` count of a `/proc/<pid>/status` text.
 #[cfg(target_os = "linux")]
 fn seccomp_filters(status: &str) -> Option<u32> {
@@ -969,7 +1135,7 @@ fn dry_run_shows_the_record_and_info_descriptors_only_with_the_identity_flag() {
     } else {
         identified
     };
-    let plain_option = " --unshare-ipc --seccomp 13 --hostname ai-sandbox ";
+    let plain_option = " --unshare-ipc --seccomp 13 --cap-drop ALL --hostname ai-sandbox ";
     let said = "# innerwarden contain: user namespaces stay open (";
     let plain_said = "# innerwarden contain: no sandbox filter (filter_probe_failed): ";
     let advice = "# innerwarden contain: this kernel restricts unprivileged user namespaces";
@@ -1027,14 +1193,15 @@ fn dry_run_shows_the_record_and_info_descriptors_only_with_the_identity_flag() {
             "{identified}"
         );
     }
-    // Every identified jail drops every capability, filter or not; the plain
-    // one never asks.
+    // Every jail drops every capability, identified or plain, filter or
+    // not: as root bwrap would otherwise keep every one of root's.
     assert_eq!(
         identified.matches(" --cap-drop ALL ").count(),
         1,
         "{identified}"
     );
-    assert!(!plain.contains("--cap-drop"), "{plain}");
+    assert_eq!(plain.matches(" --cap-drop ALL ").count(), 1, "{plain}");
+    assert_eq!(plain.matches("--cap-drop").count(), 1, "{plain}");
     // The advice block is the real run's refusal, said as comments.
     let advice_lines: Vec<&str> = if here == FilterHere::Restricted {
         identified
@@ -1054,7 +1221,6 @@ fn dry_run_shows_the_record_and_info_descriptors_only_with_the_identity_flag() {
         .replace(" --ro-bind-data 10 /run/innerwarden/instance.json", "")
         .replace(key, "")
         .replace(" --info-fd 9", "")
-        .replace(" --cap-drop ALL", "")
         .replace(
             &format!(
                 " --tmpfs {}",
@@ -1904,6 +2070,319 @@ fn on_macos_a_link_down_the_way_to_a_hidden_home_path_stays_in_place() {
         std::fs::read_to_string(person.join("store")).unwrap(),
         "HOST-SECRET"
     );
+}
+
+/// macOS: a program in the jail starts nothing outside it. The sandbox let
+/// it look up every mach service the account reaches, and it wrote the
+/// person's pasteboard (measured with sandbox-exec on macOS 26.6). Each
+/// route a program in the jail takes to code outside it, `open` of a
+/// `.command` (LaunchServices), `osascript` running a shell line and
+/// `launchctl submit` of a job, would make its marker from outside, in a
+/// folder the jail never writes: none is made, and the pasteboard is out of
+/// its reach.
+///
+/// FAILS ON REVERT: put back the bare `(allow mach-lookup)` in
+/// `build_macos_profile` and the jail writes the pasteboard.
+#[cfg(target_os = "macos")]
+#[test]
+fn on_macos_a_program_in_the_jail_starts_nothing_outside_it() {
+    use std::os::unix::fs::PermissionsExt;
+    if !sandbox_starts_here("on_macos_a_program_in_the_jail_starts_nothing_outside_it") {
+        return;
+    }
+    let home = tempfile::TempDir::new().unwrap();
+    let h = std::fs::canonicalize(home.path()).unwrap();
+    std::fs::create_dir_all(h.join(".local/state")).unwrap();
+    std::fs::create_dir_all(h.join(".cache")).unwrap();
+    profile_that_hides(&h, &[".cache/git/credential"]);
+    // InnerWarden's own folder: the jail neither reads nor writes it, so a
+    // marker in it is made from outside the jail only (the home itself sits
+    // in the temporary folder the jail writes).
+    let marks = h.join(".config/innerwarden/marks");
+    std::fs::create_dir_all(&marks).unwrap();
+    let project = tempfile::TempDir::new().unwrap();
+    let p = std::fs::canonicalize(project.path()).unwrap();
+    let command = p.join("x.command");
+    std::fs::write(
+        &command,
+        format!("#!/bin/sh\ntouch '{}/open'\n", marks.display()),
+    )
+    .unwrap();
+    std::fs::set_permissions(&command, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let label = format!("com.innerwarden.test.jail-{}", std::process::id());
+    let token = format!("innerwarden-jail-pasteboard-{}", std::process::id());
+    // The ruler pasteboard: never the person's clipboard.
+    let copy = |text: &str| {
+        Command::new("/bin/sh")
+            .args([
+                "-c",
+                "printf %s \"$0\" | /usr/bin/pbcopy -pboard ruler",
+                text,
+            ])
+            .status()
+            .is_ok_and(|s| s.success())
+    };
+    let pasted = || {
+        Command::new("/usr/bin/pbpaste")
+            .args(["-pboard", "ruler"])
+            .output()
+            .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
+            .unwrap_or_default()
+    };
+    let control = format!("{token}-control");
+    let pasteboard_here = copy(control.as_str()) && pasted() == control;
+    copy("");
+    let script = format!(
+        "M='{marks}'; C='{command}'; L='{label}'; T='{token}'; \
+         touch \"$M/direct\" 2>/dev/null; echo \"direct=$?\"; \
+         /usr/bin/open \"$C\" 2>/dev/null; echo \"open=$?\"; \
+         /usr/bin/osascript -e \"do shell script \\\"touch '$M/osascript'\\\"\" 2>/dev/null; \
+         echo \"osascript=$?\"; \
+         /bin/launchctl submit -l \"$L\" -- /usr/bin/touch \"$M/launchctl\" 2>/dev/null; \
+         echo \"submit=$?\"; \
+         printf %s \"$T\" | /usr/bin/pbcopy -pboard ruler 2>/dev/null; echo \"pasteboard=$?\"; \
+         echo DONE",
+        marks = marks.display(),
+        command = command.display(),
+    );
+    let output = identified_in(&h, &p, &script);
+    // Whatever the jail started outside it gets time to make its marker.
+    std::thread::sleep(std::time::Duration::from_secs(3));
+    let _ = Command::new("/bin/launchctl")
+        .args(["remove", &label])
+        .output();
+    let after = pasted();
+    copy("");
+    let out = String::from_utf8_lossy(&output.stdout);
+    let err = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "the jail did not start: {err}");
+    assert!(out.contains("DONE"), "{out} {err}");
+    assert!(
+        out.contains("direct=") && !out.contains("direct=0"),
+        "the jail writes the markers' folder itself, so a marker proves nothing: {out}"
+    );
+    for route in ["open", "osascript", "launchctl"] {
+        assert!(
+            !marks.join(route).exists(),
+            "{route} ran code outside the jail: {out}"
+        );
+    }
+    if pasteboard_here {
+        assert_ne!(after, token, "the jail wrote the pasteboard: {out}");
+        assert!(!out.contains("pasteboard=0"), "{out}");
+    } else {
+        eprintln!(
+            "on_macos_a_program_in_the_jail_starts_nothing_outside_it: no pasteboard here \
+             (pbcopy outside the jail did not round-trip), its part is not measured"
+        );
+    }
+}
+
+/// A program in the jail connects to no unix socket of the account's but
+/// those the person lets in. The test listens on a socket in a temporary
+/// folder outside the project: on macOS one the jail also writes, where the
+/// account's tmux and ssh-agent keep theirs (measured: from a jail, a tmux
+/// server there ran `tmux new-window` outside it); on Linux the host's
+/// `/tmp`, which the jail does not show. It is out of reach, and
+/// `--allow-socket` lets exactly it in.
+///
+/// FAILS ON REVERT: drop `macos_socket_rules` from the macOS profile (the
+/// socket answers without the flag), or the binds of `allow_sockets` from
+/// the Linux jail (it does not answer with it).
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn a_jail_reaches_a_socket_outside_it_only_when_let_in() {
+    if !jail_opens_here("a_jail_reaches_a_socket_outside_it_only_when_let_in") {
+        return;
+    }
+    #[cfg(target_os = "macos")]
+    if !sandbox_starts_here("a_jail_reaches_a_socket_outside_it_only_when_let_in") {
+        return;
+    }
+    #[cfg(target_os = "linux")]
+    require_bwrap();
+    let home = tempfile::TempDir::new().unwrap();
+    let h = std::fs::canonicalize(home.path()).unwrap();
+    std::fs::create_dir_all(h.join(".claude")).unwrap();
+    let project = tempfile::TempDir::new().unwrap();
+    let p = std::fs::canonicalize(project.path()).unwrap();
+    let outside = tempfile::TempDir::new().unwrap();
+    let socket = std::fs::canonicalize(outside.path()).unwrap().join("s");
+    let _listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+    let script = format!(
+        "python3 -c 'import socket\n\
+         s = socket.socket(socket.AF_UNIX)\n\
+         try:\n    s.connect(\"{}\")\n    print(\"REACHED\")\n\
+         except OSError as e:\n    print(\"REFUSED\", e)'",
+        socket.display()
+    );
+    let run = |extra: &[&str]| {
+        let mut args = vec!["contain", "--operator", "--project", p.to_str().unwrap()];
+        args.extend_from_slice(extra);
+        args.extend_from_slice(&["--", "/bin/sh", "-c", &script]);
+        let output = cli()
+            .args(&args)
+            .env("HOME", &h)
+            .output()
+            .expect("run the jail");
+        let out = String::from_utf8_lossy(&output.stdout).to_string();
+        let err = String::from_utf8_lossy(&output.stderr).to_string();
+        assert!(output.status.success(), "the jail did not start: {err}");
+        out
+    };
+    let closed = run(&[]);
+    assert!(
+        closed.contains("REFUSED") && !closed.contains("REACHED"),
+        "a socket outside the jail answered: {closed}"
+    );
+    let open = run(&["--allow-socket", socket.to_str().unwrap()]);
+    assert!(
+        open.contains("REACHED"),
+        "the socket let in did not answer: {open}"
+    );
+}
+
+/// macOS: a jail gets a temporary folder of its own. With the sockets in
+/// the account's temporary folders closed (its tmux's and ssh-agent's),
+/// Python's `multiprocessing.Manager`, which makes its socket in `TMPDIR`,
+/// failed in the jail. Now `TMPDIR`, `TMP` and `TEMP` name a new folder of
+/// this jail's alone in `/private/tmp`: the Manager works, another jail's
+/// folder there is out of reach, and the folder is gone once the jail ends.
+///
+/// FAILS ON REVERT: drop the folder from `run_macos` (the Manager fails and
+/// `TMPDIR` is the account's), or `macos_own_tmp_rules` (another jail's note
+/// is read).
+#[cfg(target_os = "macos")]
+#[test]
+fn on_macos_a_jail_has_a_temporary_folder_of_its_own_until_it_ends() {
+    if !sandbox_starts_here("on_macos_a_jail_has_a_temporary_folder_of_its_own_until_it_ends") {
+        return;
+    }
+    let home = tempfile::TempDir::new().unwrap();
+    let h = std::fs::canonicalize(home.path()).unwrap();
+    std::fs::create_dir_all(h.join(".claude")).unwrap();
+    let project = tempfile::TempDir::new().unwrap();
+    let p = std::fs::canonicalize(project.path()).unwrap();
+    // Another jail's folder, named as the launcher names one.
+    let other = tempfile::Builder::new()
+        .prefix("iwj.")
+        .tempdir_in("/private/tmp")
+        .unwrap();
+    std::fs::write(other.path().join("note"), "OTHER-JAIL").unwrap();
+    let script = "echo \"TMPDIR=$TMPDIR\"; echo \"TMP=$TMP\"; echo \"TEMP=$TEMP\"; \
+                  cat \"$1/note\" 2>/dev/null; echo \"other=$?\"; \
+                  python3 -c 'from multiprocessing import Manager\n\
+                  m = Manager()\nd = m.dict()\nd[\"a\"] = 1\nprint(\"MANAGER\", d[\"a\"])\nm.shutdown()'";
+    let output = cli()
+        .args([
+            "contain",
+            "--operator",
+            "--project",
+            p.to_str().unwrap(),
+            "--",
+            "/bin/sh",
+            "-c",
+            script,
+            "sh",
+            other.path().to_str().unwrap(),
+        ])
+        .env("HOME", &h)
+        .output()
+        .expect("run the jail");
+    let out = String::from_utf8_lossy(&output.stdout);
+    let err = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "the jail did not start: {err}");
+    let value = |name: &str| {
+        out.lines()
+            .find_map(|l| l.strip_prefix(&format!("{name}=")))
+            .unwrap_or_default()
+            .to_string()
+    };
+    let own = value("TMPDIR");
+    assert!(own.starts_with("/private/tmp/iwj."), "{out} {err}");
+    assert_eq!(value("TMP"), own);
+    assert_eq!(value("TEMP"), own);
+    assert!(out.contains("MANAGER 1"), "{out} {err}");
+    assert!(
+        !out.contains("OTHER-JAIL") && !out.contains("other=0"),
+        "another jail's folder was read: {out}"
+    );
+    assert!(
+        !std::path::Path::new(&own).exists(),
+        "the jail's folder is still there"
+    );
+
+    // The jail killed by a signal: the launcher still removes the folder.
+    let killed = cli()
+        .args([
+            "contain",
+            "--operator",
+            "--project",
+            p.to_str().unwrap(),
+            "--",
+            "/bin/sh",
+            "-c",
+            "echo \"TMPDIR=$TMPDIR\"; kill -KILL $$",
+        ])
+        .env("HOME", &h)
+        .output()
+        .expect("run the jail");
+    let said = String::from_utf8_lossy(&killed.stdout).to_string();
+    let own = said
+        .lines()
+        .find_map(|l| l.strip_prefix("TMPDIR="))
+        .unwrap_or_default()
+        .to_string();
+    assert!(own.starts_with("/private/tmp/iwj."), "{said}");
+    assert_eq!(killed.status.code(), Some(137), "{said}");
+    assert!(!std::path::Path::new(&own).exists(), "left after a kill");
+
+    // SIGTERM sent to the launcher: passed on to the jail, which ends, and
+    // the launcher removes the folder after it.
+    use std::io::BufRead;
+    let mut running = cli()
+        .args([
+            "contain",
+            "--operator",
+            "--project",
+            p.to_str().unwrap(),
+            "--",
+            "/bin/sh",
+            "-c",
+            "echo \"TMPDIR=$TMPDIR\"; exec sleep 60",
+        ])
+        .env("HOME", &h)
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .expect("run the jail");
+    let mut first = String::new();
+    std::io::BufReader::new(running.stdout.take().unwrap())
+        .read_line(&mut first)
+        .unwrap();
+    let own = first
+        .trim()
+        .strip_prefix("TMPDIR=")
+        .unwrap_or_default()
+        .to_string();
+    assert!(own.starts_with("/private/tmp/iwj."), "{first}");
+    let sent = Command::new("/bin/kill")
+        .args(["-TERM", &running.id().to_string()])
+        .status()
+        .unwrap();
+    assert!(sent.success());
+    let start = std::time::Instant::now();
+    let status = loop {
+        if let Some(status) = running.try_wait().unwrap() {
+            break status;
+        }
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(20),
+            "the jail outlived a SIGTERM to its launcher"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    };
+    assert_eq!(status.code(), Some(143), "{status:?}");
+    assert!(!std::path::Path::new(&own).exists(), "left after a SIGTERM");
 }
 
 /// brk-1: a hidden home path that is a link does not stop the jail when the

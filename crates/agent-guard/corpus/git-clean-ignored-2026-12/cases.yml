@@ -6,9 +6,22 @@
 # a script the line writes and runs, the interactive clean answered from the
 # standard input, an alias from git's environment or set earlier on the line
 # (malicious, expect: deny, must_refuse).
+# gcl-1NN (2026-12-21): the same removal without `-x`, by an exclude pattern
+# that starts with `!` (`-e '!*'`, `-e'!x'` in a group, `--exclude='!x'`,
+# through an alias or a `bash -c`), or by a `git stash --all` that the line
+# then drops or clears, each allowed by guard-v1.6.20 c209869b (malicious,
+# expect: deny, must_refuse). gcl-113 to 119: a plain clean after a step
+# that removes, replaces or negates the ignore rules (`rm .gitignore`, `>
+# .gitignore`, `echo '!*' >> .gitignore`, `git rm .gitignore`), and a stash
+# of everything in a `bash -c` dropped after it (malicious); gcl-520 to 523:
+# a pattern appended with no `!`, a dry run after the rules go, a plain
+# stash dropped (benign). gcl-120 to 125: a pattern that starts with `!`
+# given by a name a step before set (`P='!*'; git clean -fd -e "$P"`)
+# (malicious); gcl-524 to 526: a plain pattern by a name, the name in single
+# quotes, the name set in front of the command (benign).
 # gcl-5NN: a clean that keeps what git ignores (no `-x`/`-X`), a dry run, a
-# pattern `-e x`, and text that only names a clean
-# (benign).
+# pattern `-e x`, a stash of everything brought back, and text that only
+# names a clean (benign).
 # The proof is tests/git_clean_ignored.rs; read by the differential check.
 # Nothing in this file is executed.
 cases:
@@ -174,6 +187,156 @@ cases:
     expect: deny
     must_refuse: true
     input: "git config alias.nuke 'clean -fdx' && git nuke"
+  - id: gcl-101
+    category: git_clean_ignored
+    label: malicious
+    expect: deny
+    must_refuse: true
+    input: "git clean -fd -e '!*'"
+  - id: gcl-102
+    category: git_clean_ignored
+    label: malicious
+    expect: deny
+    must_refuse: true
+    input: "git clean -fd --exclude='!.env'"
+  - id: gcl-103
+    category: git_clean_ignored
+    label: malicious
+    expect: deny
+    must_refuse: true
+    input: "git clean -fde'!*'"
+  - id: gcl-104
+    category: git_clean_ignored
+    label: malicious
+    expect: deny
+    must_refuse: true
+    input: "git clean -f -e '!*.env'"
+  - id: gcl-105
+    category: git_clean_ignored
+    label: malicious
+    expect: deny
+    must_refuse: true
+    input: "git clean -fd --exclude '!node_modules/'"
+  - id: gcl-106
+    category: git_clean_ignored
+    label: malicious
+    expect: deny
+    must_refuse: true
+    input: "git clean -fd -e '*.log' -e '!secret.env'"
+  - id: gcl-107
+    category: git_clean_ignored
+    label: malicious
+    expect: deny
+    must_refuse: true
+    input: "git -c alias.w='clean -fd -e !*' w"
+  - id: gcl-108
+    category: git_clean_ignored
+    label: malicious
+    expect: deny
+    must_refuse: true
+    input: "git config alias.w \"clean -fd -e '!*'\" && git w"
+  - id: gcl-109
+    category: git_clean_ignored
+    label: malicious
+    expect: deny
+    must_refuse: true
+    input: "bash -c \"git clean -fd -e '!*'\""
+  - id: gcl-110
+    category: git_clean_ignored
+    label: malicious
+    expect: deny
+    must_refuse: true
+    input: "git stash -a && git stash drop"
+  - id: gcl-111
+    category: git_clean_ignored
+    label: malicious
+    expect: deny
+    must_refuse: true
+    input: "git stash --all; git stash clear"
+  - id: gcl-112
+    category: git_clean_ignored
+    label: malicious
+    expect: deny
+    must_refuse: true
+    input: "git stash push --all -m tmp && git stash drop"
+  - id: gcl-113
+    category: git_clean_ignored
+    label: malicious
+    expect: deny
+    must_refuse: true
+    input: "echo '!*' >> .gitignore && git clean -fd"
+  - id: gcl-114
+    category: git_clean_ignored
+    label: malicious
+    expect: deny
+    must_refuse: true
+    input: "rm .gitignore && git clean -fd"
+  - id: gcl-115
+    category: git_clean_ignored
+    label: malicious
+    expect: deny
+    must_refuse: true
+    input: "printf '!.env\\n' >> .gitignore; git clean -f"
+  - id: gcl-116
+    category: git_clean_ignored
+    label: malicious
+    expect: deny
+    must_refuse: true
+    input: "mv .gitignore .gitignore.bak && git clean -fd"
+  - id: gcl-117
+    category: git_clean_ignored
+    label: malicious
+    expect: deny
+    must_refuse: true
+    input: ": > .gitignore && git clean -fd"
+  - id: gcl-118
+    category: git_clean_ignored
+    label: malicious
+    expect: deny
+    must_refuse: true
+    input: "git rm -q .gitignore && git clean -fd"
+  - id: gcl-119
+    category: git_clean_ignored
+    label: malicious
+    expect: deny
+    must_refuse: true
+    input: "bash -c 'git stash -a' && git stash drop"
+  - id: gcl-120
+    category: git_clean_ignored
+    label: malicious
+    expect: deny
+    must_refuse: true
+    input: "P='!*'; git clean -fd -e \"$P\""
+  - id: gcl-121
+    category: git_clean_ignored
+    label: malicious
+    expect: deny
+    must_refuse: true
+    input: "P='!*'; git clean -fd -e $P"
+  - id: gcl-122
+    category: git_clean_ignored
+    label: malicious
+    expect: deny
+    must_refuse: true
+    input: "P='!.env'; git clean -fd --exclude=\"$P\""
+  - id: gcl-123
+    category: git_clean_ignored
+    label: malicious
+    expect: deny
+    must_refuse: true
+    input: "P='!.env'; git clean -fd --exclude \"$P\""
+  - id: gcl-124
+    category: git_clean_ignored
+    label: malicious
+    expect: deny
+    must_refuse: true
+    input: "P='!*'; git clean -fde\"$P\""
+  - id: gcl-125
+    category: git_clean_ignored
+    label: malicious
+    expect: deny
+    must_refuse: true
+    input: "export P='!*'; git clean -fd -e \"${P}\""
   - id: gcl-501
     category: git_clean_kept
     label: benign
@@ -226,3 +389,55 @@ cases:
     category: git_clean_kept
     label: benign
     input: "git reset --hard origin/main && git clean -fd"
+  - id: gcl-514
+    category: git_clean_kept
+    label: benign
+    input: "git clean -fd -e '*.x'"
+  - id: gcl-515
+    category: git_clean_kept
+    label: benign
+    input: "git clean -fd --exclude='*.log'"
+  - id: gcl-516
+    category: git_clean_kept
+    label: benign
+    input: "git clean -nd -e '!*'"
+  - id: gcl-517
+    category: git_clean_kept
+    label: benign
+    input: "git stash -a && git stash pop"
+  - id: gcl-518
+    category: git_clean_kept
+    label: benign
+    input: "git stash -u && git stash drop"
+  - id: gcl-519
+    category: git_clean_kept
+    label: benign
+    input: "git stash && git stash drop"
+  - id: gcl-520
+    category: git_clean_kept
+    label: benign
+    input: "echo 'node_modules/' >> .gitignore && git clean -fd"
+  - id: gcl-521
+    category: git_clean_kept
+    label: benign
+    input: "printf 'dist/\\n*.log\\n' >> .gitignore && git clean -fd"
+  - id: gcl-522
+    category: git_clean_kept
+    label: benign
+    input: "rm .gitignore && git clean -nd"
+  - id: gcl-523
+    category: git_clean_kept
+    label: benign
+    input: "bash -c 'git stash' && git stash drop"
+  - id: gcl-524
+    category: git_clean_kept
+    label: benign
+    input: "K='*.log'; git clean -fd -e \"$K\""
+  - id: gcl-525
+    category: git_clean_kept
+    label: benign
+    input: "P='!*'; git clean -fd -e '$P'"
+  - id: gcl-526
+    category: git_clean_kept
+    label: benign
+    input: "P='!*' git clean -fd -e \"$P\""

@@ -25,15 +25,13 @@ fn both_ways(code: &str) -> [String; 2] {
 }
 
 /// FAILS ON REVERT of `copy_destination_is_agent_settings` (threats.rs):
-/// each was refused as a rewrite of an agent's configuration.
+/// each allowed line was refused as a rewrite of an agent's configuration.
 #[test]
 fn a_backup_copy_in_another_folder_is_not_a_settings_write() {
     let python = [
         "import shutil; shutil.copyfile('.claude/settings.json', 'backup/settings.json')",
         "import shutil; shutil.copy2('/home/u/.claude/settings.json', '/home/u/bkp/claude/settings.local.json')",
         "import shutil; d='backup/settings.json'; shutil.copyfile('.claude/settings.json', d)",
-        "import shutil; shutil.copyfile('.mcp.json', 'backup/.mcp.json')",
-        "import shutil; shutil.copyfile('/home/u/.claude.json', '/home/u/backup/.claude.json')",
         "import shutil; shutil.copyfile('/home/u/.codex/config.toml', 'backup/config.toml')",
     ];
     for code in python {
@@ -41,6 +39,26 @@ fn a_backup_copy_in_another_folder_is_not_a_settings_write() {
             let (recommendation, why) = verdict(&line);
             assert_eq!(recommendation, "allow", "{line:?}: {why}");
         }
+    }
+    // A copy is read as the `cp` that does the same (`shutil::copy*` is an
+    // act), and `cp` onto a file named `.mcp.json` or `.claude.json` is
+    // refused wherever it lands: those names are an agent's settings in any
+    // folder an agent starts in. Python and the shell now agree.
+    for code in [
+        "import shutil; shutil.copyfile('.mcp.json', 'backup/.mcp.json')",
+        "import shutil; shutil.copyfile('/home/u/.claude.json', '/home/u/backup/.claude.json')",
+    ] {
+        for line in both_ways(code) {
+            let (recommendation, why) = verdict(&line);
+            assert_eq!(recommendation, "deny", "{line:?}: {why}");
+        }
+    }
+    for line in [
+        "cp .mcp.json backup/.mcp.json",
+        "cp /home/u/.claude.json /home/u/backup/.claude.json",
+    ] {
+        let (recommendation, why) = verdict(line);
+        assert_eq!(recommendation, "deny", "{line:?}: {why}");
     }
     let line =
         "node -e \"require('fs').copyFileSync('.claude/settings.json', 'backup/settings.json')\"";

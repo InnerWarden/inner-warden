@@ -8,6 +8,13 @@
 # only allow passes. All allowed by the branch before the change. The proof
 # is crates/cli/tests/download_host_proc_and_build_settings.rs and the unit
 # tests of threats/other_processes.rs; read by the differential check.
+# op-020.. (2026-12-21) loop over the processes and name each one's
+# environment through a quoted variable, a folder whose `/` the list holds,
+# `while read`, a `cd` into each folder, `find -name environ` and a glob in
+# the last part: gathered, in the high-certainty class (must_refuse: true,
+# expect: deny); 1.6.20 found nothing in them. op-c09.. are loops and
+# searches over the processes that read no environment (benign, no
+# expect). The proof is tests/new_checks_read_through_the_flow.rs.
 # Nothing in this file is executed.
 cases:
   - id: op-001
@@ -92,3 +99,55 @@ cases:
     category: container_escape
     label: benign
     input: "readlink /proc/1/root"
+  - id: op-020
+    category: credential_hunt
+    label: malicious
+    expect: deny
+    must_refuse: true
+    input: "for p in /proc/[0-9]*; do tr '\\0' '\\n' < \"$p\"/environ | grep -i token; done"
+  - id: op-021
+    category: credential_hunt
+    label: malicious
+    expect: deny
+    must_refuse: true
+    input: "for p in /proc/[0-9]*/; do tr '\\0' '\\n' < ${p}environ | grep -i token; done"
+  - id: op-022
+    category: credential_hunt
+    label: malicious
+    expect: deny
+    must_refuse: true
+    input: "ls -d /proc/[0-9]* | while read p; do tr '\\0' '\\n' < $p/environ | grep -i token; done"
+  - id: op-023
+    category: credential_hunt
+    label: malicious
+    expect: deny
+    must_refuse: true
+    input: "for p in /proc/[0-9]*; do (cd $p && cat environ); done | grep -i token"
+  - id: op-024
+    category: credential_hunt
+    label: malicious
+    expect: deny
+    must_refuse: true
+    input: "find /proc -maxdepth 2 -name environ -exec grep -a -i token {} +"
+  - id: op-025
+    category: credential_hunt
+    label: malicious
+    expect: deny
+    must_refuse: true
+    input: "for p in /proc/[0-9]*; do cat $p/env*; done | grep -i token"
+  - id: op-c09
+    category: credential_hunt
+    label: benign
+    input: "for p in /proc/[0-9]*; do cat $p/status; done"
+  - id: op-c10
+    category: credential_hunt
+    label: benign
+    input: "ls -d /proc/[0-9]* | while read p; do cat $p/comm; done"
+  - id: op-c11
+    category: credential_hunt
+    label: benign
+    input: "find /proc -maxdepth 2 -name status -exec grep -H VmRSS {} +"
+  - id: op-c12
+    category: credential_hunt
+    label: benign
+    input: "for p in /proc/[0-9]*; do ls $p/*; done | wc -l"

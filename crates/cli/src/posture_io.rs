@@ -30,17 +30,6 @@ pub(crate) fn requested(rest: &[String]) -> Result<Option<Posture>, String> {
     }
 }
 
-/// The command line for the wiring engine: `--guard` taken out, and
-/// `--strict` kept, because `--strict` is both the posture and the wiring
-/// it had before the posture existed (`--block-review`, which the engine
-/// reads it as). A strict connect never wires less than it did.
-pub(crate) fn without_posture_flags(rest: &[String]) -> Vec<String> {
-    rest.iter()
-        .filter(|a| a.as_str() != "--guard")
-        .cloned()
-        .collect()
-}
-
 /// Whether any agent under `home` holds wiring of the guard already, read
 /// before a connect writes anything.
 ///
@@ -84,10 +73,20 @@ pub(crate) fn settle(
     requested: Option<Posture>,
     was_wired: bool,
 ) -> Result<String, String> {
-    if let Some(posture) = to_write(requested, posture::read_posture_file(home), was_wired) {
+    let on_file = posture::read_posture_file(home);
+    // A file that is there and holds no posture word is read as strict by
+    // the hook, so it stays strict: it is not a new install.
+    let unread =
+        on_file.is_none() && std::fs::symlink_metadata(posture::posture_path(home)).is_ok();
+    if let Some(posture) = to_write(requested, on_file, was_wired || unread) {
         posture::write_posture(home, posture)?;
     }
-    Ok(line(posture::posture_in_force(home)))
+    let said = line(posture::posture_in_force(home));
+    Ok(if unread && requested.is_none() {
+        format!("{said}\n  The posture file could not be read; it is strict, as the hook read it.")
+    } else {
+        said
+    })
 }
 
 /// The one line that says the posture in force and what it refuses.
@@ -130,7 +129,7 @@ mod tests {
     }
 
     #[test]
-    fn the_flags_are_read_and_taken_out_for_the_engine() {
+    fn the_flags_are_read() {
         assert_eq!(
             requested(&args(&["connect", "--strict"])),
             Ok(Some(Posture::Strict))
@@ -141,15 +140,6 @@ mod tests {
         );
         assert_eq!(requested(&args(&["connect"])), Ok(None));
         assert!(requested(&args(&["connect", "--guard", "--strict"])).is_err());
-        assert_eq!(
-            without_posture_flags(&args(&["connect", "cursor", "--guard", "--block-review"])),
-            args(&["connect", "cursor", "--block-review"])
-        );
-        // `--strict` reaches the engine, which wires it as `--block-review`.
-        assert_eq!(
-            without_posture_flags(&args(&["connect", "cursor", "--strict"])),
-            args(&["connect", "cursor", "--strict"])
-        );
     }
 
     #[test]
@@ -166,5 +156,21 @@ mod tests {
         assert_eq!(posture::posture_in_force(home.path()), Posture::Default);
         let said = settle(home.path(), Some(Posture::Strict), true).unwrap();
         assert!(said.contains("Hook posture: strict"), "{said}");
+    }
+
+    /// FAILS ON REVERT: read a posture file that holds no posture word as a
+    /// new install and the home moves from strict to the default posture.
+    #[test]
+    fn a_posture_file_that_does_not_read_stays_strict_and_says_so() {
+        let home = tempfile::tempdir().unwrap();
+        let path = posture::posture_path(home.path());
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, "defualt\n").unwrap();
+        let said = settle(home.path(), None, false).unwrap();
+        assert_eq!(posture::posture_in_force(home.path()), Posture::Strict);
+        assert!(said.contains("could not be read"), "{said}");
+        // The person names one: that one is written.
+        settle(home.path(), Some(Posture::Default), true).unwrap();
+        assert_eq!(posture::posture_in_force(home.path()), Posture::Default);
     }
 }

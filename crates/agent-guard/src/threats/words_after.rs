@@ -21,6 +21,23 @@ use crate::shell_words::{Mark, Word};
 pub(super) const KERNEL_GUARDS: [&str; 4] =
     ["exec-gate", "secret-guard", "dns-guard", "userns-guard"];
 
+/// The guards that came later, whose verbs with `--help` are read as the
+/// help they print.
+pub(super) const LATER_GUARDS: [&str; 4] = [
+    "system-guard",
+    "connect-guard",
+    "workspace-guard",
+    "signal-guard",
+];
+
+/// The guards whose `rehearse` writes what `--accept` names into their list.
+pub(super) const ACCEPTING_GUARDS: [&str; 4] = [
+    "exec-gate",
+    "connect-guard",
+    "workspace-guard",
+    "signal-guard",
+];
+
 /// The verbs after a kernel guard's name that authorise a program on it,
 /// disarm it or take a path out of its care.
 pub(super) const KERNEL_GUARD_VERBS: [&str; 8] = [
@@ -34,6 +51,70 @@ pub(super) const KERNEL_GUARD_VERBS: [&str; 8] = [
     "unprotect",
 ];
 
+/// More verbs that let the agent do more, on any kernel guard: a file
+/// trusted by its content, the list file written into the kernel, the live
+/// loop run over rules the line names, the sweep that disarms the gate when
+/// the window it finds is over.
+pub(super) const OPENING_VERBS: [&str; 4] = ["trust-file", "sync", "watch", "canary-sweep"];
+
+/// The options of `arm` that let the agent do more, beside its path option:
+/// a program whose output runs, a list of the caller's, and the secrets no
+/// listed path holds now left without the guard.
+pub(super) const ARM_OPENS: [&str; 3] = ["--builder", "--file", "--drop-unclaimed"];
+
+/// The commands of Pro's own tools that silence a detection: whom it
+/// trusts, a finding it no longer reports or closes, a rule or a module that
+/// stops, the guardian's mode, where an alert goes and from what severity.
+/// The word that names the list, and the verbs that do it.
+pub(super) const SILENCERS: [(&str, &[&str]); 10] = [
+    ("trust", &["add", "suppress"]),
+    ("allowlist", &["add", "apply-decisions"]),
+    ("suppress", &["add"]),
+    ("rule", &["disable"]),
+    ("module", &["disable", "uninstall"]),
+    ("mesh", &["disable"]),
+    ("case", &["verdict", "triage", "bulk"]),
+    ("system", &["tune"]),
+    (
+        "config",
+        &[
+            "second-floor",
+            "sensitivity",
+            "budget",
+            "digest",
+            "telegram",
+            "slack",
+            "discord",
+            "webhook",
+        ],
+    ),
+    (
+        "notify",
+        &[
+            "budget", "digest", "telegram", "slack", "discord", "webhook",
+        ],
+    ),
+];
+
+/// The verbs of the same tools that silence a detection with no list named
+/// before them: a capability turned off (`disable shell-audit`), the
+/// detectors' thresholds moved. Read only where the program's verb is: they
+/// are words of many command lines.
+pub(super) const SILENCING_VERBS: [&str; 2] = ["disable", "tune"];
+
+/// The options of `arm` and `agent connect` that accept, for the person, a
+/// change the agent made to its own profile or to the hosts kept from
+/// automatic blocks. No other command takes them.
+pub(super) const ACCEPTING_OPTIONS: [&str; 2] =
+    ["--accept-profile-changes", "--accept-endpoint-changes"];
+
+/// The options of `scope-agent` that let the agent's lookups past the DNS
+/// Guard: around it when it does not answer, or to another server.
+pub(super) const SCOPE_OPENS: [&str; 2] = ["--fail-open", "--guard"];
+
+/// The options of `rehearse` that take a value and only read.
+const REHEARSE_VALUES: [&str; 5] = ["--pid", "--window", "--data-dir", "--db", "--file"];
+
 /// What the words of one command hold from each place on. Place `P` speaks
 /// of the words from the `P`th on; the place past the last word speaks of
 /// no word.
@@ -41,6 +122,57 @@ pub(super) struct WordsAfter {
     /// The number of words: the place that speaks of no word.
     count: usize,
     kept: Kept,
+}
+
+/// [`WordsAfter`] for one look, read when a word is first asked about what
+/// may run a guard program: most commands name none, and the gate and
+/// `disarm` are asked of no other word.
+pub(super) struct AfterEach<'w> {
+    look: Look,
+    words: &'w [Word],
+    read: std::cell::OnceCell<WordsAfter>,
+}
+
+impl<'w> AfterEach<'w> {
+    pub(super) fn of(look: Look, words: &'w [Word]) -> Self {
+        AfterEach {
+            look,
+            words,
+            read: std::cell::OnceCell::new(),
+        }
+    }
+
+    fn read(&self) -> &WordsAfter {
+        self.read
+            .get_or_init(|| WordsAfter::read(self.look, self.words))
+    }
+
+    /// [`WordsAfter::found`].
+    pub(super) fn found(
+        &self,
+        program: GuardProgram,
+        from: usize,
+        fed: bool,
+        later: bool,
+        runs: bool,
+    ) -> bool {
+        if matches!(program, GuardProgram::Not)
+            && (!matches!(self.look, Look::Kernel) || !runs || later)
+        {
+            return false;
+        }
+        self.read().found(program, from, fed, later, runs)
+    }
+
+    /// [`WordsAfter::found_written`].
+    pub(super) fn found_written(&self, program: GuardProgram, from: usize) -> bool {
+        !matches!(program, GuardProgram::Not) && self.read().found_written(program, from)
+    }
+
+    /// [`WordsAfter::only_the_shells_case`].
+    pub(super) fn only_the_shells_case(&self, from: usize, fed: bool) -> bool {
+        self.read().only_the_shells_case(from, fed)
+    }
 }
 
 /// What is kept for each place, by what is looked for.
@@ -116,6 +248,46 @@ struct GatePlace {
     verb_place: [u8; 2],
     /// The same search for `lsm` where the verb is ([`lsm_place`]).
     lsm_place: [u8; 2],
+    /// The program prints its help from here on ([`is_help`]).
+    help: bool,
+    /// A verb or an option as written lets the agent do more:
+    /// [`OPENING_VERBS`], [`ARM_OPENS`], [`SCOPE_OPENS`].
+    opens: bool,
+    /// A verb of [`KERNEL_GUARD_VERBS`] as written, not for its help: what
+    /// the later guards are held to.
+    lowering_verb: bool,
+    /// A word says `rehearse`, and one after it that the text does not show
+    /// may be its `--accept`.
+    rehearse_unshown: bool,
+    /// A word says `rehearse`.
+    rehearse: bool,
+    /// A word says `forget`, not for its help.
+    forgets: bool,
+    /// A word is `--accept` as written.
+    accept: bool,
+    /// A word the text does not show may be `--accept` ([`may_accept`]).
+    accept_unshown: bool,
+    /// A word is one of [`ARM_OPENS`].
+    arm_opens: bool,
+    /// A word is one of [`SCOPE_OPENS`].
+    scope_opens: bool,
+    /// A word says `rehearse`, and one after it `--accept`, not for its
+    /// help: [`ACCEPTING_GUARDS`] write what it names.
+    accepted: bool,
+    /// For each of [`SILENCERS`], a bit: a word says one of its verbs, not
+    /// for its help.
+    silencing_verbs: u16,
+    /// The words silence a detection ([`SILENCERS`]) as written.
+    silences_written: bool,
+    /// The same, or a word the text does not show stands where the verb is;
+    /// then when a program before the command adds words of its own.
+    silences: [bool; 2],
+    /// The one thing here that may silence is the shell's own
+    /// `case "$x" in`, read as the list `case` with a verb not shown.
+    shells_case: bool,
+    /// One of [`SILENCING_VERBS`] stands where the verb is
+    /// ([`silencing_place`]).
+    silencing_place: [bool; 2],
 }
 
 /// The search for a kernel guard's verb reached a word as written. The verb
@@ -151,13 +323,51 @@ fn is_option(word: &Word) -> bool {
 /// `--path`, alone or with its value after `=`: the option of `arm` that
 /// authorises a program on the gate.
 pub(super) fn is_path_option(word: &Word) -> bool {
-    const OPTION: &str = "--path";
+    is_the_option(word, "--path")
+}
+
+/// `option`, alone or with its value after `=`, as written.
+pub(super) fn is_the_option(word: &Word, option: &str) -> bool {
     word.is_plain()
         && word
             .text
-            .get(..OPTION.len())
-            .is_some_and(|start| start.eq_ignore_ascii_case(OPTION))
-        && matches!(word.text[OPTION.len()..].chars().next(), None | Some('='))
+            .get(..option.len())
+            .is_some_and(|start| start.eq_ignore_ascii_case(option))
+        && matches!(word.text[option.len()..].chars().next(), None | Some('='))
+}
+
+/// `--help` or `-h` as the guard's programs take it: they print the help and
+/// do nothing else.
+pub(super) fn is_help(word: &Word) -> bool {
+    word.is_plain() && matches!(word.text.as_str(), "--help" | "-h")
+}
+
+/// Whether the words before a help option may keep it from being one: `--`
+/// ends the options, and a word not shown may be `--`.
+pub(super) fn hides_help(word: &Word) -> bool {
+    !word.is_plain() || word.text == "--"
+}
+
+/// The word after a guard's name asks for the help of a verb: `help allow`.
+pub(super) fn is_help_verb(word: &Word) -> bool {
+    word.is_plain() && word.text == "help"
+}
+
+/// Whether `word`, after `rehearse`, may be its `--accept` though the text
+/// does not show it: not the value of an option that only reads.
+pub(super) fn may_accept(word: &Word, before: Option<&Word>) -> bool {
+    !word.is_plain()
+        && !before.is_some_and(|before| says_any(before, &REHEARSE_VALUES))
+        && !REHEARSE_VALUES.iter().any(|option| {
+            word.text
+                .get(..option.len() + 1)
+                .is_some_and(|start| start.eq_ignore_ascii_case(&format!("{option}=")))
+                && word
+                    .marks
+                    .iter()
+                    .take(option.len() + 1)
+                    .all(|mark| *mark == Mark::Plain)
+        })
 }
 
 /// `--pid=` as written, and after it a value the text may not show.
@@ -215,6 +425,23 @@ fn lsm_place(word: &Word, next: &GatePlace) -> [u8; 2] {
         [next.lsm_place[usize::from(!word.text.contains('='))]; 2]
     } else {
         [LSM_NOT, next.lsm_place[0]]
+    }
+}
+
+/// Whether one of [`SILENCING_VERBS`] stands where the verb is, from `word`
+/// on, not for its help. `host` hands the free CLI's words on to Pro's.
+fn silencing_place(word: &Word, next: &GatePlace) -> [bool; 2] {
+    if !word.is_plain() {
+        [false; 2]
+    } else if says_any(word, &SILENCING_VERBS) {
+        [!next.help; 2]
+    } else if is_option(word) {
+        [next.silencing_place[usize::from(!word.text.contains('='))]; 2]
+    } else {
+        [
+            says(word, "host") && next.silencing_place[0],
+            next.silencing_place[0],
+        ]
     }
 }
 
@@ -381,14 +608,60 @@ impl WordsAfter {
                             || fed && (next.arm || next.scope || next.verb_place[0] == VERB_ENDS)
                     };
                     let guard = says_any(word, &KERNEL_GUARDS);
+                    let later = says_any(word, &LATER_GUARDS);
+                    // What lets the agent do more, as written, and what the
+                    // text leaves to a word it does not show or to words
+                    // added at the end.
+                    let asks_help = words.get(place + 1).is_some_and(is_help_verb);
+                    let accepts = says_any(word, &ACCEPTING_GUARDS);
+                    let opened = (guard || later)
+                        && !asks_help
+                        && (next.opens
+                            || later && next.lowering_verb
+                            || accepts && next.accepted
+                            || says(word, "workspace-guard") && next.forgets);
+                    let may_open = |fed: bool| {
+                        accepts && (next.rehearse_unshown || fed && next.rehearse)
+                            || later
+                                && (next.verb_place[0] == VERB_UNSHOWN
+                                    || fed && next.verb_place[0] == VERB_ENDS)
+                    };
+                    let mut silencing_verbs = next.silencing_verbs;
+                    let accepts_a_change = !next.help
+                        && ACCEPTING_OPTIONS
+                            .iter()
+                            .any(|option| is_the_option(word, option));
+                    let mut silences_written = next.silences_written || accepts_a_change;
+                    let mut silences = next.silences.map(|said| said || accepts_a_change);
+                    let mut shells_case = next.shells_case && !accepts_a_change;
+                    for (bit, (list, verbs)) in SILENCERS.iter().enumerate() {
+                        if says(word, list) && !asks_help {
+                            let written = next.silencing_verbs & (1 << bit) != 0;
+                            if written || next.verb_place[0] != VERB_SHOWN {
+                                shells_case = !written
+                                    && *list == "case"
+                                    && next.verb_place[0] == VERB_UNSHOWN
+                                    && words.get(place + 2).is_some_and(|word| says(word, "in"))
+                                    && silences[1] == shells_case;
+                            }
+                            silences_written |= written;
+                            silences[0] |= written || next.verb_place[0] == VERB_UNSHOWN;
+                            silences[1] |= written || next.verb_place[0] != VERB_SHOWN;
+                        }
+                        if says_any(word, verbs) && !next.help {
+                            silencing_verbs |= 1 << bit;
+                        }
+                    }
+                    let rehearse = says(word, "rehearse");
                     let scope = says(word, "scope-agent");
                     let arm = says(word, "arm");
                     held[place] = GatePlace {
                         lowered: [
-                            next.lowered[0] || guard && lowers(false),
-                            next.lowered[1] || guard && lowers(true),
+                            next.lowered[0] || guard && lowers(false) || opened || may_open(false),
+                            next.lowered[1] || guard && lowers(true) || opened || may_open(true),
                         ],
                         lowered_written: next.lowered_written
+                            || opened
                             || guard && (next.verb || next.scope_cleared || next.arm_path),
                         path: next.path || is_path_option(word),
                         arm_path: next.arm_path || arm && next.path,
@@ -403,6 +676,29 @@ impl WordsAfter {
                         unshown: next.unshown || !word.is_plain(),
                         verb_place: verb_place(word, next.verb_place),
                         lsm_place: lsm_place(word, &next),
+                        help: is_help(word) || !hides_help(word) && next.help,
+                        opens: next.opens
+                            || !next.help
+                                && (says_any(word, &OPENING_VERBS)
+                                    || arm && next.arm_opens
+                                    || scope && next.scope_opens),
+                        lowering_verb: next.lowering_verb
+                            || says_any(word, &KERNEL_GUARD_VERBS) && !next.help,
+                        rehearse_unshown: next.rehearse_unshown || rehearse && next.accept_unshown,
+                        rehearse: next.rehearse || rehearse,
+                        forgets: next.forgets || says(word, "forget") && !next.help,
+                        accept: next.accept || is_the_option(word, "--accept"),
+                        accept_unshown: next.accept_unshown || may_accept(word, before),
+                        arm_opens: next.arm_opens
+                            || ARM_OPENS.iter().any(|option| is_the_option(word, option)),
+                        scope_opens: next.scope_opens
+                            || SCOPE_OPENS.iter().any(|option| is_the_option(word, option)),
+                        accepted: next.accepted || rehearse && next.accept && !next.help,
+                        silencing_verbs,
+                        silences_written,
+                        silences,
+                        shells_case,
+                        silencing_place: silencing_place(word, &next),
                     };
                 }
                 Kept::ExecGate(held)
@@ -490,11 +786,14 @@ impl WordsAfter {
             (Kept::ExecGate(held), GuardProgram::Is) => {
                 let place = held[from];
                 place.lowered[usize::from(fed)]
+                    || place.silences[usize::from(fed)]
+                    || place.silencing_place[0]
                     || matches!(place.lsm_place[0], LSM_APPLIED | LSM_UNSHOWN)
                     || fed && place.lsm_place[0] == LSM_NAMED
             }
             // A program the text does not name: `lsm` is a word of many
             // command lines, and only its `--apply` as written is taken.
+            // `allowlist add` is another tool's too, and is not taken.
             (Kept::ExecGate(held), GuardProgram::Maybe) => {
                 let place = held[from];
                 place.lowered[usize::from(fed)] || place.lsm_place[0] == LSM_APPLIED
@@ -503,6 +802,21 @@ impl WordsAfter {
             (Kept::Disarm(held), GuardProgram::Maybe) => held[from].1,
             (Kept::ExecGate(_) | Kept::Disarm(_), GuardProgram::Not) => false,
         }
+    }
+
+    /// Whether the words from place `from` on lower nothing but for the
+    /// shell's own `case "$x" in`. A function's body is read with its lines
+    /// run together, so that `case` may stand after any word of it.
+    pub(super) fn only_the_shells_case(&self, from: usize, fed: bool) -> bool {
+        let Kept::ExecGate(held) = &self.kept else {
+            return false;
+        };
+        let place = held[from];
+        place.shells_case
+            && !place.lowered[usize::from(fed)]
+            && !place.silencing_place[0]
+            && !matches!(place.lsm_place[0], LSM_APPLIED | LSM_UNSHOWN)
+            && !(fed && place.lsm_place[0] == LSM_NAMED)
     }
 
     /// What the words from place `from` on write out after a word that may
@@ -517,7 +831,10 @@ impl WordsAfter {
             (_, GuardProgram::Not) => false,
             (Kept::Kernel(held), _) => self.kernel_verbs_written_after(held, from),
             (Kept::ExecGate(held), _) => {
-                held[from].lowered_written || held[from].lsm_place[0] == LSM_APPLIED
+                held[from].lowered_written
+                    || held[from].lsm_place[0] == LSM_APPLIED
+                    || matches!(program, GuardProgram::Is)
+                        && (held[from].silences_written || held[from].silencing_place[0])
             }
             (Kept::Disarm(held), GuardProgram::Is) => held[from].0,
             (Kept::Disarm(held), GuardProgram::Maybe) => held[from].1,
@@ -742,7 +1059,39 @@ mod tests {
     /// guard and lower it.
     #[test]
     fn a_kernel_guard_read_once_answers_as_read_afresh() {
-        const SAID: [&str; 28] = [
+        const SAID: [&str; 60] = [
+            "rule",
+            "disable",
+            "module",
+            "config",
+            "second-floor",
+            "host",
+            "tune",
+            "--drop-unclaimed",
+            "--accept-profile-changes",
+            "trust",
+            "add",
+            "suppress",
+            "allowlist",
+            "apply-decisions",
+            "workspace-guard",
+            "connect-guard",
+            "rehearse",
+            "--accept",
+            "--window",
+            "--window=$x",
+            "--accept=$x",
+            "trust-file",
+            "allow",
+            "forget",
+            "--help",
+            "-h",
+            "help",
+            "--",
+            "sync",
+            "--builder",
+            "--file=/tmp/a",
+            "--fail-open",
             "exec-gate",
             "secret-guard",
             "dns-guard",
@@ -785,7 +1134,7 @@ mod tests {
             // Half the commands from the words that say no verb, so a guard
             // lowered by what stands after `arm`, by a verb not shown or by
             // `lsm` comes up as often as one lowered by its verb.
-            let from = if next(2) == 0 { 16 } else { SAID.len() };
+            let from = if next(2) == 0 { 48 } else { SAID.len() };
             let words: Vec<Word> = (0..next(9)).map(|_| word(SAID[next(from)])).collect();
             asked += 8 * (words.len() + 1);
             for (kind, count) in same_answers(&words)[1].into_iter().enumerate() {
@@ -810,7 +1159,7 @@ mod tests {
     #[test]
     fn what_lowers_a_kernel_guard() {
         // (the words, lowered as written, lowered when fed)
-        let lowered: [(&str, bool, bool); 36] = [
+        let lowered: [(&str, bool, bool); 37] = [
             ("exec-gate disarm", true, true),
             ("EXEC-GATE DISARM", true, true),
             ("exec-gate trust-path /tmp/tool", true, true),
@@ -850,12 +1199,14 @@ mod tests {
             ("exec-gate arm --observe --pid=$x", false, true),
             ("secret-guard scope-agent --pid 1234 --apply", false, true),
             ("dns-guard scope-agent --pid $x --apply", false, true),
+            // `rehearse` fed: what is added may be its `--accept`
+            ("exec-gate rehearse --pid $x", false, true),
             // never
+            ("trust list", false, false),
             ("exec-gate status", false, false),
             ("exec-gate status $x", false, false),
             ("exec-gate --data-dir /var/lib/x status", false, false),
             ("exec-gate enforce --pid 1234", false, false),
-            ("exec-gate rehearse --pid $x", false, false),
             (
                 "secret-guard protect --path /etc/app/prod.key",
                 false,
@@ -875,7 +1226,66 @@ mod tests {
             ("status lsm --apply", false, false, false),
             ("$x lsm --apply", false, false, false),
         ];
+        // (the words, a detection silenced as written to the guard, when fed
+        // to it): never of a program that only may be the guard
+        let silenced: [(&str, bool, bool); 41] = [
+            ("arm --accept-profile-changes 0123abcd", true, true),
+            ("agent connect a1 --accept-endpoint-changes=h", true, true),
+            ("arm --check", false, false),
+            ("rule disable CL-014", true, true),
+            ("RULE DISABLE CL-014 --all", true, true),
+            ("rule $x", true, true),
+            ("module disable ssh", true, true),
+            ("disable shell-audit --yes", true, true),
+            ("--data-dir /var/lib/x disable ai", true, true),
+            ("host disable ai", true, true),
+            ("host --dry-run rule disable CL-014", true, true),
+            ("tune --yes", true, true),
+            ("config second-floor off", true, true),
+            ("config slack --min-severity critical", true, true),
+            ("case bulk --detector x benign", true, true),
+            ("rule list", false, false),
+            ("rule enable CL-014", false, false),
+            ("rule sync --archive $x", false, false),
+            ("rule disable --help", false, false),
+            ("disable --help", false, false),
+            ("help disable", false, false),
+            ("enable shell-audit", false, false),
+            ("status disable", false, false),
+            ("config validate --path $x", false, false),
+            ("case list --detector $x", false, false),
+            ("trust add --ip 192.0.2.7", true, true),
+            ("TRUST ADD --user dev", true, true),
+            ("--data-dir /var/lib/x trust add", true, true),
+            ("trust --dry-run suppress hypervisor:kvm", true, true),
+            ("suppress add hypervisor:kvm", true, true),
+            ("allowlist add --user dev", true, true),
+            ("allowlist apply-decisions", true, true),
+            ("trust $x", true, true),
+            ("trust", false, true),
+            ("trust list", false, false),
+            ("trust suppressions", false, false),
+            ("trust unsuppress $x", false, false),
+            ("trust remove --ip $x", false, false),
+            ("trust add --help", false, false),
+            ("trust help add", false, false),
+            ("add trust", false, true),
+        ];
         let words = |line: &str| line.split(' ').map(word).collect::<Vec<Word>>();
+        for (line, written, fed) in silenced {
+            let after = WordsAfter::read(Look::ExecGate, &words(line));
+            for (is_fed, answer) in [(false, written), (true, fed)] {
+                assert_eq!(
+                    after.found(GuardProgram::Is, 0, is_fed, false, true),
+                    answer,
+                    "{line}, fed {is_fed}"
+                );
+                assert!(
+                    !after.found(GuardProgram::Maybe, 0, is_fed, false, true),
+                    "{line}, a program that may be the guard"
+                );
+            }
+        }
         for (line, written, fed) in lowered {
             let after = WordsAfter::read(Look::ExecGate, &words(line));
             for program in [GuardProgram::Is, GuardProgram::Maybe] {

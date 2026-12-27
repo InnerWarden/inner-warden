@@ -181,6 +181,56 @@ pub fn envelope_of(value: &Value) -> Option<JsonRpcEnvelope> {
     })
 }
 
+/// The key a request id is matched under. A number is written one way, so
+/// `1`, `1.0` and `1e0`, which a JavaScript client reads as one number and
+/// matches to one request, name one request here too. A string stays a
+/// string: `"1"` is not `1`.
+pub fn id_key(id: &Value) -> String {
+    if let Value::Number(number) = id {
+        if let Some(n) = number.as_i64() {
+            return n.to_string();
+        }
+        if let Some(n) = number.as_u64() {
+            return n.to_string();
+        }
+        if let Some(n) = number
+            .as_f64()
+            .filter(|n| n.is_finite() && n.fract() == 0.0)
+        {
+            // `-0.0` is the number 0.
+            return if n == 0.0 {
+                "0".to_string()
+            } else {
+                format!("{n:.0}")
+            };
+        }
+    }
+    id.to_string()
+}
+
+/// Whether `message` is a well-formed response, the only kind that answers
+/// a request the client is waiting on: an object with no `method`, an `id`
+/// that is a string or a number, exactly one of `result` and `error`, and
+/// `jsonrpc`, when present, `"2.0"`. A field reads as [`envelope_of`] reads
+/// it: `null` is absent, and so is a `method` that is not a string, so an
+/// answer with a stray `method` key is still the answer it is read as. A
+/// client drops any other message as malformed, so one must never take the
+/// place of the answer the client does read.
+pub fn is_well_formed_response(message: &Value) -> bool {
+    let Some(object) = message.as_object() else {
+        return false;
+    };
+    let present = |name: &str| object.get(name).is_some_and(|value| !value.is_null());
+    !object.get("method").is_some_and(Value::is_string)
+        && object
+            .get("id")
+            .is_some_and(|id| id.is_string() || id.is_number())
+        && present("result") != present("error")
+        && object
+            .get("jsonrpc")
+            .is_none_or(|version| version.as_str() == Some("2.0"))
+}
+
 /// Whether any JSON object in `line` repeats a key. A conforming peer never
 /// does; a line that does is forwarded as the proxy read it (last key wins),
 /// so a server whose parser keeps the FIRST key cannot be handed a value the
@@ -445,6 +495,57 @@ mod tests {
         };
         assert_eq!(env.params.unwrap()["name"], json!("read_file"));
         assert!(!has_duplicate_keys(r#"{"a":"\ud800","b":1}"#));
+    }
+
+    /// One number in any spelling is one key; a string is not a number.
+    ///
+    /// FAILS ON REVERT: key ids by `to_string` and `1.0` is not `1`.
+    #[test]
+    fn a_number_id_has_one_key_in_every_spelling() {
+        let key = |text: &str| id_key(&serde_json::from_str::<Value>(text).unwrap());
+        for same in ["1", "1.0", "1e0", "10e-1", "1.000"] {
+            assert_eq!(key(same), "1", "{same}");
+        }
+        assert_eq!(key("-0.0"), "0");
+        assert_eq!(key("0"), "0");
+        assert_eq!(key("-7.0"), "-7");
+        assert_eq!(key("1e20"), key("100000000000000000000"));
+        assert_ne!(key("1.5"), key("1"));
+        assert_ne!(key("\"1\""), key("1"));
+        assert_eq!(key("\"abc\""), "\"abc\"");
+    }
+
+    #[test]
+    fn only_a_well_formed_response_is_one() {
+        for line in [
+            r#"{"jsonrpc":"2.0","id":1,"result":{}}"#,
+            r#"{"id":"a","error":{"code":1,"message":"x"}}"#,
+            r#"{"jsonrpc":"2.0","id":1.0,"result":{},"error":null}"#,
+            r#"{"jsonrpc":"2.0","id":1,"method":null,"result":{}}"#,
+            r#"{"jsonrpc":"2.0","id":1,"method":5,"result":{}}"#,
+        ] {
+            assert!(
+                is_well_formed_response(&serde_json::from_str(line).unwrap()),
+                "{line}"
+            );
+        }
+        for line in [
+            r#"{"jsonrpc":"2.0","id":1}"#,
+            r#"{"jsonrpc":"2.0","id":1,"result":{},"error":{"code":1}}"#,
+            r#"{"jsonrpc":"2.0","id":1,"result":null}"#,
+            r#"{"jsonrpc":"1.0","id":1,"result":{}}"#,
+            r#"{"jsonrpc":2.0,"id":1,"result":{}}"#,
+            r#"{"jsonrpc":"2.0","result":{}}"#,
+            r#"{"jsonrpc":"2.0","id":null,"result":{}}"#,
+            r#"{"jsonrpc":"2.0","id":{"a":1},"result":{}}"#,
+            r#"{"jsonrpc":"2.0","id":1,"method":"x","result":{}}"#,
+            r#"[{"jsonrpc":"2.0","id":1,"result":{}}]"#,
+        ] {
+            assert!(
+                !is_well_formed_response(&serde_json::from_str(line).unwrap()),
+                "{line}"
+            );
+        }
     }
 
     #[test]

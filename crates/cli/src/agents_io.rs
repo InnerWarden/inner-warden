@@ -54,18 +54,6 @@ pub(crate) fn wiring_blocks_review(home: &Path, name: &str) -> bool {
         .any(|settings| hook::holds_a_block_review_line(&settings))
 }
 
-/// Whether any agent's hook under `home` refuses `review`
-/// ([`wiring_blocks_review`]): every agent the listing finds that can be
-/// guarded (the rows a mode switch rewrites), and Claude Code's settings
-/// read directly, as [`crate::posture_io::already_wired`] reads them.
-pub(crate) fn any_wiring_blocks_review(home: &Path) -> bool {
-    wiring_blocks_review(home, "claude-code")
-        || agents_ops::rows(home)
-            .iter()
-            .filter(|agent| agent.guardable())
-            .any(|agent| wiring_blocks_review(home, &agent.name))
-}
-
 /// PURE: the `guard.mode_changed` line for a change of what the guard
 /// refuses: `command` as typed (`enforce`, `dry-run`, `agents connect`,
 /// `agents disconnect`), the `mode` it set, the posture it asked for, the
@@ -156,7 +144,7 @@ pub(crate) fn invoked_as() -> Option<String> {
 /// `innerwarden agents rewire`: bring the wiring already there up to this
 /// binary's, in the mode it has ([`agent_policy::rewire_existing`]). Connects
 /// no new agent; for an agent already connected it writes the halves it lacks
-/// in the mode of its Bash half, keeps each other half's mode and never lowers
+/// in the strictest mode its lines have, keeps each other half's mode and never lowers
 /// one, so it is not one of the verbs that lower a guard. The upgrade runs it with the NEW binary.
 fn cmd_rewire() -> std::process::ExitCode {
     let (Ok(home), Some(bin)) = (hook::home_dir(), invoked_as()) else {
@@ -174,6 +162,10 @@ fn cmd_rewire() -> std::process::ExitCode {
         );
         println!("Restart them to pick it up: a hook is read at agent startup.");
     }
+    // `innerwarden upgrade` runs this with the new binary, 1.6.20's too.
+    for line in crate::openclaw_guard_io::after_upgrade(&home) {
+        println!("{line}");
+    }
     if report.failed > 0 {
         std::process::ExitCode::from(1)
     } else if report.refused {
@@ -187,6 +179,10 @@ fn cmd_rewire() -> std::process::ExitCode {
 
 /// The verb of [`cmd_second_check`].
 pub(crate) const SECOND_CHECK_VERB: &str = "second-check";
+
+/// The verb of [`crate::guardian_reach::cmd`]: whether a refusal of
+/// InnerWarden Pro's guardian reaches each agent, and `--connect`.
+pub(crate) const GUARDIAN_VERB: &str = "guardian";
 
 /// `innerwarden agents second-check`: the line Codex, Gemini and Hermes run
 /// after a tool ran, brought in line with InnerWarden Pro's second check on
@@ -312,13 +308,22 @@ pub fn cmd(rest: &[String]) -> std::process::ExitCode {
     if rest.first().map(String::as_str) == Some(SECOND_CHECK_VERB) {
         return cmd_second_check();
     }
+    if rest.first().map(String::as_str) == Some(GUARDIAN_VERB) {
+        return match hook::home_dir() {
+            Ok(home) => crate::guardian_reach::cmd(&home, &rest[1..]),
+            Err(error) => {
+                eprintln!("innerwarden agents {GUARDIAN_VERB}: {error}");
+                std::process::ExitCode::from(2)
+            }
+        };
+    }
     // The operator's flag ([`crate::suppress_io::may_widen`]) is no word of
     // the wiring engine's.
     let (owned, operator) = crate::suppress_io::split_operator_flag(rest);
     let rest = owned.as_slice();
-    // The posture flags are this command's own: the wiring engine, which
-    // Active Defence shares, reads `--strict` as `--block-review`.
-    let original = rest;
+    // The wiring engine reads `--strict` as `--block-review` and `--guard`
+    // as plain enforce. With no mode named it keeps the one already there,
+    // whoever runs it (`innerwarden_agent_guard::mode_asked`).
     let connecting = rest.first().map(String::as_str) == Some("connect");
     let posture_asked = if connecting {
         match crate::posture_io::requested(rest) {
@@ -338,12 +343,6 @@ pub fn cmd(rest: &[String]) -> std::process::ExitCode {
         );
         return std::process::ExitCode::from(2);
     }
-    let stripped = if connecting {
-        crate::posture_io::without_posture_flags(rest)
-    } else {
-        rest.to_vec()
-    };
-    let rest = stripped.as_slice();
     if rest.first().map(String::as_str) != Some("auto-connect") {
         if let Err(error) = agents_ops::validate_args(rest) {
             eprintln!("innerwarden agents: {error}");
@@ -366,7 +365,7 @@ pub fn cmd(rest: &[String]) -> std::process::ExitCode {
     // guard that screens it: the person's, never a command an AI agent's
     // shell runs (live gate of Active Defence 0.17.4, G1). The guard refuses
     // the agent running it; this holds where the guard cannot see the call.
-    if lowers_a_guard(original) && crate::suppress_io::in_agent_shell() {
+    if lowers_a_guard(rest) && crate::suppress_io::in_agent_shell() {
         eprintln!(
             "innerwarden agents: refused inside an AI agent's shell. Disconnecting an agent, \
              or connecting it in monitor or with --guard, lowers the guard that screens it, so \
@@ -374,33 +373,12 @@ pub fn cmd(rest: &[String]) -> std::process::ExitCode {
         );
         return std::process::ExitCode::from(1);
     }
-    if lowers_a_guard(original) && !crate::suppress_io::may_widen(operator) {
+    if lowers_a_guard(rest) && !crate::suppress_io::may_widen(operator) {
         return crate::suppress_io::refuse_lowering_without_terminal(
             "agents",
             "Disconnecting an agent, or connecting it in monitor or with --guard,",
         );
     }
-    // A connect from an AI agent's shell that names no mode writes the line
-    // in enforce, which over a line that also refuses `review` refuses
-    // less. Run there, it keeps `--block-review`: only the person, from
-    // their own terminal, takes it off.
-    let kept: Vec<String>;
-    let rest = if connecting
-        && crate::suppress_io::in_agent_shell()
-        && !rest
-            .iter()
-            .any(|a| a == "--monitor" || a == "--block-review" || a == "--strict")
-        && any_wiring_blocks_review(&home)
-    {
-        kept = rest
-            .iter()
-            .cloned()
-            .chain(std::iter::once("--block-review".to_string()))
-            .collect();
-        kept.as_slice()
-    } else {
-        rest
-    };
     let mutating = matches!(
         rest.first().map(String::as_str),
         Some("connect" | "disconnect")
@@ -455,6 +433,9 @@ pub fn cmd(rest: &[String]) -> std::process::ExitCode {
                 return std::process::ExitCode::from(1);
             }
         }
+    } else if rest.is_empty() || rest == ["list"] {
+        let plugin = crate::status::openclaw_plugin_own_mode(&home);
+        agents_ops::list_with_openclaw_plugin(&home, plugin.map(|mode| mode.as_str()))
     } else {
         agents_ops::run_outcome(&home, rest)
     };
@@ -490,6 +471,17 @@ pub fn cmd(rest: &[String]) -> std::process::ExitCode {
     {
         println!();
         for line in crate::openclaw_guard_io::status_lines(&home) {
+            println!("{line}");
+        }
+    }
+    // Whether a refusal of Pro's guardian reaches each agent, where Pro is
+    // installed or its second check is on.
+    if matches!(rest.first().map(String::as_str), None | Some("list"))
+        && crate::guardian_reach::worth_saying()
+    {
+        println!();
+        let rows = agents_ops::rows(&home);
+        for line in crate::guardian_reach::lines(&crate::guardian_reach::host_reach(&home, &rows)) {
             println!("{line}");
         }
     }
@@ -584,9 +576,10 @@ pub(crate) fn help_text() -> String {
     let p = crate::prog();
     format!(
         "{p} agents [list]\n\
-         {p} agents connect [<name>|--all] [--monitor|--strict|--guard|--block-review] [--operator]\n\
+         {p} agents connect [<name>|--all] [--monitor|--enforce|--strict|--guard|--block-review] [--operator]\n\
          {p} agents disconnect [<name>|--all] [--operator]\n\
          {p} agents auto-connect [--monitor|--off|status]\n\
+         {p} agents guardian [--connect]\n\
          {decisions}\n\
          \n  \
          Find the AI agents on this machine and wire the guard into them.\n  \
@@ -596,13 +589,21 @@ pub(crate) fn help_text() -> String {
          cloud's metadata service, a library preloaded from a temp folder and\n  \
          download-and-run; every other deny or\n  \
          review runs with a one-line warning and is recorded. An install from an\n  \
-         earlier version keeps refusing every deny.\n  \
+         earlier version keeps refusing every deny. An agent already connected\n  \
+         keeps the mode it has: only a flag below changes it.\n  \
+         --enforce       turn a connected agent in monitor on; one stricter stays\n  \
          --strict        refuse every deny and every review (the --block-review\n  \
          \x20               wiring of earlier versions' --strict)\n  \
          --guard         move a strict install to the default hook posture (your terminal only)\n  \
          --block-review  refuse every review too\n  \
-         --monitor       record every call and refuse nothing\n  \
+         --monitor       record every call and refuse nothing the guard's rules decide;\n  \
+         \x20               a refusal of InnerWarden Pro's guardian (its second check,\n  \
+         \x20               while Pro has it in enforce) is still refused\n  \
          --operator      for a person's script without a terminal, outside an agent's shell\n  \
+         guardian says, for each agent, whether a refusal of InnerWarden Pro's\n  \
+         guardian reaches it and why not; --connect first connects, in monitor,\n  \
+         each agent the hook asks that has no hook of ours yet (a connected one\n  \
+         keeps its mode).\n  \
          Automatic setup is opt-in and monitor-only; unknown flags fail without\n  \
          changing anything.\n  \
          approve, profile, allow and revoke record your decisions about a type of\n  \
@@ -639,6 +640,9 @@ pub(crate) fn openclaw_mode_asked(
     if rest.iter().any(|a| a == "--monitor") {
         return Some(Mode::Monitor);
     }
+    if posture.is_none() && rest.iter().any(|a| a == "--enforce") {
+        return Some(Mode::Enforce);
+    }
     match posture? {
         Posture::Strict => Some(Mode::Strict),
         Posture::Default => Some(Mode::Default),
@@ -654,6 +658,7 @@ fn openclaw_guard_lines(
     rest: &[String],
     posture: Option<innerwarden_agent_guard::posture::Posture>,
 ) -> Vec<String> {
+    use crate::openclaw_guard::Mode;
     use crate::openclaw_guard_io as guard;
     if !names_openclaw(rest) {
         return Vec::new();
@@ -669,6 +674,11 @@ fn openclaw_guard_lines(
             let mut installed = guard::install(home, &agents_ops::guard_bin());
             if let Some(asked) = openclaw_mode_asked(rest, posture) {
                 if let guard::Installed::Enabled { mode, .. } = &mut installed {
+                    // Its `strict` refuses more than enforce does.
+                    let asked = match (asked, *mode) {
+                        (Mode::Enforce, Mode::Strict) => Mode::Strict,
+                        _ => asked,
+                    };
                     match guard::set_mode(home, asked) {
                         Ok(_) => *mode = asked,
                         Err(error) => installed = guard::Installed::Failed(error),
@@ -696,6 +706,7 @@ fn mode_set_by(
         Some("connect") => match posture {
             Some(innerwarden_agent_guard::posture::Posture::Strict) => Some("block-review"),
             Some(innerwarden_agent_guard::posture::Posture::Default) => Some("enforce"),
+            None if rest.iter().any(|a| a == "--enforce") => Some("enforce"),
             None => None,
         },
         _ => None,

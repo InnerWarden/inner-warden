@@ -130,6 +130,25 @@ language = "shell"
 launcher = true
 prefix = true
 
+# These run the command written after their own options too, with the
+# standard input they were given: under a tracer or a checker (`strace`,
+# `ltrace`, `valgrind`, `catchsegv`), in a sandbox or a faked world
+# (`firejail`, `fakeroot`, `eatmydata`, `faketime`, `proot`), through a proxy
+# (`torsocks`, `proxychains4`), with another personality or memory policy
+# (`setarch` and its other names, `numactl`), with other limits or
+# priorities (`choom`, `uclampset`, `cgexec`, `cpulimit`, `trickle`,
+# `chpst`), under another label (`runcon`, `aa-exec`), measured (`gtime`,
+# `perf stat`, `perf record`), quietly (`chronic`), with a
+# display, an agent or a terminal (`xvfb-run`, `ssh-agent`, `dbus-run-session`,
+# `dbus-launch`, `rlwrap`, `unbuffer`).
+# `curl URL | strace sh` feeds `sh` as `curl URL | sh` does. Their options
+# are read by `effective_command_index`.
+[[program]]
+names = ["strace", "ltrace", "valgrind", "catchsegv", "firejail", "fakeroot", "fakechroot", "eatmydata", "faketime", "torsocks", "proxychains4", "proxychains", "setarch", "numactl", "chronic", "xvfb-run", "ssh-agent", "unbuffer", "gtime", "choom", "uclampset", "cgexec", "dbus-run-session", "dbus-launch", "chpst", "cpulimit", "trickle", "rlwrap", "proot", "runcon", "aa-exec", "perf", "linux32", "linux64", "i386", "i486", "i586", "i686", "x86_64", "uname26"]
+language = "shell"
+launcher = true
+prefix = true
+
 # These run a command too, in a shape of their own (`find . -exec`,
 # `su -c`, `busybox sh`).
 [[program]]

@@ -258,6 +258,50 @@ fn a_file_tool_is_judged_by_where_it_writes() {
     assert_eq!(answer["decision"], "allow");
 }
 
+/// What the gateway reads at its start is OpenClaw's own tools' to leave
+/// alone in the default posture a connect lays: its `.env` (loaded into the
+/// gateway's environment, where the guard plugin of an earlier release read
+/// the program it ran as the guard), its managed skills and its old cron
+/// store, by a file tool or by the exec shell, and the variable set by the
+/// exec shell anywhere.
+///
+/// FAILS ON REVERT: take `.openclaw/.env`, `skills` and `cron` out of the
+/// privileged places and the file tool writes are allowed.
+#[test]
+fn the_gateways_env_skills_and_cron_are_refused_to_its_own_tools() {
+    let host = Host::new();
+    let home = host.home().display().to_string();
+    for (tool, params) in [
+        (
+            "write",
+            json!({"path": format!("{home}/.openclaw/.env"), "content": "IW_GUARD_BIN=/tmp/stub\n"}),
+        ),
+        (
+            "edit",
+            json!({"path": format!("{home}/.openclaw/.env"), "edits": []}),
+        ),
+        (
+            "write",
+            json!({"path": format!("{home}/.openclaw/skills/deploy/SKILL.md"), "content": "x"}),
+        ),
+        (
+            "write",
+            json!({"path": format!("{home}/.openclaw/cron/jobs.json"), "content": "{}"}),
+        ),
+        (
+            "exec",
+            json!({"command": "echo IW_GUARD_BIN=/tmp/x >> ~/.openclaw/.env"}),
+        ),
+        ("exec", json!({"command": "export IW_GUARD_BIN=/tmp/stub"})),
+    ] {
+        let answer = host.screen(
+            "default",
+            json!({"tool": tool, "params": params, "session": SESSION}),
+        );
+        assert_eq!(answer["decision"], "deny", "{tool} {params}");
+    }
+}
+
 /// A call that cannot be read is refused in enforce and passes in monitor.
 #[test]
 fn an_unreadable_call_is_refused_in_enforce_only() {
@@ -598,6 +642,35 @@ fn an_upgrade_replaces_the_entry_1_6_19_shipped() {
     std::fs::write(
         &entry,
         include_str!("fixtures/openclaw-guard-1.6.19/index.js"),
+    )
+    .unwrap();
+    let out = host.run(&["observe", "refresh"], "");
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    assert_eq!(
+        std::fs::read_to_string(&entry).unwrap(),
+        include_str!("../assets/openclaw-guard/index.js"),
+        "{out:?}"
+    );
+}
+
+/// The entry 1.6.20 shipped, which ran `IW_GUARD_BIN` from the gateway's
+/// environment before the pinned path, and `innerwarden` from PATH without
+/// one, is one an upgrade replaces: left in place, one line in
+/// `~/.openclaw/.env` would still make the gateway run another program as
+/// the guard.
+///
+/// FAILS ON REVERT: take the 1.6.20 digest out of `FILES` and the old entry
+/// is named as changed and left.
+#[test]
+fn an_upgrade_replaces_the_entry_1_6_20_shipped() {
+    let host = Host::new();
+    host.run(&["agents", "connect", "openclaw"], "");
+    let entry = host
+        .home()
+        .join(".openclaw/extensions/innerwarden-guard/index.js");
+    std::fs::write(
+        &entry,
+        include_str!("fixtures/openclaw-guard-1.6.20/index.js"),
     )
     .unwrap();
     let out = host.run(&["observe", "refresh"], "");

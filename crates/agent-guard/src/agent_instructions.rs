@@ -60,12 +60,17 @@ pub(crate) const INSTRUCTION_MARKDOWN_FOLDERS: &[&str] = &[
     ".codex/prompts/",
 ];
 
-/// Whether `path` names a file an agent reads as its instructions.
+/// Whether `path` names a file an agent reads as its instructions, read
+/// as the file system reads it ([`normalized`]): `.claude//commands/x.md`,
+/// `.claude/./skills/a/SKILL.md` and `.claude/x/../commands/x.md` are
+/// `.claude/commands/x.md`.
 pub fn is_instruction_file(path: &str) -> bool {
-    let lower = path
-        .trim_matches(|c: char| c == '"' || c == '\'')
-        .to_ascii_lowercase()
-        .replace('\\', "/");
+    let lower = normalized(
+        &path
+            .trim_matches(|c: char| c == '"' || c == '\'')
+            .to_ascii_lowercase()
+            .replace('\\', "/"),
+    );
     let name = lower.rsplit('/').next().unwrap_or(&lower);
     let in_folder =
         |folder: &&str| lower.starts_with(folder) || lower.contains(&format!("/{folder}"));
@@ -73,6 +78,52 @@ pub fn is_instruction_file(path: &str) -> bool {
         || name.ends_with(".instructions.md")
         || INSTRUCTION_FOLDERS.iter().any(in_folder)
         || (name.ends_with(".md") && INSTRUCTION_MARKDOWN_FOLDERS.iter().any(in_folder))
+}
+
+/// A path as the file system reads it, by its text: a repeated `/` is one,
+/// a `.` part is nothing, and a `..` part takes off the part before it (a
+/// `..` with nothing before it is kept). A leading `/` stays.
+pub(crate) fn normalized(path: &str) -> String {
+    let absolute = path.starts_with('/');
+    let mut parts: Vec<&str> = Vec::new();
+    for part in path.split('/') {
+        match part {
+            "" | "." => {}
+            ".." if parts.last().is_some_and(|last| *last != "..") => {
+                parts.pop();
+            }
+            part => parts.push(part),
+        }
+    }
+    let joined = parts.join("/");
+    if absolute {
+        format!("/{joined}")
+    } else {
+        joined
+    }
+}
+
+/// Whether `path` is an agent's instruction file of the whole account
+/// ([`is_instruction_file`] under the home's own folders: `~/.claude/`,
+/// `~/.codex/`, `~/.gemini/`, ...): read by every session in every project.
+/// The home is `~`, `$HOME`, `${HOME}` or `home` written out.
+pub(crate) fn is_global_instruction_file(path: &str, home: Option<&str>) -> bool {
+    if !is_instruction_file(path) {
+        return false;
+    }
+    let path = path.trim_matches(|c: char| c == '"' || c == '\'');
+    let under_home = ["~/", "$HOME/", "${HOME}/"]
+        .iter()
+        .find_map(|prefix| path.strip_prefix(prefix))
+        .map(str::to_string)
+        .or_else(|| {
+            let home = home?.trim_end_matches('/');
+            let path = normalized(path);
+            path.strip_prefix(home)?
+                .strip_prefix('/')
+                .map(str::to_string)
+        });
+    under_home.is_some_and(|rest| normalized(&rest).starts_with('.'))
 }
 
 /// The line a shell runs from its `-c` (`-lc`, `-ec`): the first operand
@@ -271,19 +322,28 @@ fn reads_message_from_stdin(head: &str) -> bool {
 
 /// Whether a line mentions an instruction file at all: the cheap test
 /// before it is parsed. Read with the quotes and backslashes the shell takes
-/// out of a word taken out first (and the `$` that opens a `$'...'`):
-/// `CLAU""DE.md`, `CLAU\DE.md` and `CLAU$'D'E.md` are `CLAUDE.md` to the
-/// shell, and the parse after this reads them so.
+/// out of a word taken out first (and the `$` that opens a `$'...'` or a
+/// `$"..."`): `CLAU""DE.md`, `CLAU\DE.md`, `CLAU$'D'E.md` and `CLAU$""DE.md`
+/// are `CLAUDE.md` to the shell, and the parse after this reads them so.
 pub(crate) fn mentions_one(content: &str) -> bool {
     let lower = content
         .replace("$'", "'")
+        .replace("$\"", "\"")
         .replace(['"', '\'', '\\'], "")
         .to_ascii_lowercase();
-    INSTRUCTION_NAMES
-        .iter()
-        .chain(INSTRUCTION_FOLDERS)
-        .chain(INSTRUCTION_MARKDOWN_FOLDERS)
-        .any(|name| lower.contains(name.trim_end_matches('/')))
+    // A folder is mentioned in its parts too: `.claude//commands`,
+    // `.claude/./commands`, or `.claude` for a `cd` and `commands/x.md`
+    // after it ([`is_instruction_file`] reads the path the parse finds).
+    INSTRUCTION_NAMES.iter().any(|name| lower.contains(name))
+        || INSTRUCTION_FOLDERS
+            .iter()
+            .chain(INSTRUCTION_MARKDOWN_FOLDERS)
+            .any(|folder| {
+                folder
+                    .trim_end_matches('/')
+                    .split('/')
+                    .all(|part| lower.contains(part))
+            })
         || lower.contains(".instructions.md")
 }
 

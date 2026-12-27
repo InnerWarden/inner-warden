@@ -18,6 +18,7 @@ use crate::agents::{
     canonical, connect_targets, summarize_discovered, AgentStatus, ConfigFormat, DiscoveryEvidence,
     GuardMode, KnownDiscovery, ProfileConfig, KNOWN,
 };
+use crate::mode_asked::{LineMode, ModeAsked, Settled};
 use crate::signatures::SignatureIndex;
 use crate::{detect, hermes_hook, hook, mcp_wire, mcp_wire_toml, mcp_wire_yaml};
 
@@ -1478,6 +1479,16 @@ impl ConnectResult {
         }
     }
 
+    /// The result with `note` under its line; a failed one keeps its own
+    /// words, since nothing was written.
+    fn noting(mut self, note: Option<String>) -> Self {
+        if let (true, Some(note)) = (self.configured(), note) {
+            self.line.push('\n');
+            self.line.push_str(&note);
+        }
+        self
+    }
+
     pub fn configured(&self) -> bool {
         matches!(
             self.effect,
@@ -1489,7 +1500,8 @@ impl ConnectResult {
 /// Wire ONE agent by its best mechanism and return a structured outcome.
 /// `strict` also blocks `review` (hook only). `monitor` selects observe-only
 /// behavior; existing wiring is reconfigured in place so mode changes never
-/// stack wrappers.
+/// stack wrappers. Neither names no mode: wiring already there keeps the one
+/// it has ([`ModeAsked`]).
 pub fn connect_one_result(
     home: &Path,
     r: &AgentStatus,
@@ -1497,7 +1509,17 @@ pub fn connect_one_result(
     strict: bool,
     monitor: bool,
 ) -> ConnectResult {
-    connect_one_result_with_link_policy(home, r, guard_bin, strict, monitor, false)
+    connect_one_result_asked(home, r, guard_bin, ModeAsked::from_flags(strict, monitor))
+}
+
+/// [`connect_one_result`], told what is asked of the mode.
+pub fn connect_one_result_asked(
+    home: &Path,
+    r: &AgentStatus,
+    guard_bin: &str,
+    asked: ModeAsked,
+) -> ConnectResult {
+    connect_one_result_with_link_policy(home, r, guard_bin, asked, false)
 }
 
 /// Background/automatic wiring variant. It has the same monitor invariant at
@@ -1509,15 +1531,15 @@ pub fn connect_one_result_automatic(
     strict: bool,
     monitor: bool,
 ) -> ConnectResult {
-    connect_one_result_with_link_policy(home, r, guard_bin, strict, monitor, true)
+    let asked = ModeAsked::Exactly(LineMode::from_flags(strict, monitor));
+    connect_one_result_with_link_policy(home, r, guard_bin, asked, true)
 }
 
 fn connect_one_result_with_link_policy(
     home: &Path,
     r: &AgentStatus,
     guard_bin: &str,
-    strict: bool,
-    monitor: bool,
+    asked: ModeAsked,
     reject_symlinks: bool,
 ) -> ConnectResult {
     // Hermes's hook goes in on a connect a person ran, never by automatic
@@ -1533,7 +1555,7 @@ fn connect_one_result_with_link_policy(
                 ),
             )
         } else {
-            connect_hermes(home, &r.name, guard_bin, strict, monitor)
+            connect_hermes(home, &r.name, guard_bin, asked)
         };
     }
     // Codex and Gemini get their blocking hook with the proxy, on a connect a
@@ -1541,9 +1563,9 @@ fn connect_one_result_with_link_policy(
     // prints for these two agents is what it was.
     match hook_spec_of(r) {
         Some(spec) if !reject_symlinks => {
-            connect_hook_and_proxy(home, r, spec, guard_bin, strict, monitor, false)
+            connect_hook_and_proxy(home, r, spec, guard_bin, asked, false)
         }
-        _ => connect_by_one_mechanism(home, r, guard_bin, strict, monitor, reject_symlinks),
+        _ => connect_by_one_mechanism(home, r, guard_bin, asked, reject_symlinks),
     }
 }
 
@@ -1565,9 +1587,11 @@ pub fn switch_mode_one_result(
     strict: bool,
     monitor: bool,
 ) -> ConnectResult {
+    // A switch always names its mode.
+    let asked = ModeAsked::Exactly(LineMode::from_flags(strict, monitor));
     if r.name == hermes_hook::AGENT {
         return if hermes_hook::state(home, None).installed() {
-            connect_hermes(home, &r.name, guard_bin, strict, monitor)
+            connect_hermes(home, &r.name, guard_bin, asked)
         } else {
             ConnectResult::new(
                 ConnectEffect::Skipped,
@@ -1577,24 +1601,18 @@ pub fn switch_mode_one_result(
     }
     match hook_spec_of(r) {
         Some(spec) if agent_hooks::state(home, spec, None).installed() => {
-            connect_hook_and_proxy(home, r, spec, guard_bin, strict, monitor, true)
+            connect_hook_and_proxy(home, r, spec, guard_bin, asked, true)
         }
-        _ => connect_by_one_mechanism(home, r, guard_bin, strict, monitor, false),
+        _ => connect_by_one_mechanism(home, r, guard_bin, asked, false),
     }
 }
 
 /// Wire Hermes Agent's hook ([`hermes_hook`]) in the mode asked for, and say
 /// where it stands after: on only when Hermes runs it, with what it screens
 /// and what it does not.
-fn connect_hermes(
-    home: &Path,
-    name: &str,
-    guard_bin: &str,
-    strict: bool,
-    monitor: bool,
-) -> ConnectResult {
-    let changed = match hermes_hook::install(home, Path::new(guard_bin), strict, monitor) {
-        Ok(changed) => changed,
+fn connect_hermes(home: &Path, name: &str, guard_bin: &str, asked: ModeAsked) -> ConnectResult {
+    let (changed, settled) = match hermes_hook::install_asked(home, Path::new(guard_bin), asked) {
+        Ok(done) => done,
         Err(error) => {
             return ConnectResult::new(ConnectEffect::Failed, format!("  {name} - failed: {error}"))
         }
@@ -1602,6 +1620,7 @@ fn connect_hermes(
     let path_env = std::env::var_os("PATH");
     let state = hermes_hook::state(home, path_env.as_deref());
     let mut lines = vec![format!("  {name} - {}", hermes_hook::state_line(&state))];
+    lines.extend(kept_line(settled, "its hook"));
     let effect = match (&state, changed) {
         (hermes_hook::State::On { .. }, true) => ConnectEffect::Connected,
         (hermes_hook::State::On { .. }, false) => ConnectEffect::Unchanged,
@@ -1623,6 +1642,88 @@ fn connect_hermes(
         )),
     }
     ConnectResult::new(effect, lines.join("\n"))
+}
+
+/// The line under an agent's own that says a mode was kept
+/// ([`Settled::line`]).
+fn kept_line(settled: Settled, what: &str) -> Option<String> {
+    settled.line(what).map(|line| format!("      {line}"))
+}
+
+/// The mode the row's MCP wrappers are in, as [`ModeAsked::settle`] reads
+/// it: `None` for a row with no wrapper of ours, and `Err` for one whose mode
+/// does not read.
+type WrappersThere = Option<Result<Vec<LineMode>, ()>>;
+
+/// The mode wrappers of ours are left in. `None` where one's mode does not
+/// read and the run names none: nothing says whether a mode written over it
+/// would refuse less, so its file is left as it is ([`unread_wrapper`]).
+fn settle_wrappers(asked: ModeAsked, there: WrappersThere) -> Option<Settled> {
+    match (there, asked) {
+        (Some(Err(())), ModeAsked::Keep | ModeAsked::AtLeastEnforce) => None,
+        (Some(Ok(modes)), _) => Some(asked.settle(modes)),
+        _ => Some(asked.settle([])),
+    }
+}
+
+/// What a connect answers for [`settle_wrappers`]'s `None`.
+fn unread_wrapper(name: &str, path: &Path) -> ConnectResult {
+    ConnectResult::new(
+        ConnectEffect::Failed,
+        format!(
+            "  {name} - failed: the mode of an InnerWarden MCP wrapper in {} could not be read, \
+             so the file was left as it is; correct its `--mode`, or name one yourself with \
+             `--guard` or `--monitor`",
+            path.display()
+        ),
+    )
+}
+
+/// [`WrappersThere`] of a JSON client's servers, or Goose's read as them.
+fn wrappers_there(config: &Value) -> WrappersThere {
+    use mcp_wire::WiringMode::{Enforce, Mixed, Monitor};
+    mcp_wire::has_guard_wiring(config).then(|| match mcp_wire::guarded_mode(config) {
+        Some(Monitor) => Ok(vec![LineMode::Monitor]),
+        Some(Enforce) => Ok(vec![LineMode::Enforce]),
+        Some(Mixed) => Ok(vec![LineMode::Monitor, LineMode::Enforce]),
+        None => Err(()),
+    })
+}
+
+/// [`WrappersThere`] of Codex's servers.
+fn wrappers_there_toml(config: &toml_edit::DocumentMut) -> WrappersThere {
+    use mcp_wire_toml::WiringMode::{Enforce, Mixed, Monitor};
+    mcp_wire_toml::has_guard_wiring_toml(config).then(|| {
+        match mcp_wire_toml::guarded_mode_toml(config) {
+            Some(Monitor) => Ok(vec![LineMode::Monitor]),
+            Some(Enforce) => Ok(vec![LineMode::Enforce]),
+            Some(Mixed) => Ok(vec![LineMode::Monitor, LineMode::Enforce]),
+            None => Err(()),
+        }
+    })
+}
+
+/// What is asked of an agent's hook and of its wrappers by a connect that
+/// names no mode, when only one of the two is there and it is in monitor:
+/// the other is written in monitor too. Agents were wired by the proxy alone
+/// before they had a hook, and a reconnect that adds the hook in enforce
+/// would start refusing on an agent left in monitor.
+fn asked_of_each(
+    home: &Path,
+    r: &AgentStatus,
+    spec: &HookSpec,
+    asked: ModeAsked,
+) -> (ModeAsked, ModeAsked) {
+    if asked != ModeAsked::Keep {
+        return (asked, asked);
+    }
+    let monitor = ModeAsked::Exactly(LineMode::Monitor);
+    let hook = agent_hooks::mode_there(home, spec);
+    match (hook, mcp_has_guard_wiring(home, r)) {
+        (None, true) if mcp_guard_mode(home, r) == Some(GuardMode::Monitor) => (monitor, asked),
+        (Some(LineMode::Monitor), false) => (asked, monitor),
+        _ => (asked, asked),
+    }
 }
 
 /// The words a connect says when an agent has no server the proxy carries.
@@ -1739,22 +1840,21 @@ fn connect_hook_and_proxy(
     r: &AgentStatus,
     spec: &HookSpec,
     guard_bin: &str,
-    strict: bool,
-    monitor: bool,
+    asked: ModeAsked,
     mode_switch: bool,
 ) -> ConnectResult {
     let codex = agent_hooks::codex_to_ask(home);
+    let (hook_asked, proxy_asked) = asked_of_each(home, r, spec, asked);
     let hooked = agent_hooks::connect_noting_write(
         home,
         spec,
         Path::new(guard_bin),
-        strict,
-        monitor,
+        hook_asked,
         codex.as_deref(),
     );
     // An agent with no MCP config here (Antigravity) gets its hook alone.
     let proxy = if spec.has_mcp_config() {
-        connect_by_one_mechanism(home, r, guard_bin, strict, monitor, false)
+        connect_by_one_mechanism(home, r, guard_bin, proxy_asked, false)
     } else {
         ConnectResult::new(
             ConnectEffect::Skipped,
@@ -1770,6 +1870,7 @@ fn connect_hook_and_proxy(
     let mut hook_stopped = None;
     let hook_effect = match &hooked {
         Ok(connected) => {
+            let (strict, monitor) = connected.settled.flags();
             lines.push(agent_hooks::connect_line(
                 &r.name,
                 spec,
@@ -1777,6 +1878,7 @@ fn connect_hook_and_proxy(
                 strict,
                 monitor,
             ));
+            lines.extend(kept_line(connected.settled, "its hook"));
             // What the write did beside the hook itself: a hook of the
             // person's that moved, a yes from Codex that status cannot read.
             lines.extend(
@@ -1860,12 +1962,12 @@ fn connect_by_one_mechanism(
     home: &Path,
     r: &AgentStatus,
     guard_bin: &str,
-    strict: bool,
-    monitor: bool,
+    asked: ModeAsked,
     reject_symlinks: bool,
 ) -> ConnectResult {
+    let (strict, monitor) = asked.settle([]).flags();
     if r.hookable {
-        let installed: Result<bool, String> = if reject_symlinks {
+        let installed: Result<Option<Settled>, String> = if reject_symlinks {
             hook::install_hook_no_symlinks(
                 home,
                 &r.name,
@@ -1874,17 +1976,21 @@ fn connect_by_one_mechanism(
                 strict,
                 monitor,
             )
-            .map(|result| matches!(result, hook::AutomaticHookInstall::Installed(_)))
+            .map(|result| match result {
+                hook::AutomaticHookInstall::Installed(_) => Some(asked.settle([])),
+                hook::AutomaticHookInstall::SkippedExisting => None,
+            })
         } else {
-            hook::install_hook(home, &r.name, None, Path::new(guard_bin), strict, monitor)
-                .map(|_| true)
+            hook::install_hook_asked(home, &r.name, None, Path::new(guard_bin), asked)
+                .map(|report| Some(report.settled))
         };
         return match installed {
-            Ok(false) => ConnectResult::new(
+            Ok(None) => ConnectResult::new(
                 ConnectEffect::Skipped,
                 format!("  {} - existing hook wiring left unchanged", r.name),
             ),
-            Ok(true) => {
+            Ok(Some(settled)) => {
+                let (strict, monitor) = settled.flags();
                 let mode = if monitor {
                     ", monitor (records, never blocks)"
                 } else if strict {
@@ -1900,8 +2006,8 @@ fn connect_by_one_mechanism(
                 // that is a change. `reconciler_repairs_hooks_without_promoting_a_wrong_matcher_mode`
                 // caught it, expecting connected=1 and getting 0.
                 //
-                // `Ok(true)` here already means bytes were written. The genuine
-                // no-op has its own arm above (`Ok(false)` -> Skipped, "existing
+                // `Ok(Some)` here already means bytes were written. The genuine
+                // no-op has its own arm above (`Ok(None)` -> Skipped, "existing
                 // hook wiring left unchanged"), so the distinction the user needs
                 // is carried by the LISTING showing the mode, not by weakening
                 // this signal.
@@ -1909,6 +2015,7 @@ fn connect_by_one_mechanism(
                     ConnectEffect::Connected,
                     format!("  {} - connected (PreToolUse hook{mode})", r.name),
                 )
+                .noting(kept_line(settled, "its hook"))
             }
             Err(e) => {
                 ConnectResult::new(ConnectEffect::Failed, format!("  {} - failed: {e}", r.name))
@@ -1961,6 +2068,8 @@ fn connect_by_one_mechanism(
                 ),
             );
         }
+        let settled = settle_wrappers(asked, wrappers_there(&cfg));
+        let monitor = settled.is_some_and(|settled| settled.mode == LineMode::Monitor);
         // Every wrapper names this agent, so the decisions its proxy records
         // say which agent asked (`--label`/`--agent`, see `mcp_wire::naming`).
         // A wrapper an earlier release wrote gains the name here, on a connect
@@ -2008,7 +2117,10 @@ fn connect_by_one_mechanism(
                 ),
             );
         }
-        return match write_json(home, &path, &wrapped, &source, reject_symlinks) {
+        let Some(settled) = settled else {
+            return unread_wrapper(&r.name, &path);
+        };
+        let wrote = match write_json(home, &path, &wrapped, &source, reject_symlinks) {
             Ok(()) if n == 0 => ConnectResult::new(
                 ConnectEffect::Unchanged,
                 format!(
@@ -2030,6 +2142,7 @@ fn connect_by_one_mechanism(
                 ConnectResult::new(ConnectEffect::Failed, format!("  {} - failed: {e}", r.name))
             }
         };
+        return wrote.noting(kept_line(settled, "its MCP servers"));
     }
     if let Some(rel) = &r.mcp_toml {
         // Codex: wrap the [mcp_servers.*] tables in ~/.codex/config.toml
@@ -2079,6 +2192,8 @@ fn connect_by_one_mechanism(
                 ),
             );
         }
+        let settled = settle_wrappers(asked, wrappers_there_toml(&doc));
+        let monitor = settled.is_some_and(|settled| settled.mode == LineMode::Monitor);
         // Automatic setup wraps only local servers; a server reached by URL
         // goes through the proxy on a connect a person runs, except one Codex
         // signs in to by itself (`codex mcp login`): through the proxy Codex
@@ -2131,6 +2246,9 @@ fn connect_by_one_mechanism(
                 ),
             );
         }
+        let Some(settled) = settled else {
+            return unread_wrapper(&r.name, &path);
+        };
         // A server reached by URL the proxy does not carry is named, with
         // the key that keeps it out, as Goose's line names its own.
         let unscreened = mcp_wire_toml::unscreened_remote_toml(&doc);
@@ -2147,7 +2265,7 @@ fn connect_by_one_mechanism(
             "; the Codex hook, when it is on, judges calls to those servers with the proxy's rules"
         };
         let judged_by_hook = format!("{judged_by_hook}{signed_in}");
-        return match write_toml(home, &path, &doc, &source, reject_symlinks) {
+        let wrote = match write_toml(home, &path, &doc, &source, reject_symlinks) {
             Ok(()) if n == 0 => ConnectResult::new(
                 ConnectEffect::Unchanged,
                 format!(
@@ -2169,6 +2287,7 @@ fn connect_by_one_mechanism(
                 ConnectResult::new(ConnectEffect::Failed, format!("  {} - failed: {e}", r.name))
             }
         };
+        return wrote.noting(kept_line(settled, "its MCP servers"));
     }
     if let Some(rel) = &r.mcp_yaml {
         // Goose: wrap the stdio `extensions` in ~/.config/goose/config.yaml,
@@ -2246,6 +2365,8 @@ fn connect_by_one_mechanism(
                 ),
             );
         }
+        let settled = settle_wrappers(asked, wrappers_there(&cfg));
+        let monitor = settled.is_some_and(|settled| settled.mode == LineMode::Monitor);
         // Automatic setup wraps only local servers; a remote extension goes
         // through the proxy on a connect a person runs.
         let (wrapped, n, fully_guarded) = if reject_symlinks {
@@ -2267,6 +2388,9 @@ fn connect_by_one_mechanism(
                 ),
             );
         }
+        let Some(settled) = settled else {
+            return unread_wrapper(&r.name, &path);
+        };
         if let Err(error) = doc.apply(&wrapped) {
             return ConnectResult::new(
                 ConnectEffect::Failed,
@@ -2276,7 +2400,7 @@ fn connect_by_one_mechanism(
         // A remote extension this connect carried is screened now: the line
         // names only those still outside the proxy.
         let unscreened = yaml_unscreened_line(&doc);
-        return match write_yaml(home, &path, &doc, &source, reject_symlinks) {
+        let wrote = match write_yaml(home, &path, &doc, &source, reject_symlinks) {
             Ok(()) if n == 0 => ConnectResult::new(
                 ConnectEffect::Unchanged,
                 format!(
@@ -2300,6 +2424,7 @@ fn connect_by_one_mechanism(
                 ConnectResult::new(ConnectEffect::Failed, format!("  {} - failed: {e}", r.name))
             }
         };
+        return wrote.noting(kept_line(settled, "its MCP servers"));
     }
     ConnectResult::new(
         ConnectEffect::Skipped,
@@ -2454,12 +2579,39 @@ fn nothing_detected_lines() -> Vec<String> {
     ]
 }
 
+/// `innerwarden agents list` with the mode of the plugin that judges
+/// OpenClaw's own tools, which the CLI reads (`None`: no plugin screens them).
+pub fn list_with_openclaw_plugin(home: &Path, plugin: Option<&str>) -> RunOutcome {
+    RunOutcome {
+        lines: list_lines_with(home, &rows(home), plugin),
+        configured: 0,
+    }
+}
+
+/// The listing's words for an OpenClaw whose own tools the plugin judges, and
+/// whether work is left: a local MCP server outside the proxy still is. With
+/// none to carry, the plugin is all there is to wire.
+fn openclaw_label(home: &Path, r: &AgentStatus, plugin: &str) -> (String, bool) {
+    if r.guarded {
+        (format!("✓ guarded (plugin + proxy, {plugin})"), false)
+    } else if status_has_unguarded_server(home, r) || mcp_has_guard_wiring(home, r) {
+        (format!("partly guarded (plugin, {plugin})"), true)
+    } else {
+        (format!("✓ guarded (plugin, {plugin})"), false)
+    }
+}
+
 fn list_lines(home: &Path) -> Vec<String> {
     list_lines_of(home, &rows(home))
 }
 
 /// The listing of `rows`, with each row's wiring read back from `home`.
 fn list_lines_of(home: &Path, rows: &[AgentStatus]) -> Vec<String> {
+    list_lines_with(home, rows, None)
+}
+
+/// [`list_lines_of`], with the mode of OpenClaw's guard plugin.
+fn list_lines_with(home: &Path, rows: &[AgentStatus], plugin: Option<&str>) -> Vec<String> {
     let mut out = Vec::new();
     if rows.is_empty() {
         out.extend(nothing_detected_lines());
@@ -2478,15 +2630,26 @@ fn list_lines_of(home: &Path, rows: &[AgentStatus]) -> Vec<String> {
         // file changes run unscreened until it is.
         let hooks: Vec<_> = rows.iter().map(|r| hook_state(home, r)).collect();
         let hook_off = |row: usize| hooks[row].as_ref().is_some_and(|(_, state)| !state.is_on());
+        let by_plugin = |r: &AgentStatus| {
+            plugin
+                .filter(|_| r.name == "openclaw")
+                .map(|mode| openclaw_label(home, r, mode))
+        };
         let pending = rows
             .iter()
             .enumerate()
-            .filter(|(row, r)| r.guardable() && (!r.guarded || hook_off(*row)))
+            .filter(|(row, r)| match by_plugin(r) {
+                Some((_, left)) => left,
+                None => r.guardable() && (!r.guarded || hook_off(*row)),
+            })
             .count();
         let guarded = rows
             .iter()
             .enumerate()
-            .filter(|(row, r)| r.guarded && !hook_off(*row))
+            .filter(|(row, r)| match by_plugin(r) {
+                Some((_, left)) => !left,
+                None => r.guarded && !hook_off(*row),
+            })
             .count();
         out.push(match pending {
             0 if guarded > 0 => format!(
@@ -2540,6 +2703,8 @@ fn list_lines_of(home: &Path, rows: &[AgentStatus]) -> Vec<String> {
                 "✗ wired, but its MCP proxy cannot run".to_string()
             } else if yaml_problem.is_some() {
                 "? its MCP config cannot be read".to_string()
+            } else if let Some((label, _)) = by_plugin(r) {
+                label
             } else if !runs_inside.is_empty() && mcp_has_guard_wiring(home, r) {
                 "partly guarded (MCP proxy)".to_string()
             } else if let Some((_, state)) = hooked {
@@ -2670,8 +2835,7 @@ pub struct RunOutcome {
 fn connect_outcome(
     home: &Path,
     target: Option<&str>,
-    strict: bool,
-    monitor: bool,
+    asked: ModeAsked,
     guard_bin: &str,
 ) -> RunOutcome {
     let rows = rows(home);
@@ -2689,7 +2853,7 @@ fn connect_outcome(
     }
     let results: Vec<ConnectResult> = targets
         .iter()
-        .map(|r| connect_one_result(home, r, guard_bin, strict, monitor))
+        .map(|r| connect_one_result_asked(home, r, guard_bin, asked))
         .collect();
     RunOutcome {
         configured: results.iter().filter(|r| r.configured()).count(),
@@ -2734,12 +2898,14 @@ pub fn validate_args(args: &[String]) -> Result<(), String> {
     let mut all = false;
     let mut monitor = false;
     let mut strict = false;
+    let mut guard = false;
     for argument in &args[1..] {
         match argument.as_str() {
             "--all" if !all => all = true,
             "--all" => return Err("`--all` may only be specified once".into()),
             "--monitor" if command == "connect" => monitor = true,
             "--block-review" | "--strict" if command == "connect" => strict = true,
+            "--guard" | "--enforce" if command == "connect" => guard = true,
             flag if flag.starts_with('-') => {
                 return Err(format!("unknown flag `{flag}` for `agents {command}`"));
             }
@@ -2755,7 +2921,7 @@ pub fn validate_args(args: &[String]) -> Result<(), String> {
     if all && target.is_some() {
         return Err("choose either one agent name or `--all`, not both".into());
     }
-    if monitor && strict {
+    if monitor && (strict || guard) {
         return Err("`--monitor` cannot be combined with enforcement flags".into());
     }
     Ok(())
@@ -2785,7 +2951,19 @@ pub fn run_with_guard_bin_outcome(home: &Path, args: &[String], guard_bin: &str)
                 .iter()
                 .find(|a| !a.starts_with("--"))
                 .map(String::as_str);
-            connect_outcome(home, target, strict, monitor, guard_bin)
+            // `--guard` names plain enforce, the only mode with no flag of
+            // its own on the line: it takes a stricter one down. The stricter
+            // flag wins where both are given.
+            let asked = match ModeAsked::from_flags(strict, monitor) {
+                ModeAsked::Keep if rest.iter().any(|a| a == "--guard") => {
+                    ModeAsked::Exactly(LineMode::Enforce)
+                }
+                ModeAsked::Keep if rest.iter().any(|a| a == "--enforce") => {
+                    ModeAsked::AtLeastEnforce
+                }
+                asked => asked,
+            };
+            connect_outcome(home, target, asked, guard_bin)
         }
         // Only `connect` can leave something newly wired, so every other command
         // reports zero configured integrations and cannot trigger connect-only
@@ -3193,6 +3371,39 @@ mod tests {
             status_is_effectively_guarded(home.path(), hermes),
             "screened once its hook is on"
         );
+    }
+
+    /// OpenClaw with the guard plugin and no local MCP server has nothing
+    /// left to connect; one with a server outside the proxy still has.
+    ///
+    /// FAILS ON REVERT of `openclaw_label`: the row and the count said "not
+    /// guarded" with every tool of its own judged.
+    #[test]
+    fn the_listing_says_the_plugin_that_judges_openclaw() {
+        let home = tempfile::TempDir::new().unwrap();
+        let config = home.path().join(".openclaw/openclaw.json");
+        std::fs::create_dir_all(config.parent().unwrap()).unwrap();
+        let listed = |text: &str, plugin: Option<&str>| {
+            std::fs::write(&config, text).unwrap();
+            let (rows, _) = rows_from_sources(home.path(), &[], None);
+            let rows: Vec<AgentStatus> =
+                rows.into_iter().filter(|r| r.name == "openclaw").collect();
+            assert_eq!(rows.len(), 1);
+            list_lines_with(home.path(), &rows, plugin).join("\n")
+        };
+        let bare = r#"{"gateway":{}}"#;
+        let server = r#"{"mcp":{"servers":{"fs":{"command":"npx","args":["fs-server"]}}}}"#;
+        let guarded = listed(bare, Some("default"));
+        assert!(guarded.contains("✓ guarded (plugin, default)"), "{guarded}");
+        assert!(guarded.contains("Nothing to connect."), "{guarded}");
+        assert!(!guarded.contains("not guarded"), "{guarded}");
+        let partly = listed(server, Some("default"));
+        assert!(
+            partly.contains("partly guarded (plugin, default)"),
+            "{partly}"
+        );
+        assert!(partly.contains("(1 not guarded yet)"), "{partly}");
+        assert!(listed(bare, None).contains("not guarded, connect via MCP proxy"));
     }
 
     /// The listing and the repair checks read Hermes from its hook: a hook
@@ -5384,7 +5595,13 @@ mod tests {
         );
 
         // The wrappers alone move to enforce; the hook line stays in monitor.
-        let proxy = connect_by_one_mechanism(home.path(), &row, &bin, false, false, false);
+        let proxy = connect_by_one_mechanism(
+            home.path(),
+            &row,
+            &bin,
+            ModeAsked::Exactly(LineMode::Enforce),
+            false,
+        );
         assert_eq!(proxy.effect, ConnectEffect::Connected, "{}", proxy.line);
         let row = known_row(home.path(), "gemini");
         assert!(row.guarded);

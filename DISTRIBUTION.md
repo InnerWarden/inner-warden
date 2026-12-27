@@ -154,6 +154,9 @@ Local one-off:
   they cover the published bytes. The key inside an installer cannot vouch for
   the installer; these sidecars let a person check it before running it (same
   commands as below, with `asset=iw-guard-install.sh`).
+- `NOTICE` and `ATR-MIT.txt` go with the binary in every channel (release
+  assets, npm platform packages, `.deb`/`.rpm`): it embeds rules under the MIT
+  License, which asks for its notice in every copy.
 - The `.deb`/`.rpm` ship a standard-format `<file>.sha256`. They are not
   signed: the checksum proves a download arrived whole, not who published it.
   Signing them with the release key is open work for this pipeline.

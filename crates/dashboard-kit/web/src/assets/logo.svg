@@ -9,5 +9,5 @@
   <rect x="22" y="24" width="120" height="120" rx="34" fill="url(#bg)" stroke="#262a30" stroke-width="1.5"></rect>
   <rect x="23" y="25" width="118" height="118" rx="33" fill="url(#hl)"></rect>
   <g transform="translate(43.00,61.33) scale(0.48750)"><path d="M 6 7 L 43 88 L 61 54 L 80 43 L 99 54 L 117 88 L 154 7 L 132 27 L 113 62 L 98 53 L 80 20 L 62 53 L 47 62 L 28 27 Z" fill="#D6DBE3"></path></g>
-  <text x="176" y="86" font-family="&#39;JetBrains Mono&#39;, monospace" font-size="52" letter-spacing="1" dominant-baseline="central"><tspan font-weight="400" fill="#6b7280">INNER</tspan><tspan font-weight="800" fill="#0e0f11">WARDEN</tspan></text>
+  <text x="176" y="86" font-family="&#39;JetBrains Mono&#39;, monospace" font-size="52" letter-spacing="1" textLength="354" lengthAdjust="spacingAndGlyphs" dominant-baseline="central"><tspan font-weight="400" fill="#6b7280">INNER</tspan><tspan font-weight="800" fill="#0e0f11">WARDEN</tspan></text>
 </svg>

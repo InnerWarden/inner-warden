@@ -146,11 +146,17 @@ fn reading_a_file_or_a_benign_script_is_not_refused() {
     );
 }
 
-/// A file larger than the cap, a symlink (not followed) and a binary stay
-/// judged by the command line alone: they are not read.
+/// A file larger than the cap is not read, and the line that runs it is
+/// held for review under its name; a link is followed to its real path and
+/// read there; a binary stays judged by the command line alone.
+///
+/// Measured before this change (guard-v1.6.20): the reverse shell padded one
+/// byte past the cap and the same code behind a link were both `allow`.
+/// FAILS ON REVERT of `threats::ScriptFile::NotRead` and of the link
+/// followed in `threats::script_file_payloads`.
 #[test]
 #[cfg(unix)]
-fn an_over_cap_symlinked_or_binary_file_is_left_as_today() {
+fn an_over_cap_file_is_held_a_link_is_followed_a_binary_is_left() {
     let at = at();
     // Exactly at the 256 KiB cap: a reverse shell padded to the cap is still
     // read (the cap is the last size read, not the first skipped).
@@ -164,24 +170,44 @@ fn an_over_cap_symlinked_or_binary_file_is_left_as_today() {
         "a file exactly at the cap is read"
     );
 
-    // One byte over the cap: a reverse shell buried in padding is not read.
+    // One byte over the cap: a reverse shell buried in padding is not read,
+    // and the line is held for review, never run as a line with nothing in
+    // it. The same with the padding first and the code last.
     let big = format!("{at_cap}#");
     write(&at, "big.py", &big);
     assert_eq!(big.len(), 256 * 1024 + 1);
     assert_eq!(
         run(&at, "python3 big.py"),
-        "allow",
-        "over-cap file is not read"
+        "review",
+        "over-cap file is held for review"
     );
+    let tail = format!("{}\n{REVERSE_PY}", "#".repeat(256 * 1024));
+    write(&at, "tail.py", &tail);
+    assert_eq!(
+        run(&at, "python3 tail.py"),
+        "review",
+        "over-cap file with the code last is held for review"
+    );
+    write(
+        &at,
+        "big.sh",
+        &format!("{REVERSE_SH}{}", "#".repeat(256 * 1024)),
+    );
+    assert_eq!(run(&at, "bash big.sh"), "review", "over-cap shell script");
 
-    // A symlink to a malicious file is not followed.
+    // A symlink to a malicious file is followed to its real path and read.
     write(&at, "real.py", REVERSE_PY);
     std::os::unix::fs::symlink(format!("{}/real.py", at.cwd), format!("{}/link.py", at.cwd))
         .expect("symlink");
     assert_eq!(
         run(&at, "python3 link.py"),
-        "allow",
-        "a symlink is not followed"
+        "deny",
+        "a symlink is followed to the code it runs"
+    );
+    assert_eq!(
+        run(&at, "python3 link.py"),
+        inline(&format!("python3 -c '{REVERSE_PY}'")),
+        "a link is judged as the code its real path holds"
     );
 
     // A binary (invalid UTF-8) is not read as code.

@@ -137,9 +137,10 @@ struct Names {
     /// The spans of the loops of the line: a value set later in a loop
     /// reaches a use earlier in it.
     loops: Vec<(usize, usize)>,
-    /// The bodies of the functions the line defines, and whether every
-    /// call of each hands it words the line shows.
-    functions: Vec<(usize, usize, bool)>,
+    /// The bodies of the functions the line defines, whether every call of
+    /// each hands it words the line shows, and those words where each is
+    /// text written out.
+    functions: Vec<(usize, usize, bool, Option<Vec<String>>)>,
     /// For a shell's line written out: which of its positional parameters
     /// (`$0` first) are handed values the outer line shows.
     positional: Vec<bool>,
@@ -170,12 +171,7 @@ impl Names {
 
     fn is_read(&self, name: &str, at: usize, strict: bool) -> bool {
         if name.chars().all(|c| c.is_ascii_digit()) || matches!(name, "@" | "*") {
-            let bound = self
-                .functions
-                .iter()
-                .filter(|(start, end, _)| *start <= at && at < *end)
-                .min_by_key(|(start, end, _)| end - start);
-            if let Some((_, _, read)) = bound {
+            if let Some((_, _, read, _)) = self.function_around(at) {
                 return *read;
             }
             if matches!(name, "@" | "*") {
@@ -200,6 +196,23 @@ impl Names {
                 setting.read
             }
         })
+    }
+
+    /// The innermost function whose body holds `at`.
+    fn function_around(&self, at: usize) -> Option<&(usize, usize, bool, Option<Vec<String>>)> {
+        self.functions
+            .iter()
+            .filter(|(start, end, _, _)| *start <= at && at < *end)
+            .min_by_key(|(start, end, _, _)| end - start)
+    }
+
+    /// The words written out a positional parameter may hold at `at`: every
+    /// word each call of the function around it hands it, when the line
+    /// shows each as text. `None` where a word is not text written out, or
+    /// `at` is in no function (`set --`, a shell's line, the caller's).
+    fn positional_values(&self, at: usize) -> Option<&[String]> {
+        self.function_around(at)
+            .and_then(|(_, _, _, words)| words.as_deref())
     }
 
     /// The values written out `name` may hold at `at`, when every one is
@@ -266,6 +279,30 @@ fn unread_part_at(source: &str, depth: u8, positional: Vec<bool>) -> Option<&'st
         }
     }
 
+    // A value expanded as a prompt string (`${NAME@P}`) runs each command
+    // substitution it holds, wherever the expansion stands, a word `echo`
+    // prints included: code, unless the line shows a value with none.
+    let mut expansions = Vec::new();
+    collect_nodes_of_kind(root, "expansion", &mut expansions, 0);
+    for expansion in expansions {
+        if node_is_in_literal_unreachable_branch(expansion, bytes) {
+            continue;
+        }
+        let text = node_text(expansion, bytes);
+        let Some((name, indirect)) = prompt_expansion_name(&text) else {
+            continue;
+        };
+        let at = expansion.start_byte();
+        let runs = if indirect {
+            referred_value_runs_code(&names, name, at)
+        } else {
+            prompt_value_runs_code(&names, name, at)
+        };
+        if runs {
+            return Some(UNREAD_CODE);
+        }
+    }
+
     // Writes to a file the line does not name.
     let mut redirects = Vec::new();
     collect_nodes_of_kind(root, "file_redirect", &mut redirects, 0);
@@ -288,6 +325,85 @@ fn unread_part_at(source: &str, depth: u8, positional: Vec<bool>) -> Option<&'st
         // A branch that never runs (`if false; then ...`) decides nothing.
         .filter(|command| !node_is_in_literal_unreachable_branch(*command, bytes))
         .find_map(|command| command_unread(command, bytes, &names, depth))
+}
+
+/// The name a `${NAME@P}` (or `${NAME[i]@P}`, `${1@P}`, `${@@P}`) expansion expands
+/// as a prompt string, or `None` for any other expansion. `true` beside it
+/// for an indirect expansion (`${!REF@P}`): the name is `REF`, and the one
+/// expanded is the name its value holds.
+fn prompt_expansion_name(text: &str) -> Option<(&str, bool)> {
+    let inner = text.strip_prefix("${")?.strip_suffix('}')?;
+    let (inner, indirect) = match inner.strip_prefix('!') {
+        Some(rest) => (rest, true),
+        None => (inner, false),
+    };
+    let end = if inner.starts_with(['@', '*']) {
+        1
+    } else if inner.starts_with(|c: char| c.is_ascii_digit()) {
+        inner.bytes().take_while(u8::is_ascii_digit).count()
+    } else {
+        inner
+            .bytes()
+            .take_while(|b| b.is_ascii_alphanumeric() || *b == b'_')
+            .count()
+    };
+    if end == 0 {
+        return None;
+    }
+    let mut tail = &inner[end..];
+    if let Some(subscript) = tail.strip_prefix('[') {
+        tail = &subscript[subscript.find(']')? + 1..];
+    }
+    (tail == "@P").then_some((&inner[..end], indirect))
+}
+
+/// Whether the name the value of `reference` holds at `at`, expanded as a
+/// prompt string (`${!REF@P}`), may run code: a value the line does not
+/// show, one that is no name (`a[0]` counts as `a`), or a name whose own
+/// value may ([`prompt_value_runs_code`]).
+fn referred_value_runs_code(names: &Names, reference: &str, at: usize) -> bool {
+    if !names.is_read(reference, at, true) {
+        return true;
+    }
+    let Some(values) = names.values(reference, at, true) else {
+        return true;
+    };
+    values.iter().any(|value| {
+        let name = value.split('[').next().unwrap_or(value);
+        !is_name(name) || prompt_value_runs_code(names, name, at)
+    })
+}
+
+/// Whether a value, expanded as a prompt string, may run code: once the
+/// prompt string is decoded (`\044` is `$`, `\140` a backtick), it holds
+/// a command substitution (`$(`, a backtick) or expands another name as a
+/// prompt string (`${y@P}`).
+fn value_may_run_code(value: &str) -> bool {
+    let decoded = crate::threats::prompt_string_decoded(value);
+    decoded.contains("$(") || decoded.contains('`') || decoded.contains("@P}")
+}
+
+/// Whether the value `name` holds at `at`, expanded as a prompt string,
+/// may run code ([`value_may_run_code`]): a value the line does not show,
+/// or one that runs code. A positional parameter (`${1@P}`, `${@@P}`)
+/// holds the words each call of the function around it hands it; where
+/// the line does not show them as text, or no function is around it
+/// (`set --`, a shell's line), they may run code.
+fn prompt_value_runs_code(names: &Names, name: &str, at: usize) -> bool {
+    if !names.is_read(name, at, true) {
+        return true;
+    }
+    if name.chars().all(|c| c.is_ascii_digit()) || matches!(name, "@" | "*") {
+        return names
+            .positional_values(at)
+            .is_none_or(|words| words.iter().any(|word| value_may_run_code(word)));
+    }
+    match names.values(name, at, true) {
+        Some(values) => values.iter().any(|value| value_may_run_code(value)),
+        // Read, but not as text written out (a loop's variable): its
+        // values are not shown here.
+        None => !names.candidates(name, at).is_empty(),
+    }
 }
 
 /// The operator of a file redirection: its text but the destination.
@@ -314,6 +430,15 @@ fn is_name(word: &str) -> bool {
     !word.is_empty()
         && !word.starts_with(|c: char| c.is_ascii_digit())
         && word.chars().all(|c| c == '_' || c.is_ascii_alphanumeric())
+}
+
+/// Whether an assignment appends (`NAME+=V`, `NAME[i]+=V`) rather than sets.
+fn appends(assignment: tree_sitter::Node<'_>, source: &[u8]) -> bool {
+    let mut cursor = assignment.walk();
+    let appended = assignment
+        .children(&mut cursor)
+        .any(|child| !child.is_named() && node_text(child, source) == "+=");
+    appended
 }
 
 /// What the line sets, in the order it sets it.
@@ -348,15 +473,41 @@ fn names_of(root: tree_sitter::Node<'_>, source: &[u8]) -> Names {
                     None => Some(String::new()),
                     Some(value) => literal_value(value, source),
                 };
-                names.add(
-                    &name,
+                // `NAME+=V` appends: the value is the one before it with V
+                // after it, read as a whole (an escape or a `$(` split across
+                // the pieces is one once joined). With no setting before it
+                // here, the first part is the environment's: its value is not
+                // shown (a prompt string or a program it makes is not read),
+                // and the piece is read as it reads (`PATH+=:/opt/bin`,
+                // `args+=(--release)` run as before).
+                let setting = if appends(place, source) {
+                    match names.settings.get(&name).and_then(|all| all.last()) {
+                        Some(before) => Setting {
+                            at,
+                            read: read && before.read,
+                            read_strict: read_strict && before.read_strict,
+                            value: before
+                                .value
+                                .as_ref()
+                                .zip(value)
+                                .map(|(before, after)| format!("{before}{after}")),
+                        },
+                        None => Setting {
+                            at,
+                            read,
+                            read_strict,
+                            value: None,
+                        },
+                    }
+                } else {
                     Setting {
                         at,
                         read,
                         read_strict,
                         value,
-                    },
-                );
+                    }
+                };
+                names.add(&name, setting);
             }
             "expansion" => {
                 // `${NAME:=default}` sets NAME where it is unset.
@@ -437,6 +588,23 @@ fn names_of(root: tree_sitter::Node<'_>, source: &[u8]) -> Names {
                     if next_is_name || (program != "printf" && is_name(&word)) {
                         names.add(&word, unread_here.clone());
                     }
+                    // Glued to its option, as the builtin reads it
+                    // (`printf -vrow`, `read -raNAME`).
+                    let glued = match program.as_str() {
+                        "printf" => word.strip_prefix("-v").filter(|name| !name.is_empty()),
+                        "read" => word
+                            .strip_prefix('-')
+                            .filter(|letters| !letters.starts_with('-'))
+                            .and_then(|letters| letters.split_once('a'))
+                            .filter(|(before, name)| {
+                                !name.is_empty() && before.chars().all(|c| "ers".contains(c))
+                            })
+                            .map(|(_, name)| name),
+                        _ => None,
+                    };
+                    if let Some(name) = glued {
+                        names.add(name, unread_here.clone());
+                    }
                     next_is_name = word == "-v" || (program == "read" && word == "-a");
                 }
                 for implied in ["REPLY", "MAPFILE", "OPTARG"] {
@@ -507,14 +675,14 @@ fn looked_up_program(substitution: tree_sitter::Node<'_>, source: &[u8]) -> Opti
     (!named.is_empty() && !named.contains(['$', '`', ' '])).then_some(named)
 }
 
-/// The functions the line defines: each body's span, and whether every
-/// call of it hands it only words the line shows (its `$1`, `$@` are read
-/// then).
+/// The functions the line defines: each body's span, whether every call of
+/// it hands it only words the line shows (its `$1`, `$@` are read then),
+/// and every word the calls hand it where each is text written out.
 fn function_bindings(
     root: tree_sitter::Node<'_>,
     source: &[u8],
     names: &Names,
-) -> Vec<(usize, usize, bool)> {
+) -> Vec<(usize, usize, bool, Option<Vec<String>>)> {
     let mut definitions = Vec::new();
     collect_nodes_of_kind(root, "function_definition", &mut definitions, 0);
     let mut commands = Vec::new();
@@ -537,7 +705,16 @@ fn function_bindings(
                         .into_iter()
                         .all(|argument| !unread(argument, source, names, true))
                 });
-            Some((body.start_byte(), body.end_byte(), read))
+            let words = read
+                .then(|| {
+                    calls
+                        .iter()
+                        .flat_map(|call| command_arguments(**call))
+                        .map(|argument| literal_value(argument, source))
+                        .collect::<Option<Vec<String>>>()
+                })
+                .flatten();
+            Some((body.start_byte(), body.end_byte(), read, words))
         })
         .collect()
 }
@@ -1326,6 +1503,9 @@ pub(super) fn only_reads(name: &str, arguments: &[String], flags: &[bool]) -> bo
         | "break" | "continue" | "md5sum" | "sha1sum" | "sha256sum" | "sha512sum" | "b2sum"
         | "cksum" | "xxd" | "od" | "hexdump" | "strings" | "fold" | "fmt" | "rev" | "paste"
         | "join" | "let" => true,
+        // `sed -n '1,20p' a.rs` prints; `-i`, a script file, and the `w`,
+        // `W`, `e` and `r` commands or flags write, run or read others.
+        "sed" | "gsed" => super::sed_only_reads(&words),
         // `sort -o` and `uniq IN OUT` write a file.
         "sort" => !words.iter().any(|word| {
             word.starts_with("--output") || (word.starts_with("-o") && !word.starts_with("--"))

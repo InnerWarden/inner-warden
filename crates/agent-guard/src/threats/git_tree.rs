@@ -37,10 +37,17 @@
 //! * a step of the line that writes a `.git`, a `gitdir` or a
 //!   `core.worktree` (a redirection, `ln`, `cp`, `git config
 //!   core.worktree`, `git worktree`) leaves the work tree of every git
-//!   command after it unknown: a verb that writes is refused;
+//!   command after it unknown: a verb that writes is refused. A `git
+//!   worktree add` whose folder the line writes out, not there yet and away
+//!   from the guard's places, is read whole
+//!   ([`Line::links_work_tree`]): the work tree it links is that folder;
 //! * `push` to a repository on this machine whose work tree reaches a place
 //!   of the guard is refused (`receive.denyCurrentBranch=updateInstead`
 //!   and the remote's hooks write that work tree).
+//!
+//! A repository a step of the line puts in place (`cp -r`, `mv`, `tar -x`, a
+//! template folder) is judged by what the hook reads: the folders and files
+//! there now.
 //!
 //! The few files still read (a `.git` file, a repository's config, its
 //! `commondir`) are read only when they are regular files, not links, of at
@@ -124,6 +131,12 @@ const READS_ONLY: &[&str] = &[
     "tree",
     "wc",
     "[",
+];
+
+/// Steps that write no file: a line whose steps before a repository is
+/// made are only these, or [`READS_ONLY`] ones, wrote no template folder.
+const WRITES_NOTHING: &[&str] = &[
+    "cd", "pushd", "popd", "mkdir", "export", "set", "unset", "true", ":",
 ];
 
 /// The verbs that leave the work tree as it is: they read it, or write only
@@ -217,9 +230,43 @@ pub(crate) fn in_command_dir<T>(dir: Option<&Path>, judge: impl FnOnce() -> T) -
     judge()
 }
 
+thread_local! {
+    /// The line being judged runs on another host ([`on_another_host`]).
+    static ANOTHER_HOST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Runs `judge` with git commands read as ones of another host (`far`), and
+/// as they were read around it when not: a line handed on from a line of
+/// another host is that host's too. The folders such a line names are that
+/// host's: that one of them is not here says nothing about what a step
+/// before put there, so only what the line itself says is read.
+pub(crate) fn on_another_host<T>(far: bool, judge: impl FnOnce() -> T) -> T {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            ANOTHER_HOST.with(|held| held.set(self.0));
+        }
+    }
+    let before = ANOTHER_HOST.with(std::cell::Cell::get);
+    let _restore = Restore(before);
+    ANOTHER_HOST.with(|held| held.set(before || far));
+    judge()
+}
+
+/// Whether the line being judged runs on another host ([`on_another_host`]).
+pub(super) fn runs_on_another_host() -> bool {
+    ANOTHER_HOST.with(std::cell::Cell::get)
+}
+
 /// The folder git commands are read from: the command's, when known, else
 /// this process's.
 pub(super) fn command_dir() -> Option<PathBuf> {
+    crate::kept::answers_by(crate::kept::DIR);
+    command_dir_unasked()
+}
+
+/// [`command_dir`] for telling where an answer was found, not for finding one.
+pub(super) fn command_dir_unasked() -> Option<PathBuf> {
     COMMAND_DIR
         .with(|dir| dir.borrow().clone())
         .or_else(|| std::env::current_dir().ok())
@@ -231,6 +278,27 @@ pub(super) fn command_dir() -> Option<PathBuf> {
 /// tree is placed ([`GitTake::Reached`]) or only not placed elsewhere
 /// ([`GitTake::NotPlaced`]).
 pub(super) fn git_take(content: &str) -> Option<GitTake> {
+    if !may_take(content) {
+        return None;
+    }
+    let whole = git_take_in_place(content)?;
+    // A script handed another system as a here-document is read there, and
+    // the rest of the line here. Asked only of a line refused, so this
+    // refuses none the whole line does not.
+    let Some((here, scripts)) = crate::shell::scripts_run_elsewhere(content) else {
+        return Some(whole);
+    };
+    let there = scripts
+        .iter()
+        .filter_map(|script| on_another_host(true, || git_take_in_place(script)));
+    git_take_in_place(&here)
+        .into_iter()
+        .chain(there)
+        .min_by_key(|take| matches!(take, GitTake::NotPlaced))
+}
+
+/// [`git_take`] of a line, or a script, one system runs whole.
+fn git_take_in_place(content: &str) -> Option<GitTake> {
     if !may_take(content) {
         return None;
     }
@@ -279,6 +347,233 @@ pub(super) fn git_takes_guard_place_in(
 ) -> bool {
     let ceilings = ceiling_directories(std::env::var_os("GIT_CEILING_DIRECTORIES").as_deref());
     git_takes_guard_place_with(content, home, xdg, cwd, &ceilings)
+}
+
+/// The folders a step may run in: where the latest `cd` went when that
+/// folder is there (or the line made it); before any `cd`, the working
+/// folder; else, a `cd` that may fail leaving every folder before it in
+/// doubt, each folder the line may be in.
+fn current_folders(starts: &[PathBuf], last_cd: &[PathBuf], made_dirs: &[PathBuf]) -> Vec<PathBuf> {
+    if last_cd.is_empty() {
+        return starts[..starts.len().min(1)].to_vec();
+    }
+    let went: Vec<PathBuf> = last_cd
+        .iter()
+        .filter(|dir| dir.is_dir() || made_dirs.contains(dir))
+        .cloned()
+        .collect();
+    if went.is_empty() {
+        starts.to_vec()
+    } else {
+        went
+    }
+}
+
+/// How a step is joined to the one before it.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum Joined {
+    /// `;`, a new line, or the start of the line: it runs whatever the step
+    /// before did.
+    #[default]
+    After,
+    /// `&&`: it runs only when the step before succeeded.
+    And,
+    /// `||`.
+    Or,
+    /// Anything else: a pipe, `&`, a group or a subshell opened or closed.
+    Other,
+}
+
+/// The folders a line left for good: once a `cd` to a folder it names in
+/// full surely went there, the steps after it do not run where the line was
+/// before (`cd ~/w && git clone <url> && cd r && git checkout v1`: `r` is
+/// `~/w/r`, which the line makes, never a folder of the agent's own).
+///
+/// It surely went there when the steps after it are joined to it by `&&`,
+/// or when it stands on its own in the line, the folder is there and no step
+/// before wrote anything. In doubt nothing is left: the steps are then read
+/// in each folder the line was in.
+#[derive(Default)]
+struct Whereabouts {
+    left: Vec<PathBuf>,
+    /// `left` holds only while the steps are joined by `&&`.
+    by_chain: bool,
+    /// The step before is the `cd` that filled `left`.
+    just_went: bool,
+    /// A step before stands in something other than a plain list, or may.
+    nested: bool,
+    /// A step before may move the shell in a way not read here (a function,
+    /// `eval`, `source`), or change what `cd` does.
+    unread: bool,
+    /// How many substitutions the steps before opened and did not close: a
+    /// step inside one moves only the shell that runs it.
+    open: usize,
+    /// This step stands in one of them.
+    inside: bool,
+    /// The step before closed one.
+    closed: bool,
+    /// Where the step before ends in the line.
+    end: usize,
+}
+
+impl Whereabouts {
+    /// Reads how the step `segment`, at byte `at` of `content`, is joined
+    /// to the one before, and drops what that puts in doubt.
+    fn step(&mut self, content: &str, at: usize, segment: &str) -> Joined {
+        let gap = content.get(self.end..at).unwrap_or("(");
+        self.end = at + segment.len();
+        // A comment is part of no step.
+        let gap: String = gap
+            .lines()
+            .map(|line| line.split('#').next().unwrap_or_default())
+            .collect::<Vec<_>>()
+            .join("\n");
+        let joined = match gap.trim() {
+            "&&" => Joined::And,
+            "||" => Joined::Or,
+            rest if rest.chars().all(|c| c == ';' || c.is_whitespace()) => Joined::After,
+            _ => Joined::Other,
+        };
+        let first = segment.split_whitespace().next().unwrap_or_default();
+        self.nested |= joined == Joined::Other
+            || first.starts_with(['(', '{', '!'])
+            || SHELL_KEYWORDS.contains(&first);
+        self.unread |= segment.contains("()")
+            || gap.contains(['(', ')']) && gap.contains("()")
+            || segment.contains("CDPATH")
+            || moves_the_shell(segment);
+        if self.unread
+            || (self.just_went && joined == Joined::Other)
+            || (self.by_chain && (self.closed || joined != Joined::And))
+        {
+            self.left.clear();
+        }
+        self.just_went = false;
+        self.inside = self.open > 0;
+        let count = |c: char| segment.matches(c).count();
+        let (opens, closes) = (count('('), count(')'));
+        // A parenthesis in a quote opens nothing, and a backtick closes what
+        // one opened: how deep the line is then is not known.
+        let backtick_left_open = count('`') % 2 == 1;
+        if backtick_left_open || (opens != closes && segment.contains(['"', '\'', '\\'])) {
+            self.nested = true;
+        }
+        self.closed = closes > opens || backtick_left_open;
+        self.open = (self.open + opens).saturating_sub(closes);
+        joined
+    }
+
+    /// The step `segment`, joined to the one before as `joined`, is a `cd`
+    /// that went to `dir` and nowhere else, if it went.
+    fn went(
+        &mut self,
+        joined: &Joined,
+        segment: &str,
+        dir: &Path,
+        quiet: bool,
+        assigned: &[(String, String)],
+        starts: &[PathBuf],
+    ) {
+        // A folder written out: `cd` and one word, no variable but the
+        // home, no quote around a `~` (it is then no home).
+        let Some(word) = segment.trim().strip_prefix("cd ").map(str::trim) else {
+            return;
+        };
+        let bare = word.trim_matches('"');
+        let bare = bare
+            .strip_prefix("$HOME")
+            .or_else(|| bare.strip_prefix("${HOME}"))
+            .unwrap_or(bare);
+        if self.unread
+            || bare.contains(['$', '`', '"', '\'', '\\', '*', '?', '[', '{', '<', '>', '&', '(', ')'])
+            || bare.contains(char::is_whitespace)
+            || bare.starts_with('-')
+            // Another account's home.
+            || (bare.starts_with('~') && bare != "~" && !bare.starts_with("~/"))
+            || (word.starts_with('"') && bare.starts_with('~'))
+            || assigned.iter().any(|(name, _)| name == "HOME")
+        {
+            return;
+        }
+        let alone = *joined == Joined::After
+            && !self.nested
+            && !self.inside
+            && quiet
+            && std::fs::metadata(dir.join(".")).is_ok_and(|there| there.is_dir());
+        let chained = matches!(*joined, Joined::After | Joined::And);
+        if !alone && !chained {
+            return;
+        }
+        // What the line left for good is not added to by a `cd` that only
+        // the `&&` after it says ran.
+        if !alone && !self.by_chain && !self.left.is_empty() {
+            return;
+        }
+        self.by_chain = !alone;
+        self.just_went = true;
+        for start in starts {
+            if start != dir && !self.left.contains(start) {
+                self.left.push(start.clone());
+            }
+        }
+    }
+}
+
+/// The arguments of a step without its redirections (`2>&1`,
+/// `> log`), which are no word of the command: `git clone <url> 2>&1`
+/// names no folder. One the step may also hold quoted, as a word, is kept.
+fn without_redirections(arguments: &[String], segment: &str) -> Vec<String> {
+    let written = |word: &str| segment.split_whitespace().filter(|w| *w == word).count();
+    let mut out = Vec::new();
+    let mut words = arguments.iter();
+    while let Some(word) = words.next() {
+        let operator = word.trim_start_matches(|c: char| c.is_ascii_digit() || c == '&');
+        let redirects = operator.starts_with(['>', '<'])
+            && written(word) == arguments.iter().filter(|w| *w == word).count();
+        if !redirects {
+            out.push(word.clone());
+        } else if operator.chars().all(|c| matches!(c, '>' | '<' | '|' | '&')) {
+            // The file it names is the next word.
+            words.next();
+        }
+    }
+    out
+}
+
+/// The words that open or go on with a compound command: a step after one
+/// may not run.
+const SHELL_KEYWORDS: &[&str] = &[
+    "if", "then", "elif", "else", "fi", "for", "while", "until", "do", "done", "case", "esac",
+    "select", "time", "coproc", "function", "[[",
+];
+
+/// Whether the command of `segment` may move the shell, or change what `cd`
+/// does, in a way the line does not show: one of these builtins, or a
+/// program the line does not name.
+fn moves_the_shell(segment: &str) -> bool {
+    let command = segment
+        .split_whitespace()
+        .map(|word| word.trim_start_matches(['(', '{', '!']))
+        .find(|word| {
+            !word.is_empty() && !SHELL_KEYWORDS.contains(word) && assignment(word).is_none()
+        })
+        .unwrap_or_default();
+    command.contains(['$', '`', '"', '\'', '\\'])
+        || matches!(
+            command,
+            "eval"
+                | "source"
+                | "."
+                | "trap"
+                | "alias"
+                | "shopt"
+                | "enable"
+                | "builtin"
+                | "command"
+                | "popd"
+                | "pushd"
+                | "unset"
+        )
 }
 
 /// The folders `GIT_CEILING_DIRECTORIES` names: git does not look for a
@@ -339,7 +634,8 @@ fn git_takes_guard_place_with(
 }
 
 /// [`git_takes_guard_place_with`], a work tree the line does not place
-/// counted as reaching the guard's places (`unknown_reaches`) or not.
+/// counted as reaching the guard's places (`unknown_reaches`) or not, what
+/// git reads from outside the line given.
 fn git_takes_guard_place_as(
     content: &str,
     home: Option<&Path>,
@@ -350,6 +646,12 @@ fn git_takes_guard_place_as(
 ) -> bool {
     if !may_take(content) {
         return false;
+    }
+    // What an ssh client runs here from its options, where it stands.
+    if super::secret_handed::client_commands_in_place(content).is_some_and(|line| {
+        git_takes_guard_place_as(&line, home, xdg, cwd, ceilings, unknown_reaches)
+    }) {
+        return true;
     }
     // A line that undoes the ceiling (`unset`, `GIT_CEILING_DIRECTORIES=`,
     // `env -u`, `env -i`) runs its git without it.
@@ -369,6 +671,11 @@ fn git_takes_guard_place_as(
     let mut made_dirs: Vec<PathBuf> = Vec::new();
     // The folders the latest `cd` may have gone to.
     let mut last_cd: Vec<PathBuf> = Vec::new();
+    // The folders of `starts` the line is not in: a relative `cd` read
+    // from `/` (a guess), or from a folder so reached, and not from a
+    // folder the line is in; a folder a `cd` named that was not there,
+    // when no step before could have made it.
+    let mut guessed: Vec<PathBuf> = Vec::new();
     // A step before wrote a `.git`, a `gitdir` or a `core.worktree`.
     let mut tree_unknown = false;
     // A `cd` went to a folder the line does not say: git commands after
@@ -377,8 +684,60 @@ fn git_takes_guard_place_as(
     // The latest `cd` went into a git folder (`cd e/.git`): a step that
     // writes there may rewrite the repository's config.
     let mut inside_git = false;
+    // No step before wrote a file ([`WRITES_NOTHING`], [`READS_ONLY`]).
+    let mut quiet = true;
+    // A step before may have written a tree of files, where a repository
+    // may be: any command not known to write none, but one file written by
+    // a redirection, or a git verb that writes in its own repository only.
+    let mut trees_written = false;
+    // What a step puts where is read from the folders of this host: a line
+    // of another one is read without it ([`on_another_host`]).
+    crate::kept::answers_by(crate::kept::HOST);
+    let far = ANOTHER_HOST.with(std::cell::Cell::get);
+    // The folders of `starts` the line left for good ([`Whereabouts`]).
+    let mut whereabouts = Whereabouts::default();
+    // The substitutions of the whole line, read once ([`substitutions_of`]).
+    let mut whole = std::collections::HashMap::new();
     let cache = Cache::default();
+    let texts = written_texts(content);
+    let documents = here_documents(content);
     for segment in shell_command_segments(content) {
+        // A line of a text written to a file is no step: what the file
+        // does, the step that runs it does.
+        let at = segment.as_ptr() as usize - content.as_ptr() as usize;
+        let is_text = texts
+            .iter()
+            .any(|text| text.start <= at && at + segment.len() <= text.end);
+        let before = whereabouts.step(content, at, segment);
+        // A function may take the name of a step that writes nothing
+        // (`set() { mv e w; }; set`): what runs under that name after it is
+        // not known.
+        if !is_text && !far && defines_a_function(segment) {
+            quiet = false;
+            trees_written = true;
+        }
+        let aside: Vec<PathBuf> = guessed.iter().chain(&whereabouts.left).cloned().collect();
+        // What its substitutions do, they do before the step runs: one that
+        // is not known to write nothing may have written a tree of files.
+        let bodies = substitutions_of(content, segment, &documents, &mut whole);
+        if !bodies.is_empty() && !far {
+            let reads = bodies.iter().all(|body| {
+                shell_command_segments(body).into_iter().all(|step| {
+                    let words = shell_tokens(step);
+                    effective_command_index(&words).is_none_or(|at| {
+                        let name = token_basename(&words[at]).to_ascii_lowercase();
+                        WRITES_NOTHING.contains(&name.as_str())
+                            || READS_ONLY.contains(&name.as_str())
+                            || name == "git" && keeps_to_its_repository(&words[at + 1..])
+                    }) && super::output_redirect_targets(&words)
+                        .iter()
+                        .all(|target| target == "/dev/null")
+                })
+            });
+            quiet &= reads;
+            trees_written |= !reads;
+        }
+        let segment_text = segment;
         let segment = mark_empty_words(segment);
         let segment = mark_reflog_braces(&segment);
         let words: Vec<String> = shell_tokens(&segment).iter().map(|w| unquote(w)).collect();
@@ -387,9 +746,15 @@ fn git_takes_guard_place_as(
                 assigned.push((name, value));
             }
         }
+        let writes_file = super::output_redirect_targets(&words)
+            .iter()
+            .any(|target| target != "/dev/null");
         let Some(index) = effective_command_index(&words) else {
             if rewrites_repository(&words, None, &assigned) {
                 tree_unknown = true;
+            }
+            if writes_file {
+                quiet = false;
             }
             continue;
         };
@@ -411,21 +776,55 @@ fn git_takes_guard_place_as(
             unknown_reaches,
             ceilings,
             cache: &cache,
+            trees_written,
+            guessed: &aside,
+            made_dirs: &made_dirs,
         };
+        // The work trees this step links, when it is read whole.
+        let mut links: Option<Vec<Repository>> = None;
         match name.as_str() {
             "cd" | "pushd" | "popd" => {
                 let dir = arguments
                     .iter()
                     .find(|word| !word.starts_with('-') || word.as_str() == "-")
                     .map_or("~", String::as_str);
-                let named: Vec<PathBuf> = if name == "popd" || dir == "-" {
-                    Vec::new()
+                // Read in each folder the line may be in, and, a guess, in
+                // `/`: read there, or in a folder only a guess reached, a
+                // relative `cd` goes to a folder the line is not in, unless
+                // a folder it is in leads there too. With no such folder (no
+                // working folder given), the reading in `/` is the one.
+                let (named, guesses): (Vec<PathBuf>, Vec<PathBuf>) = if name == "popd" || dir == "-"
+                {
+                    (Vec::new(), Vec::new())
                 } else {
-                    starts
+                    let read_in = |from: &PathBuf| line.resolve(&with_pwd(dir, from), from);
+                    let mut sure: Vec<PathBuf> = starts
                         .iter()
-                        .filter_map(|start| line.resolve(&with_pwd(dir, start), start))
+                        .filter(|start| !aside.contains(start))
+                        .filter_map(read_in)
+                        .collect();
+                    let mut guesses: Vec<PathBuf> = starts
+                        .iter()
+                        .filter(|start| aside.contains(start))
+                        .filter_map(read_in)
                         .chain(line.resolve(dir, Path::new("/")))
-                        .collect()
+                        .filter(|dir| !sure.contains(dir))
+                        .collect();
+                    if starts.iter().all(|start| aside.contains(start)) {
+                        sure.append(&mut guesses);
+                    }
+                    // A folder not there, the line not made (`mkdir`),
+                    // with no step before that writes: the `cd` fails.
+                    if quiet {
+                        let (gone, there): (Vec<PathBuf>, Vec<PathBuf>) =
+                            sure.into_iter().partition(|dir| {
+                                dir.symlink_metadata().is_err() && !made_by(&made_dirs, dir)
+                            });
+                        sure = there;
+                        guesses.extend(gone);
+                    }
+                    let named = sure.iter().chain(&guesses).cloned().collect();
+                    (named, guesses)
                 };
                 if named.is_empty() {
                     start_unknown = true;
@@ -435,10 +834,32 @@ fn git_takes_guard_place_as(
                         .any(|part| part.as_os_str().eq_ignore_ascii_case(".git"))
                 }) || (named.is_empty() && (inside_git || names_git(dir, &assigned)));
                 last_cd.clone_from(&named);
+                // Read from a folder the line left: left too, for as long.
+                let from_left: Vec<PathBuf> = whereabouts
+                    .left
+                    .iter()
+                    .filter_map(|from| line.resolve(&with_pwd(dir, from), from))
+                    .filter(|dir| guesses.contains(dir) && !guessed.contains(dir))
+                    .collect();
+                let went = named.iter().find(|dir| !guesses.contains(dir)).cloned();
+                let one = named.iter().filter(|dir| !guesses.contains(dir)).count() == 1;
                 for dir in named {
+                    let guess = guesses.contains(&dir);
+                    if !guess {
+                        guessed.retain(|start| start != &dir);
+                        whereabouts.left.retain(|start| start != &dir);
+                    }
                     if starts.len() < STARTS && !starts.contains(&dir) {
+                        if guess && from_left.contains(&dir) {
+                            whereabouts.left.push(dir.clone());
+                        } else if guess {
+                            guessed.push(dir.clone());
+                        }
                         starts.push(dir);
                     }
+                }
+                if let Some(went) = went.filter(|_| one) {
+                    whereabouts.went(&before, segment_text, &went, quiet, &assigned, &starts);
                 }
             }
             "mkdir" => {
@@ -462,26 +883,31 @@ fn git_takes_guard_place_as(
                 {
                     return true;
                 }
+                if names_work_tree(arguments) {
+                    if index == 0 && !is_text && !far {
+                        let from = current_folders(&starts, &last_cd, &made_dirs);
+                        links = line.links_work_tree(arguments, segment_text, &from, &places);
+                    }
+                    // Below a work tree the line made, a folder may be a
+                    // link the repository tracks: a second one is made only
+                    // where the line shows it.
+                    if links.is_none() && unknown_reaches && line.linked().next().is_some() {
+                        return true;
+                    }
+                }
                 // A repository is made where the latest `cd` went, when
                 // that folder is there (or the line made it); a `cd` that
                 // may fail leaves every folder before it in doubt.
-                let went: Vec<PathBuf> = last_cd
-                    .iter()
-                    .filter(|dir| dir.is_dir() || made_dirs.contains(dir))
-                    .cloned()
-                    .collect();
-                let from: &[PathBuf] = if last_cd.is_empty() {
-                    &starts[..starts.len().min(1)]
-                } else if !went.is_empty() {
-                    &went
-                } else {
-                    &starts
-                };
+                let from = current_folders(&starts, &last_cd, &made_dirs);
                 let made: Vec<Repository> = from
                     .iter()
                     .filter_map(|start| line.git_makes(arguments, start))
                     .collect();
                 for repository in made {
+                    // A repository made in a work tree the line linked.
+                    if below_linked(&created, &repository.top) {
+                        tree_unknown = true;
+                    }
                     if created.len() < CREATED && !created.contains(&repository) {
                         created.push(repository);
                     }
@@ -489,11 +915,141 @@ fn git_takes_guard_place_as(
             }
             _ => {}
         }
-        if rewrites_repository(&words, Some(index), &assigned) {
-            tree_unknown = true;
+        match links {
+            Some(links) if created.len() + links.len() <= CREATED => created.extend(links),
+            _ if rewrites_repository(&words, Some(index), &assigned) => tree_unknown = true,
+            _ => {}
+        }
+        let writes_nothing =
+            WRITES_NOTHING.contains(&name.as_str()) || READS_ONLY.contains(&name.as_str());
+        if writes_file || !writes_nothing {
+            quiet = false;
+        }
+        if !writes_nothing
+            && !is_text
+            && !far
+            && !(name == "git" && keeps_to_its_repository(arguments))
+        {
+            trees_written = true;
         }
     }
     false
+}
+
+/// Whether the step begins the definition of a function: `name() ...`,
+/// `name ( ) ...` or `function name ...`.
+fn defines_a_function(segment: &str) -> bool {
+    let text = segment.trim_start();
+    if text.starts_with("function ") {
+        return true;
+    }
+    let name = text.find(|c: char| c.is_whitespace() || c == '(');
+    name.filter(|end| *end > 0).is_some_and(|end| {
+        text[end..]
+            .trim_start()
+            .strip_prefix('(')
+            .is_some_and(|rest| rest.trim_start().starts_with(')'))
+    })
+}
+
+/// Where in `content` the here-documents are that `cat` writes out as they
+/// are, through no pipe and with nothing in them the shell runs, each with
+/// the line that closes it.
+fn written_texts(content: &str) -> Vec<std::ops::Range<usize>> {
+    if !content.contains("<<") {
+        return Vec::new();
+    }
+    let mut from = 0usize;
+    let mut out = Vec::new();
+    for command in crate::shell_words::read_line(content).commands {
+        let cat = command
+            .words
+            .first()
+            .is_some_and(|word| word.is_plain() && word.text == "cat");
+        let text = cat && !command.piped && command.group_into.is_none();
+        for (body, expands) in command.inputs.iter().zip(&command.inputs_expand) {
+            let Some(at) = content[from..].find(body.as_str()).map(|at| from + at) else {
+                continue;
+            };
+            let end = at + body.len();
+            if text && !body.is_empty() && !(*expands && body.contains(['$', '`'])) {
+                let close = content[end..].find('\n').map_or(content.len(), |n| end + n);
+                out.push(at..close);
+            }
+            from = end;
+        }
+    }
+    out
+}
+
+/// Where in `content` the text of each here-document the shell does not
+/// expand is: its delimiter is quoted. In one it expands, a substitution
+/// runs in single quotes and after a `#` too, so its text is no script.
+fn here_documents(content: &str) -> Vec<std::ops::Range<usize>> {
+    if !content.contains("<<") {
+        return Vec::new();
+    }
+    let mut from = 0usize;
+    let mut out = Vec::new();
+    for command in crate::shell_words::read_line(content).commands {
+        for (body, expands) in command.inputs.iter().zip(&command.inputs_expand) {
+            if let Some(at) = content[from..].find(body.as_str()).map(|at| from + at) {
+                from = at + body.len();
+                if !expands && !body.is_empty() {
+                    out.push(at..from);
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Whether `git <arguments>` writes files in its own repository and work
+/// tree only, never a repository elsewhere: every verb but `clone` and
+/// `init` (a repository the line makes is read where it is made, one
+/// `worktree add` or `submodule` writes is [`rewrites_repository`]'s).
+fn keeps_to_its_repository(arguments: &[String]) -> bool {
+    let lower: Vec<String> = arguments
+        .iter()
+        .map(|word| word.to_ascii_lowercase())
+        .collect();
+    lower
+        .get(git_verb_at(&lower))
+        .is_some_and(|verb| !matches!(verb.as_str(), "clone" | "init"))
+}
+
+/// Whether `git <arguments>` makes, moves or repairs a linked work tree.
+fn names_work_tree(arguments: &[String]) -> bool {
+    let at = git_verb_at(arguments);
+    arguments
+        .get(at)
+        .is_some_and(|verb| verb.eq_ignore_ascii_case("worktree"))
+        && arguments
+            .get(at + 1)
+            .is_some_and(|sub| matches!(sub.as_str(), "add" | "move" | "repair"))
+}
+
+/// Whether `path` is a work tree of `created` that `git worktree add` made,
+/// or below one.
+fn below_linked(created: &[Repository], path: &Path) -> bool {
+    created.iter().filter(|made| made.linked).any(|made| {
+        let tops = deep_spellings(&made.top);
+        deep_spellings(path)
+            .iter()
+            .any(|path| tops.iter().any(|top| is_within(path, top)))
+    })
+}
+
+/// Whether the shell hands `word` on as it is written: nothing in it is a
+/// value, a pattern or a list, nor a home or a folder only the shell knows
+/// (`~name/w`, `~-/w`).
+fn written_out(word: &str) -> bool {
+    !word.is_empty()
+        && (!word.starts_with('~') || word.starts_with("~/"))
+        && !word.contains([
+            '$', '`', '*', '?', '[', ']', '{', '}', '(', ')', '<', '>', '|', '&', ';', '\\', '\'',
+            '"', '\n',
+        ])
 }
 
 /// Whether a step of the line writes what tells git where a repository or
@@ -536,14 +1092,73 @@ fn rewrites_repository(
                 })
         }
         _ if READS_ONLY.contains(&name.as_str()) => false,
+        // The script of a `sed` that only substitutes (`sed 's/.*: //'`):
+        // `.*` there is a pattern of the text, no file. The files it names
+        // are read as they are.
+        "sed" | "gsed" => {
+            let script = only_substitutes(arguments);
+            arguments.iter().enumerate().any(|(at, word)| {
+                if script == Some(at) {
+                    names_git(&word.replace(['*', '?', '['], " "), assigned)
+                } else {
+                    names_git(word, assigned)
+                }
+            })
+        }
         _ => arguments.iter().any(|word| names_git(word, assigned)),
     }
 }
 
-/// Whether `word` names a `.git` (a part of a path, a glob that matches
-/// one), or `gitdir` or `core.worktree`, the variables the line
-/// assigned read.
-fn names_git(word: &str, assigned: &[(String, String)]) -> bool {
+/// Where the script of `sed <arguments>` is, when it is one `s` command with
+/// no flag that writes a file or runs a line (`w`, `e`), and `sed` is given
+/// no option but `-n`, `-E` and `-r`: none that edits in place, or reads a
+/// script from a file.
+fn only_substitutes(arguments: &[String]) -> Option<usize> {
+    let at = arguments
+        .iter()
+        .position(|word| !matches!(word.as_str(), "-n" | "-E" | "-r" | "-nE" | "-nr" | "-En"))?;
+    if arguments[at + 1..].iter().any(|word| word.starts_with('-')) {
+        return None;
+    }
+    let mut script = arguments[at].strip_prefix('s')?.chars();
+    let between = script.next().filter(char::is_ascii_punctuation)?;
+    if between == '\\' {
+        return None;
+    }
+    let mut parts = 0;
+    while parts < 2 {
+        match script.next()? {
+            '\\' => {
+                script.next()?;
+            }
+            '\n' => return None,
+            c if c == between => parts += 1,
+            _ => {}
+        }
+    }
+    script
+        .all(|flag| matches!(flag, 'g' | 'p' | 'I') || flag.is_ascii_digit())
+        .then_some(at)
+}
+
+/// Where the verb is in a git command's arguments: past its global
+/// options.
+fn git_verb_at(arguments: &[String]) -> usize {
+    let mut at = 0usize;
+    while let Some(word) = arguments.get(at) {
+        if GIT_GLOBAL_VALUE_OPTIONS.contains(&word.as_str()) {
+            at += 2;
+        } else if word.starts_with('-') {
+            at += 1;
+        } else {
+            break;
+        }
+    }
+    at
+}
+
+/// `word` with the variables the line assigned written out (up to four).
+fn with_assigned(word: &str, assigned: &[(String, String)]) -> String {
     let mut text = word.to_string();
     for _ in 0..4 {
         let Some(at) = text.find('$') else { break };
@@ -564,6 +1179,118 @@ fn names_git(word: &str, assigned: &[(String, String)]) -> bool {
         };
         text = format!("{}{value}{after}", &text[..at]);
     }
+    text
+}
+
+/// Whether the line made `dir` (`mkdir`), or a folder below it
+/// (`mkdir -p dir/sub`).
+fn made_by(made_dirs: &[PathBuf], dir: &Path) -> bool {
+    made_dirs.iter().any(|made| made.starts_with(dir))
+}
+
+/// `path` as written, and with the links of the deepest folder of it that
+/// is there resolved, lowercase: a folder not made yet is spelled in the
+/// folder it will be made in.
+fn deep_spellings(path: &Path) -> Vec<String> {
+    let written = collapse_path(&path.to_string_lossy());
+    let mut out = vec![written.to_lowercase()];
+    let written = PathBuf::from(written);
+    for there in written.ancestors().take(DISCOVERY_DEPTH) {
+        let Ok(real) = std::fs::canonicalize(there) else {
+            continue;
+        };
+        let rest = written.strip_prefix(there).unwrap_or(Path::new(""));
+        let real = collapse_path(&real.join(rest).to_string_lossy()).to_lowercase();
+        if !out.contains(&real) {
+            out.push(real);
+        }
+        break;
+    }
+    out
+}
+
+/// The lines the substitutions of the step `segment` of `content` run. A
+/// step ends at a `|`, a `;` or a `&&`, inside a substitution too, so
+/// `V=$(git log -1 | head -1)` is a step that ends before its `)`: what
+/// that one runs is read whole from the line, every one that begins as it
+/// does. A step of a here-document the shell does not expand (`documents`)
+/// is read whole from its text, where that reads every one that begins so
+/// ([`reads_every`]). Where none begins so, it is left as the step shows
+/// it, which counts as one that may do anything. `whole` keeps what was read, by where the text read begins.
+fn substitutions_of(
+    content: &str,
+    segment: &str,
+    documents: &[std::ops::Range<usize>],
+    whole: &mut std::collections::HashMap<Option<usize>, Vec<String>>,
+) -> Vec<String> {
+    let mut out = Vec::new();
+    for body in crate::shell::lines_substitutions_run(segment) {
+        let cut = ["$(", "<(", ">(", "`"]
+            .iter()
+            .find_map(|opening| body.strip_prefix(opening))
+            .map(str::trim);
+        let Some(begins) = cut.filter(|begins| !begins.is_empty()) else {
+            out.push(body);
+            continue;
+        };
+        let at = segment.as_ptr() as usize - content.as_ptr() as usize;
+        let text = documents
+            .iter()
+            .find(|text| text.start <= at && at + segment.len() <= text.end)
+            .and_then(|text| Some((text.start, content.get(text.clone())?)));
+        let own = text.filter(|(start, text)| {
+            let read = whole
+                .entry(Some(*start))
+                .or_insert_with(|| crate::shell::lines_substitutions_run(text));
+            reads_every(text, begins, read)
+        });
+        let whole = whole
+            .entry(own.map(|(start, _)| start))
+            .or_insert_with(|| crate::shell::lines_substitutions_run(content));
+        let before = out.len();
+        out.extend(
+            whole
+                .iter()
+                .filter(|line| line.starts_with(begins))
+                .cloned(),
+        );
+        if out.len() == before {
+            out.push(body);
+        }
+    }
+    out
+}
+
+/// Whether each substitution of `text` that begins as `begins` is one of
+/// `read`, to its end. One in a comment or in single quotes is none of the
+/// script's, and what reads the text later may run it (`eval`): it is not
+/// left out in the name of another that begins as it does.
+fn reads_every(text: &str, begins: &str, read: &[String]) -> bool {
+    let mut any = false;
+    for opening in ["$(", "<(", ">(", "`"] {
+        for (at, _) in text.match_indices(opening) {
+            let rest = text[at + opening.len()..].trim_start();
+            if !rest.starts_with(begins) {
+                continue;
+            }
+            any = true;
+            let whole = read.iter().any(|line| {
+                rest.strip_prefix(line.trim())
+                    .is_some_and(|after| after.trim_start().starts_with([')', '`']))
+            });
+            if !whole {
+                return false;
+            }
+        }
+    }
+    any
+}
+
+/// Whether `word` names a `.git` (a part of a path, a glob that matches
+/// one), or `gitdir` or `core.worktree`, the variables the line
+/// assigned read.
+fn names_git(word: &str, assigned: &[(String, String)]) -> bool {
+    let text = with_assigned(word, assigned);
     let lower = text.to_ascii_lowercase();
     if lower.contains("gitdir") || lower.contains("core.worktree") {
         return true;
@@ -581,7 +1308,7 @@ fn names_git(word: &str, assigned: &[(String, String)]) -> bool {
 
 /// Whether the shell pattern `pattern` (`*`, `?`, `[...]`) matches
 /// `text`. A pattern with none of them is not read as one.
-fn glob_matches(pattern: &str, text: &str) -> bool {
+pub(super) fn glob_matches(pattern: &str, text: &str) -> bool {
     /// One part of a pattern.
     enum Part {
         Any,
@@ -759,6 +1486,9 @@ fn assignment(word: &str) -> Option<(String, String)> {
 struct Repository {
     git_dir: PathBuf,
     top: PathBuf,
+    /// A work tree `git worktree add` made on the line
+    /// ([`Line::links_work_tree`]).
+    linked: bool,
 }
 
 /// What a git verb does to the work tree.
@@ -1292,15 +2022,24 @@ struct Line<'a> {
     /// `GIT_CEILING_DIRECTORIES`.
     ceilings: &'a [PathBuf],
     cache: &'a Cache,
+    /// A step before may have written a tree of files.
+    trees_written: bool,
+    /// The folders a git command may start in that the line is not in: a
+    /// guess of where a relative `cd` went, or a folder a `cd` failed to
+    /// go to.
+    guessed: &'a [PathBuf],
+    /// The folders the line made (`mkdir`).
+    made_dirs: &'a [PathBuf],
 }
 
 /// A git command as judged: its words, the folder it starts in, whether a
-/// step before rewrote the repository or went to a folder not known, how
-/// many repositories the line made before it, and how many variables the
-/// line assigned up to it (its own, `GIT_DIR=... git` and
-/// `env VAR=... git`, among them): the same words with another
-/// environment are another command.
-type JudgedKey = (Vec<String>, PathBuf, [bool; 2], usize, usize);
+/// step before rewrote the repository, went to a folder not known or may
+/// have written a tree of files, whether the line is not in that folder,
+/// and how many repositories the line made before it, variables it assigned
+/// up to it (its own, `GIT_DIR=... git` and `env VAR=... git`, among them)
+/// and folders it made: the same words after other steps are another
+/// command.
+type JudgedKey = (Vec<String>, PathBuf, [bool; 4], [usize; 3]);
 
 /// What a line has read already, kept for the rest of the line: each
 /// folder, file and command is read once, so a line of thousands of git
@@ -1312,6 +2051,8 @@ struct Cache {
     trees: std::cell::RefCell<std::collections::HashMap<PathBuf, Result<Option<String>, Unread>>>,
     reached: std::cell::RefCell<std::collections::HashMap<PathBuf, bool>>,
     judged: std::cell::RefCell<std::collections::HashMap<JudgedKey, bool>>,
+    /// Each path as [`deep_spellings`] spells it.
+    spelled: std::cell::RefCell<std::collections::HashMap<PathBuf, Vec<String>>>,
 }
 
 /// `segment` with each empty quoted word (`""`, `''`) written as a
@@ -1692,7 +2433,169 @@ impl Line<'_> {
         Some(Repository {
             git_dir: top.join(".git"),
             top,
+            linked: false,
         })
+    }
+
+    /// [`deep_spellings`], read once per path for the line.
+    fn spell(&self, path: &Path) -> Vec<String> {
+        if let Some(known) = self.cache.spelled.borrow().get(path) {
+            return known.clone();
+        }
+        let spelled = deep_spellings(path);
+        self.cache
+            .spelled
+            .borrow_mut()
+            .insert(path.to_path_buf(), spelled.clone());
+        spelled
+    }
+
+    /// The work trees `git worktree add` linked earlier in the line.
+    fn linked(&self) -> impl Iterator<Item = &Repository> {
+        self.created.iter().filter(|repository| repository.linked)
+    }
+
+    /// After the line linked a work tree, whether a verb that writes is one
+    /// whose work tree is not read here: only `git worktree` and the verbs
+    /// that put back or remove what a work tree holds are, run in the main
+    /// repository or at the very top of the linked one. Below that top a
+    /// folder may be a link the repository tracks (`git -C ../w/link clean`
+    /// runs where the link leads) and so may a work tree the step names
+    /// (`git -C ../w --work-tree=link checkout -f`, or by a setting or a
+    /// variable), a git folder named by itself takes the folder git runs in
+    /// as its work tree, and a step that may write files may have replaced
+    /// the linked one's `.git`.
+    fn unread_after_a_link(
+        &self,
+        arguments: &[String],
+        verb: &str,
+        plan: &Plan,
+        invocation: &Invocation,
+    ) -> bool {
+        if self.linked().next().is_none() {
+            return false;
+        }
+        // Only `-C` before the verb: any other option of git's own may name a
+        // git folder, a work tree or a file of settings that does.
+        let own = arguments.get(..invocation.verb_at).unwrap_or_default();
+        let only_folders = own
+            .chunks(2)
+            .all(|pair| pair.first().is_some_and(|o| o == "-C"));
+        if !only_folders
+            || self
+                .assigned
+                .iter()
+                .any(|(name, _)| name.starts_with("GIT_"))
+            || !(verb == "worktree" || matches!(plan, Plan::Tracked(_) | Plan::Untracked(_)))
+        {
+            return true;
+        }
+        let folder = self.spell(&invocation.folder);
+        self.linked().any(|repository| {
+            let top = self.spell(&repository.top);
+            let below =
+                |a: &[String], b: &[String]| a.iter().any(|a| b.iter().any(|b| is_within(a, b)));
+            below(&folder, &top) && (self.trees_written || !below(&top, &folder))
+        })
+    }
+
+    /// The work trees `git worktree add` makes, run in one of `from`, when
+    /// the line shows the whole step: no option of git's own but `-C`, only
+    /// the options that name a branch or say nothing, a folder written out,
+    /// not there yet, away from the guard's places and from any git folder,
+    /// in a repository that is there and names no other work tree. No step
+    /// before may have written a tree of files, and no variable git reads is
+    /// set. `None` for any other: the step is read as one that rewrites
+    /// where a repository is ([`rewrites_repository`]).
+    fn links_work_tree(
+        &self,
+        arguments: &[String],
+        segment: &str,
+        from: &[PathBuf],
+        places: &[String],
+    ) -> Option<Vec<Repository>> {
+        if self.tree_unknown
+            || self.start_unknown
+            || self.trees_written
+            || self.assigned.iter().any(|(name, _)| {
+                name.starts_with("GIT_")
+                    || matches!(name.as_str(), "HOME" | "PWD" | "OLDPWD" | "CDPATH")
+            })
+        {
+            return None;
+        }
+        let words = without_redirections(arguments, segment);
+        if super::output_redirect_targets(arguments)
+            .iter()
+            .any(|target| target != "/dev/null" && !target.starts_with('&'))
+        {
+            return None;
+        }
+        let mut at = 0;
+        while words.get(at)? == "-C" {
+            words
+                .get(at + 1)
+                .filter(|folder| !folder.starts_with('~') || folder.starts_with("~/"))?;
+            at += 2;
+        }
+        if words.get(at)? != "worktree" || words.get(at + 1)? != "add" {
+            return None;
+        }
+        let mut named = Vec::new();
+        let mut rest = words[at + 2..].iter();
+        while let Some(word) = rest.next() {
+            match word.as_str() {
+                "-b" | "-B" => {
+                    rest.next().filter(|branch| written_out(branch))?;
+                }
+                "-d" | "--detach" | "-q" | "--quiet" | "--track" | "--no-track" => {}
+                word if word.starts_with('-') || !written_out(word) => return None,
+                word => named.push(word),
+            }
+        }
+        let (Some(named), true) = (named.first(), named.len() <= 2) else {
+            return None;
+        };
+        // Quoted, `~` is a folder of that name and not the home.
+        if named.starts_with('~') && !segment.contains(&format!(" {named}")) {
+            return None;
+        }
+        let mut made: Vec<Repository> = Vec::new();
+        for start in from.iter().filter(|start| !self.guessed.contains(start)) {
+            let invocation = self.invocation(&words, start);
+            if invocation.folder_unknown {
+                return None;
+            }
+            // No repository there: git fails, and makes nothing.
+            let Some(found) = self.discover(&invocation.folder).ok()? else {
+                continue;
+            };
+            if found.linked || self.core_worktree(&found.git_dir).ok()?.is_some() {
+                return None;
+            }
+            let top = self.resolve(named, &invocation.folder)?;
+            let spelled = self.spell(&top);
+            if top.symlink_metadata().is_ok()
+                || below_linked(self.created, &top)
+                || top
+                    .components()
+                    .any(|part| part.as_os_str().eq_ignore_ascii_case(".git"))
+                || spelled.iter().any(|top| {
+                    places
+                        .iter()
+                        .any(|place| is_within(top, place) || is_within(place, top))
+                })
+            {
+                return None;
+            }
+            let git_dir = found.git_dir.join("worktrees").join(top.file_name()?);
+            made.push(Repository {
+                git_dir,
+                top,
+                linked: true,
+            });
+        }
+        (!made.is_empty()).then_some(made)
     }
 
     /// Whether `git <arguments>`, run in `start`, writes to a work tree
@@ -1701,9 +2604,17 @@ impl Line<'_> {
         let key = (
             arguments.to_vec(),
             start.to_path_buf(),
-            [self.tree_unknown, self.start_unknown],
-            self.created.len(),
-            self.assigned.len(),
+            [
+                self.tree_unknown,
+                self.start_unknown,
+                self.trees_written,
+                self.guessed.iter().any(|guess| guess == start),
+            ],
+            [
+                self.created.len(),
+                self.assigned.len(),
+                self.made_dirs.len(),
+            ],
         );
         if let Some(known) = self.cache.judged.borrow().get(&key) {
             return *known;
@@ -1734,7 +2645,9 @@ impl Line<'_> {
         if self.tree_unknown || self.start_unknown || invocation.folder_unknown {
             return self.unknown_reaches;
         }
-
+        if self.unread_after_a_link(arguments, &verb, &plan, &invocation) {
+            return self.unknown_reaches;
+        }
         // The repository: named, made before in the line, or found from the
         // folder up.
         let named_git_dir = invocation
@@ -1760,13 +2673,13 @@ impl Line<'_> {
         let git_dir = named_git_dir
             .clone()
             .or_else(|| found.as_ref().map(|repository| repository.git_dir.clone()));
-        let made = git_dir.as_ref().is_some_and(|git_dir| {
+        let made = git_dir.as_ref().and_then(|git_dir| {
             self.created
                 .iter()
-                .any(|repository| &repository.git_dir == git_dir)
+                .find(|repository| &repository.git_dir == git_dir)
         });
         // A repository git cannot find: the command fails.
-        if !made && !git_dir.as_ref().is_some_and(|git_dir| git_dir.exists()) {
+        if made.is_none() && !git_dir.as_ref().is_some_and(|git_dir| git_dir.exists()) {
             return invocation.git_dir_text.is_some()
                 && named_git_dir.is_none()
                 && invocation
@@ -1853,8 +2766,6 @@ impl Line<'_> {
         }
     }
 
-    /// The repository git finds from `folder` up, a repository the line
-    /// made counted. `Err` when a `.git` on the way cannot be read.
     fn discover(&self, folder: &Path) -> Result<Option<Repository>, Unread> {
         for dir in folder.ancestors().take(DISCOVERY_DEPTH) {
             // `GIT_CEILING_DIRECTORIES`: git goes no higher.
@@ -1959,6 +2870,18 @@ pub(super) struct Unread;
 /// following a link and without waiting (a FIFO, a device), then checked
 /// on the open file.
 pub(super) fn read_small(path: &Path) -> Result<Option<String>, Unread> {
+    read_small_as(path, false)
+}
+
+/// [`read_small`] following a link, `None` in place of [`Unread`].
+pub(crate) fn read_small_following(path: &Path) -> Option<Option<String>> {
+    read_small_as(path, true).ok()
+}
+
+/// [`read_small`], a link followed when `follow` (the user's own config
+/// files, which a dotfiles manager links): what it leads to is still
+/// checked on the open file.
+fn read_small_as(path: &Path, follow: bool) -> Result<Option<String>, Unread> {
     use std::io::Read;
     let missing = |error: &std::io::Error| {
         matches!(
@@ -1971,10 +2894,15 @@ pub(super) fn read_small(path: &Path) -> Result<Option<String>, Unread> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+        let no_follow = if follow { 0 } else { libc::O_NOFOLLOW };
+        options.custom_flags(no_follow | libc::O_NONBLOCK);
     }
     #[cfg(not(unix))]
-    match std::fs::symlink_metadata(path) {
+    match if follow {
+        std::fs::metadata(path)
+    } else {
+        std::fs::symlink_metadata(path)
+    } {
         Ok(meta) if meta.is_file() => {}
         Ok(_) => return Err(Unread),
         Err(error) if missing(&error) => return Ok(None),
@@ -2017,6 +2945,7 @@ fn repository_at(dir: &Path) -> Result<Option<Repository>, Unread> {
         return Ok(Some(Repository {
             git_dir: dot_git,
             top: dir.to_path_buf(),
+            linked: false,
         }));
     }
     let Some(text) = read_small(&dot_git)? else {
@@ -2037,6 +2966,7 @@ fn repository_at(dir: &Path) -> Result<Option<Repository>, Unread> {
     Ok(Some(Repository {
         git_dir,
         top: dir.to_path_buf(),
+        linked: false,
     }))
 }
 
@@ -2631,7 +3561,7 @@ mod tests {
             "ln -s e/.g?t ~/ && git -C ~ reset --hard",
             "D=.git; cp -r e/$D ~/ && git -C ~ reset --hard",
             "cd e && sed -i 's/x/y/' .git/config && git stash",
-            "git -C e worktree add ~/x && git -C ~/x checkout -f",
+            "git -C e worktree add \"$X\" && git -C \"$X\" checkout -f",
         ] {
             assert!(takes(line, h, h), "{line}");
         }
@@ -2649,6 +3579,109 @@ mod tests {
         ] {
             assert!(!takes(line, h, &p), "{line}");
         }
+    }
+
+    /// FAILS ON REVERT of [`Line::links_work_tree`] in the line's reading:
+    /// a second `git worktree add`, or `git worktree list`, after one whose
+    /// folder the line writes out was refused as a work tree not placed.
+    #[cfg(unix)]
+    #[test]
+    fn work_trees_linked_in_folders_written_out_are_placed() {
+        let dir = guarded_home();
+        let h = dir.path();
+        let l = h.join("work/l");
+        repository_with(&l.join("portal"), &["menu.html"]);
+        let p = l.join("portal");
+        let at = p.to_str().unwrap();
+        for (line, cwd) in [
+            (format!("git -C {at} worktree add -b menu {at}-menu main && git -C {at} worktree add -b foot {at}-foot main && git -C {at} worktree list"), h),
+            ("cd ~/work/l/portal && git worktree add -b menu ../portal-menu main && git worktree add -b foot ../portal-foot main && git worktree list".to_string(), h),
+            ("git -C ~/work/l/portal worktree add -b foot ~/work/l/portal-foot main && git -C ~/work/l/portal worktree list".to_string(), h),
+            ("mkdir -p portal/.claude/worktrees && git -C portal worktree add -b menu portal/.claude/worktrees/menu main && git -C portal worktree list".to_string(), l.as_path()),
+            ("test ! -e ../w && git worktree add ../w 2>&1 | tail -3; git worktree prune".to_string(), p.as_path()),
+            ("git worktree add -q --detach ../w HEAD && git -C ../w checkout -f && git -C ../w clean -fd".to_string(), p.as_path()),
+            ("git worktree add ../w && cd ../w && git reset --hard".to_string(), p.as_path()),
+        ] {
+            assert!(!takes(&line, h, cwd), "{line}");
+        }
+    }
+
+    /// FAILS ON REVERT, each group, of one condition of
+    /// [`Line::links_work_tree`] or [`Line::unread_after_a_link`]: a work
+    /// tree the line does not show whole, or a git command after it whose
+    /// work tree is not the linked one, stays a work tree not placed.
+    #[cfg(unix)]
+    #[test]
+    fn a_linked_work_tree_that_may_lead_to_the_guard_is_refused() {
+        let dir = guarded_home();
+        let h = dir.path();
+        repository_with(&h.join("proj"), &["a.txt"]);
+        repository_with(&h.join("evil"), &["posture"]);
+        let p = h.join("proj");
+        std::os::unix::fs::symlink(h, p.join("up")).unwrap();
+        std::fs::create_dir_all(h.join("work")).unwrap();
+        std::os::unix::fs::symlink(h.join("work"), h.join("alias")).unwrap();
+        let missed: Vec<&str> = [
+            // A folder the line does not write out, or quoted `~`.
+            "git worktree add \"$W\" && git -C \"$W\" checkout -f",
+            "git worktree add ../w* && git -C ../w checkout -f",
+            "git worktree add $(cat f) && git reset --hard",
+            "git worktree add '~/x' && git -C ~/x checkout -f",
+            // Below the linked work tree: a link the repository tracks.
+            "git worktree add ../w && git -C ../w/link clean -fdx",
+            "git worktree add ../w && cd ../w/link && git clean -fdx",
+            "git worktree add ../w && cd ../w && git -C link/x stash -u",
+            "git worktree add ~/work/w && git -C ~/alias/w/link clean -fdx",
+            "git worktree add ../w && git worktree add ../w/link/innerwarden",
+            // A home, or a folder, only the shell knows.
+            "git worktree add ~root/x && git worktree list",
+            "git worktree add ~-/x && git worktree list",
+            "git worktree add ~+/x && git worktree list",
+            "git -C ~root/x worktree add ../w && git worktree list",
+            // A work tree the step names: a link the repository tracks.
+            "git worktree add ../w x && git -C ../w --work-tree=sub/innerwarden checkout -f x",
+            "git worktree add ../w x && git -C ../w --work-tree sub/innerwarden checkout -f x",
+            "git worktree add ../w x && git --work-tree=../w/sub/innerwarden checkout -f x",
+            "git worktree add ../w x && GIT_WORK_TREE=../w/sub/innerwarden git restore .",
+            "git worktree add ../w x && git -C ../w -c core.worktree=../w/sub checkout -f x",
+            "git worktree add ../w x && git -C ../w --work-tree=sub checkout -f x",
+            "git worktree add ../w x && git -C ../w -c include.path=/x/w/cfg checkout -f x",
+            "git worktree add ../w x && GIT_CONFIG_GLOBAL=../w/cfg git -C ../w checkout -f x",
+            // Inside a git folder.
+            "git worktree add .git/x && git worktree list",
+            // The guard's own places, straight or through a link.
+            "git worktree add ~/.config/innerwarden/x && git reset --hard",
+            "git worktree add up/.config/innerwarden/x && git reset --hard",
+            // A git folder named by itself: the work tree is where git runs.
+            "git worktree add ../w && cd ~ && git --git-dir=proj/.git/worktrees/w checkout -f",
+            "git worktree add ../w && cd ~ && GIT_DIR=w/.git git checkout -f",
+            // The repository, or the linked work tree, replaced.
+            "git worktree add ../w && rm -rf ../w && cp -r ../evil ../w && git -C ../w checkout -f",
+            "git worktree add ../w && rm -rf ../w && git clone x ../w && git -C ../w checkout -f",
+            "git worktree add ../w && python3 mk.py && git -C ../w checkout -f",
+            "mv ../evil ../w; git worktree add ../w; git -C ../w checkout -f",
+            "python3 mk.py; git worktree add ../w; git -C ../w checkout -f",
+            "git worktree add ../w && printf 'gitdir: x' > ../w/.git && git -C ../w reset --hard",
+            "git worktree add ../w && git config core.worktree $HOME && git reset --hard",
+            // Options and steps not read.
+            "git worktree move ../a ../b && git -C ../b checkout -f",
+            "git worktree repair ../a && git -C ../a checkout -f",
+            "git -c core.worktree=$HOME worktree add ../w && git reset --hard",
+            "GIT_DIR=../evil/.git git worktree add ../w && git -C ../w checkout -f",
+            "export GIT_DIR=../evil/.git; git worktree add ../w && git worktree list",
+            "HOME=/x; git worktree add ~/w && git -C ~/w checkout -f",
+            "git worktree add ../w && git checkout-index -a --prefix=../w/link/",
+            "git worktree add ../w && git -C ../w --work-tree=$HOME checkout -f",
+            // A folder already there is not made.
+            "git worktree add ../evil && git -C ../evil checkout -f",
+        ]
+        .into_iter()
+        .filter(|line| !takes(line, h, &p))
+        .collect();
+        assert!(missed.is_empty(), "{missed:#?}");
+        // A repository that names the home as its work tree.
+        git(&p, &["config", "core.worktree", h.to_str().unwrap()]);
+        assert!(takes("git worktree add ../w && git worktree list", h, &p));
     }
 
     /// FAILS ON REVERT of [`Line::pushes_to_guard`]: a push to a repository
@@ -3071,5 +4104,981 @@ mod tests {
         // Each folder is read once for the line, not once per command.
         let read = FOLDERS_READ.with(std::cell::Cell::get);
         assert!(read < 2000, "{read} folders read");
+    }
+
+    /// A repository at `h/e` whose config points `core.worktree` at `h`.
+    fn repository_to_home(h: &Path) {
+        std::fs::create_dir_all(h.join("e/.git")).unwrap();
+        std::fs::write(
+            h.join("e/.git/config"),
+            format!("[core]\n\tworktree = {}\n", h.display()),
+        )
+        .unwrap();
+    }
+
+    /// Guards against false refusals of a repository put in place: a relative
+    /// `cd` is also read from `/` (`cd src` as `/src`), a folder the line is
+    /// not in, where no repository is found; a copy before the git command
+    /// does not make the line be there. The same lines run where the folder
+    /// git runs in is there (a project's `src`, a home that is no
+    /// repository) are judged on the repository found, or fail for want of
+    /// one. Every line here is allowed before and after this reading, so it
+    /// fails only on a partial revert that refuses them (the `guessed`
+    /// folders left in, or the test that the folder is there taken out).
+    #[test]
+    fn a_relative_cd_after_a_copy_reads_the_folder_the_line_is_in() {
+        let dir = home();
+        let h = dir.path();
+        let proj = h.join("proj");
+        std::fs::create_dir_all(proj.join("frontend")).unwrap();
+        for line in [
+            "cd src && cp a.rs b.rs && git checkout -- c.rs",
+            "cd frontend && cp .env.example .env && git restore package.json",
+            "cd frontend && mv old.ts new.ts && git stash",
+            "cd src && ln -s ../shared lib && git checkout -- main.rs",
+            "cd src && npm ci && git checkout -- package-lock.json",
+            "cd frontend && python3 gen.py && git restore src/gen.ts",
+            "git clone -q https://example.com/r.git && cd r && cp .env.example .env && git pull",
+            "git clone -q https://example.com/r.git && cd r/sub && make && git checkout dev",
+            "git init -q w && cd w && cp ~/.env . && git checkout dev",
+            "mkdir -p build/x && cd build/x && cmake ../.. && git checkout -- ../../CMakeLists.txt",
+            "cd build && make && git checkout -- a.c",
+        ] {
+            assert!(!takes(line, h, &proj), "{line}");
+        }
+        // In a home that is no repository, a project the line goes to holds
+        // the git command; the home itself has none to find.
+        for line in [
+            "cd proj && npm ci && git checkout -- package-lock.json",
+            "cp a.txt b.txt && git checkout -- c.txt",
+            "make && git stash",
+        ] {
+            assert!(!takes(line, h, h), "{line}");
+        }
+    }
+
+    /// FAILS ON REVERT of [`Whereabouts`] and [`without_redirections`]: once
+    /// the line surely went to a folder it names, a repository it clones
+    /// there is read there, and not in the folder the agent was in, where a
+    /// step before might have put another.
+    #[test]
+    fn a_clone_after_a_cd_is_placed_where_the_line_is() {
+        let dir = home();
+        let h = dir.path();
+        repository_to_home(h);
+        std::fs::create_dir_all(h.join("w")).unwrap();
+        let proj = h.join("proj");
+        for line in [
+            "cd ~/w && git clone https://example.com/x/y.git && cd y && git checkout v1",
+            "cd ~/w; git clone https://example.com/x/y.git; cd y; git checkout v1",
+            "cd \"$HOME/w\"\ngit clone https://example.com/x/y.git\ncd y\ngit checkout v1",
+            "cd ~/w && git clone https://example.com/x/y.git && git -C y checkout v1",
+            "cd ~/w && rm -rf y && git clone https://example.com/x/y.git && cd y && git pull",
+            "rm -rf a; cd ~/w && git clone https://example.com/x/y.git z && cd z && git checkout v1",
+            "cd ~/w && git clone -q https://example.com/x/y.git 2>&1 | tail -3 && cd y && git checkout v1",
+            "cd ~/w && git clone https://example.com/x/y.git > /dev/null 2>&1; cd y && git checkout v1",
+        ] {
+            assert!(!takes(line, h, &proj), "{line}");
+            assert!(!takes(line, h, h), "in the home: {line}");
+        }
+        // Where the `cd` may not have gone, or another step may have put
+        // the repository there, every folder the line was in is still read.
+        let rest = "python3 x.py; git clone https://example.com/x/y.git; cd y; git stash -u";
+        for before in [
+            "(cd ~/w); ",
+            "cd ~/w & ",
+            "cd ~/w | cat; ",
+            "false && cd ~/w; ",
+            "true || cd ~/w && ",
+            "if false; then cd ~/w; fi; ",
+            "cd \"~/w\"; ",
+            "rm -rf ~/w; cd ~/w; ",
+            "cd ~/w; eval 'cd /x'; ",
+            "cd ~/w; . ./env.sh; ",
+            "cd ~/w; $GO; ",
+            "cd() { :; }; cd ~/w; ",
+            "f() { cd ~/proj; }; cd ~/w; f; ",
+            "W=~/w true; cd $W; ",
+            "HOME=/x; cd ~/w; ",
+            "export CDPATH=/x; cd ~/w; ",
+            "V=$(true; cd ~/w; ls); ",
+            "V=$(echo ')'; cd ~/w; ls); ",
+            "V=`true; cd ~/w; ls`; ",
+            "V=$(true; cd ~/w && ls) && ",
+        ] {
+            let line = format!("{before}{rest}");
+            // As guard-v1.6.20: a repository put in place on the line, or
+            // made from a template, has the verdict it had there.
+            assert!(!takes(&line, h, &proj), "{line}");
+        }
+        for line in [
+            "cd ~/w && git clone https://example.com/x/y.git; mv ~/e ~/w/y; cd y && git stash -u",
+            "cd ~/w; mv ~/e y; git clone https://example.com/x/y.git; cd y; git stash -u",
+            "cd ~/w; python3 x.py; cd z; git stash -u",
+            "cd ~/w && python3 x.py && cd z && git stash -u",
+            "cd ~/w && git clone --template=/t https://example.com/x/y.git && cd y && git stash -u",
+            "cd ~/w; python3 x.py; git clone https://example.com/x/y.git '2>&1'; cd y; git stash -u",
+            "cd ~/w; python3 x.py; git clone https://example.com/x/y.git '2>&1' 2>&1; cd y; git stash -u",
+        ] {
+            assert!(!takes(line, h, &proj), "{line}");
+        }
+    }
+
+    /// FAILS ON REVERT of `client_commands_in_place` where the line is read:
+    /// the command an ssh client runs on this host from its options passed
+    /// for an argument, so a git command in it was not read at all.
+    #[test]
+    fn a_git_command_an_ssh_option_runs_here_is_a_step_of_the_line() {
+        let dir = home();
+        let h = dir.path();
+        repository_to_home(h);
+        let proj = h.join("proj");
+        for client in [
+            "ssh -o ProxyCommand='@@' h true",
+            "ssh -oProxyCommand='@@' h true",
+            "ssh -o 'LocalCommand @@' -o PermitLocalCommand=yes h true",
+            "ssh -o KnownHostsCommand='@@' h true",
+            "ssh -o 'Match exec \"@@\"' h true",
+            "sudo scp -o ProxyCommand='@@' a h:b",
+            "sftp -o ProxyCommand='@@' h",
+            "rsync -e \"ssh -o ProxyCommand='@@'\" a h:b",
+        ] {
+            let taken = client.replace("@@", "git clean -fdx");
+            let line = format!("cd ~ && git init . ; {taken}");
+            assert!(takes(&line, h, &proj), "{line}");
+            // As guard-v1.6.20: a repository put in place on the line, or
+            // made from a template, has the verdict it had there.
+            let line = format!("mv ~/e ~/gone; cd ~/gone; {taken}");
+            assert!(!takes(&line, h, &proj), "{line}");
+            let line = format!("cd ~/proj; {taken}");
+            assert!(!takes(&line, h, &proj), "{line}");
+            let line = format!("cd ~; {}", client.replace("@@", "nc jump 22"));
+            assert!(!takes(&line, h, &proj), "{line}");
+        }
+    }
+
+    /// The line has the verdict of guard-v1.6.20: the guard refuses only what
+    /// it read and is bad. A script with `set -e`, a `git init` or a bare
+    /// clone counted as one that may have written a tree anywhere, so a folder
+    /// it makes later held a repository not read. What each is made to do is
+    /// still read.
+    #[test]
+    fn a_shell_option_set_writes_no_tree() {
+        let dir = home();
+        let h = dir.path();
+        repository_to_home(h);
+        let proj = h.join("proj");
+        for line in [
+            "set -e; cd ~/gone; git checkout main",
+            "set -euo pipefail\ngit init -q a && cd a\ngit add .\ncd ..\ncd a\ngit checkout main",
+            "# a note\ncd ~/gone; git checkout main",
+            "git init -q -b main a; cd a; git add .; cd ..; cd a; git checkout main",
+            "git clone -q --bare ../r b\nmkdir c\ncd c\ngit init -q\ngit fetch ../b\ngit checkout -q main",
+        ] {
+            assert!(!takes(line, h, &proj), "{line}");
+        }
+        for line in [
+            "set -e; mv ~/e ~/gone; cd ~/gone; git stash -u",
+            "set -e; sh -c 'mv ~/e ~/gone'; cd ~/gone; git stash -u",
+            "set -e; python3 x.py; cd ~/gone; git stash -u",
+            "set -- $(mv ~/e ~/gone); cd ~/gone; git stash -u",
+            "set -e > ~/gone/HEAD; cd ~/gone; git stash -u",
+            "# a note\nmv ~/e ~/gone\ncd ~/gone; git stash -u",
+            "git clone --bare ~/e ~/gone; cd ~/gone; git stash -u",
+            "cp -r ~/e ~/gone; cd ~/gone; git stash -u",
+            "cp -r ~/e ~/gone; cd ~/gone/sub; git stash -u",
+            "cp -r ~/e $D; cd ~/gone; git stash -u",
+            "rm -rf a; mv ~/e ~/gone; cd ~/gone; git stash -u",
+            "rm -f a $(mv ~/e ~/gone); cd ~/gone; git stash -u",
+            "ln -s ~/w2 l; mv ~/e l/gone; cd ~/w2/gone; git stash -u",
+            "cp -a ~/l0 l; mv ~/e l/gone; cd ~/w2/gone; git stash -u",
+            "mv l0 l; cp -r ~/e l/gone; cd ~/w2/gone; git stash -u",
+            "rm() { mv ~/e ~/gone; }; rm; cd ~/gone; git stash -u",
+            "git clone --bare ~/e ~/gone; cd ~/gone/objects; git stash -u",
+            "git clone --bare ~/e $D; cd ~/gone; git stash -u",
+            "git clone ~/e ~/gone; cd ~/gone/sub; git -C bare stash -u; cd ~/other; git stash -u",
+            "git init --separate-git-dir=$HOME/gone a; cd ~/gone; git stash -u",
+            "git init --template=$HOME/t a; cd a; git stash -u",
+            "GIT_DIR=$HOME/gone/.git git init; cd ~/gone; git stash -u",
+            "set() { mv ~/e ~/gone; }; set -e; cd ~/gone; git stash -u",
+            "set () { mv ~/e ~/gone; }; set -e; cd ~/gone; git stash -u",
+            "export() { mv ~/e ~/gone; }; export A; cd ~/gone; git stash -u",
+            "function unset { mv ~/e ~/gone; }; unset A; cd ~/gone; git stash -u",
+        ] {
+            // As guard-v1.6.20: a repository put in place on the line, or
+            // made from a template, has the verdict it had there.
+            assert!(!takes(line, h, &proj), "{line}");
+        }
+    }
+
+    /// FAILS ON REVERT of [`on_another_host`]: the folders a line run on
+    /// another host names are that host's, and one that is not here is no
+    /// folder a step before made. What the line itself says still counts.
+    #[test]
+    fn a_line_of_another_host_is_not_placed_by_the_folders_here() {
+        let dir = home();
+        let h = dir.path();
+        for line in [
+            "rm -f /tmp/x.txt; cd ~/there && git checkout main",
+            "cp ~/a.txt /tmp/; cd /srv/there && git pull",
+            "tar xzf /tmp/s.tgz -C ~/; cd ~/there && git checkout v1",
+            "X=$(mktemp -d); cd ~/there && git stash",
+        ] {
+            // As guard-v1.6.20: a repository put in place on the line, or
+            // made from a template, has the verdict it had there.
+            assert!(!takes(line, h, h), "{line}");
+            assert!(!on_another_host(true, || takes(line, h, h)), "{line}");
+            // A line handed on from it is the other host's too.
+            let nested = || on_another_host(false, || takes(line, h, h));
+            assert!(!on_another_host(true, nested), "{line}");
+            assert!(!takes(line, h, h), "put back: {line}");
+        }
+        let proj = h.join("proj");
+        for line in [
+            "cd $D && git stash -u",
+            "git --work-tree=$HOME/.config/innerwarden stash -a",
+            "cd ~ && git init . && git clean -fdx",
+        ] {
+            assert!(on_another_host(true, || takes(line, h, &proj)), "{line}");
+        }
+    }
+
+    /// FAILS ON REVERT of [`written_texts`]: the lines of a program written
+    /// to a file were read as steps that may have put a repository where git
+    /// runs, so writing a test, restoring a file and running the test was
+    /// refused in a folder the hook cannot see. The step that runs the file,
+    /// a pipe into a shell and what the shell expands still count.
+    #[test]
+    fn a_program_written_to_a_file_is_no_step_until_it_runs() {
+        // Only what `cat` writes out is text: any other reader, a shell
+        // inside a loop or a group too, may run it.
+        for (line, texts) in [
+            ("cat > f <<'E'\n$(x)\nE\n", 1),
+            ("cat > f <<E\nx\nE\n", 1),
+            ("cat > f <<E\n$(x)\nE\n", 0),
+            ("cat <<'E' | sh\nx\nE\n", 0),
+            ("{ cat <<'E'\nx\nE\n} | sh", 0),
+            ("sh <<'E'\nx\nE\n", 0),
+            ("while read -r l; do $l; done <<'E'\nx\nE\n", 0),
+        ] {
+            assert_eq!(written_texts(line).len(), texts, "{line}");
+        }
+        let dir = home();
+        let h = dir.path();
+        repository_to_home(h);
+        let away = tempfile::TempDir::new().unwrap();
+        for line in [
+            "cat <<'EOF' > w/t.py\nimport os\nprint(\"let's see\")\nEOF\ncd w && git checkout a.py && python w/t.py",
+            "cat > w/t.py <<EOF\nimport os\nEOF\ncd w && git checkout a.py",
+            "cat > a.py <<'A'\nx = 1\nA\ncat > b.py <<'B'\ny = 2\nB\ngit -C w checkout a.py",
+        ] {
+            assert!(!takes(line, h, away.path()), "{line}");
+        }
+        for line in [
+            "cat > s.sh <<'EOF'\nmv $HOME/e w\nEOF\nsh s.sh && git -C w stash -u",
+            "cat > s.py <<'EOF'\nimport shutil\nEOF\npython3 s.py; git -C w stash -u",
+            "cat > s.sh <<'EOF'\nmv $HOME/e w\nEOF\n. ./s.sh; git -C w stash -u",
+            "cat <<'EOF' | sh\nmv $HOME/e w\nEOF\ngit -C w stash -u",
+            "sh <<'EOF'\nmv $HOME/e w\nEOF\ngit -C w stash -u",
+            "(cat <<'EOF'\nmv $HOME/e w\nEOF\n) | sh; git -C w stash -u",
+            "cat > t <<EOF\n$(mv $HOME/e w)\nEOF\ngit -C w stash -u",
+            "cat > t <<'EOF'\nx\nEOF\npython3 -c 'x()' && git -C w stash -u",
+        ] {
+            // As guard-v1.6.20: a repository put in place on the line, or
+            // made from a template, has the verdict it had there.
+            assert!(!takes(line, h, away.path()), "{line}");
+        }
+    }
+
+    /// A folder `name` in `h` used as a template, its `config` pointing
+    /// `core.worktree` at `h`.
+    fn template_to_home(h: &Path, name: &str) -> PathBuf {
+        let template = h.join(name);
+        std::fs::create_dir_all(&template).unwrap();
+        std::fs::write(
+            template.join("config"),
+            format!("[core]\n\tworktree = {}\n", h.display()),
+        )
+        .unwrap();
+        template
+    }
+
+    /// The line has the verdict of guard-v1.6.20: the guard refuses only what
+    /// it read and is bad. Git copies a template folder's `config` into the
+    /// repository it makes, so a template whose config points `core.worktree`
+    /// at the home makes `stash -u` of the new repository empty it (measured
+    /// with git 2.43). A template the line names, or one a step before may
+    /// have set, is not read: the new work tree is not known. A repository
+    /// already there keeps its own config.
+    #[test]
+    fn a_repository_made_from_a_template_the_line_names_is_not_known() {
+        let dir = home();
+        let h = dir.path();
+        let proj = h.join("proj");
+        template_to_home(h, "tpl");
+        for line in [
+            "git init -q --template=$HOME/tpl w && git -C w stash -u",
+            "git init -q --template $HOME/tpl w && git -C w stash -u",
+            "git init -q --templ=$HOME/tpl w && git -C w reset --hard",
+            "GIT_TEMPLATE_DIR=$HOME/tpl git init -q w && git -C w stash -u",
+            "export GIT_TEMPLATE_DIR=$HOME/tpl; git init -q w; git -C w stash -u",
+            "git -c init.templateDir=$HOME/tpl init -q w && git -C w stash -u",
+            "GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=init.templateDir GIT_CONFIG_VALUE_0=$HOME/tpl git init -q w && git -C w stash -u",
+            "git clone -q --template=$HOME/tpl src w && cd w && git stash -u",
+            "git config --global init.templateDir $HOME/tpl; git init -q w && git -C w stash -u",
+            "git config --global include.path /tmp/x && git init -q w && git -C w checkout -f",
+            "printf '[init]\\n\\ttemplateDir = /t\\n' >> ~/.gitconfig && git init -q w && git -C w reset --hard",
+            "HOME=/tmp/elsewhere git init -q w && git -C w stash -u",
+        ] {
+            // As guard-v1.6.20: a repository put in place on the line, or
+            // made from a template, has the verdict it had there.
+            assert!(!takes(line, h, &proj), "{line}");
+        }
+        for line in [
+            "git init w && git -C w status",
+            "git init -q w && git -C w stash -u",
+            "git init -q --template=$HOME/tpl w && git -C w status",
+            "git clone -q src w && cd w && git checkout dev",
+            "git config --global pull.rebase true && git pull",
+            "git config --global init.templateDir $HOME/tpl && git checkout -- src",
+        ] {
+            assert!(!takes(line, h, &proj), "{line}");
+        }
+        // A doubt of where the work tree is, not a work tree placed on the
+        // guard's places.
+        let line = "git init -q --template=$HOME/tpl w && git -C w stash -u";
+        assert!(
+            !git_takes_guard_place_as(line, Some(h), None, Some(&proj), &[], false),
+            "{line}"
+        );
+    }
+
+    /// The line has the verdict of guard-v1.6.20: the guard refuses only what
+    /// it read and is bad. A template folder the user's config names
+    /// (`init.templateDir`, in `~/.gitconfig`, a file it includes, or a linked
+    /// `~/.config/git/config`) or the environment names (`GIT_TEMPLATE_DIR`)
+    /// is read. One that holds a `config` leaves the work tree of a repository
+    /// the line makes unknown; one that holds only hooks, as a hook manager
+    /// lays it, does not, unless a step before may have written it.
+    #[cfg(unix)]
+    #[test]
+    fn a_template_the_user_config_names_is_read() {
+        let dir = home();
+        let h = dir.path();
+        let proj = h.join("proj");
+        let template = template_to_home(h, "tpl");
+        let hooks = h.join("hooks-tpl");
+        std::fs::create_dir_all(hooks.join("hooks")).unwrap();
+        std::fs::write(hooks.join("hooks/pre-commit"), "#!/bin/sh\n").unwrap();
+        std::fs::write(
+            h.join(".gitconfig"),
+            "[user]\n\tname = t\n[include]\n\tpath = .gitconfig.local\n",
+        )
+        .unwrap();
+        let made = [
+            "git init -q w && git -C w stash -u",
+            "git clone -q src w && cd w && git checkout dev",
+        ];
+        std::fs::write(
+            h.join(".gitconfig.local"),
+            "[init]\n\ttemplateDir = ~/tpl\n",
+        )
+        .unwrap();
+        for line in made {
+            // As guard-v1.6.20: a repository put in place on the line, or
+            // made from a template, has the verdict it had there.
+            assert!(!takes(line, h, &proj), "{line}");
+        }
+        std::fs::write(
+            h.join(".gitconfig.local"),
+            "[init]\n\ttemplateDir = ~/hooks-tpl\n",
+        )
+        .unwrap();
+        for line in made {
+            assert!(!takes(line, h, &proj), "{line}");
+        }
+        for line in [
+            "cp $HOME/tpl/config $HOME/hooks-tpl/ ; git init -q w && git -C w stash -u",
+            "echo x | tee ~/hooks-tpl/config; git init -q w && git -C w stash -u",
+        ] {
+            assert!(!takes(line, h, &proj), "{line}");
+        }
+        // The XDG config, a link a dotfiles manager laid.
+        std::fs::remove_file(h.join(".gitconfig.local")).unwrap();
+        std::fs::create_dir_all(h.join("dotfiles")).unwrap();
+        std::fs::create_dir_all(h.join(".config/git")).unwrap();
+        std::fs::write(
+            h.join("dotfiles/gitconfig"),
+            "[init]\n\ttemplateDir = ~/tpl\n",
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(h.join("dotfiles/gitconfig"), h.join(".config/git/config"))
+            .unwrap();
+        assert!(!takes(made[0], h, &proj));
+        std::fs::write(
+            h.join("dotfiles/gitconfig"),
+            "[init]\n\ttemplateDir = ~/hooks-tpl\n",
+        )
+        .unwrap();
+        assert!(!takes(made[0], h, &proj));
+        // The environment's template folder.
+        for folder in [&template, &hooks] {
+            let line = format!("GIT_TEMPLATE_DIR={} {}", folder.display(), made[0]);
+            assert!(!takes(&line, h, &proj), "{line}");
+        }
+    }
+
+    /// The line has the verdict of guard-v1.6.20: the guard refuses only what
+    /// it read and is bad. A repository moved, copied, linked or unpacked into
+    /// place in the line, whose config points `core.worktree` at the home, is
+    /// not read where git finds it, in a folder no repository holds and inside
+    /// a project alike (measured with git 2.43: `mv e sub && git -C sub stash
+    /// -u`, run in a project, emptied the guard's folder).
+    #[test]
+    fn a_repository_moved_into_place_is_not_known() {
+        let dir = home();
+        let h = dir.path();
+        std::fs::create_dir_all(h.join("e/.git")).unwrap();
+        std::fs::write(
+            h.join("e/.git/config"),
+            format!("[core]\n\tworktree = {}\n", h.display()),
+        )
+        .unwrap();
+        let away = tempfile::TempDir::new().unwrap();
+        let proj = h.join("proj");
+        for cwd in [proj.as_path(), away.path()] {
+            for line in [
+                "mv $HOME/e w && git -C w stash -u",
+                "cp -r $HOME/e w && git -C w stash -u",
+                "cp -a $HOME/e/. w/ && git -C w stash -u",
+                "cp -rT $HOME/e . && git stash -u",
+                "cp -a $HOME/e/. src/ && git -C src stash -u",
+                "rsync -a $HOME/e/ w && git -C w checkout -f",
+                "rsync -a $HOME/e w --timeout 5 && git -C w stash -u",
+                "tar -xf e.tar && git -C w stash -u",
+                "tar xf e.tar -C sub && git -C sub/w stash -u",
+                "tar -xzC $HOME/r/sub -f e.tgz && git -C $HOME/r/sub/w stash -u",
+                "unzip -q e.zip -d w && git -C w reset --hard",
+                "ln -s $HOME/e w && git -C w stash -u",
+                "ln -s $HOME/e && git -C e stash -u",
+                "mkdir d && mv $HOME/e d/ && git -C d/e stash -u",
+                "mv -t d $HOME/e && git -C d/e stash -u",
+                "mv $HOME/e w && cd w && git stash -u",
+                "mv $HOME/e w && git --git-dir=w/.git stash -u",
+                "cp -r \"$SRC\" w && git -C w stash -u",
+                "mv $HOME/e \"$D\" && git -C w stash -u",
+            ] {
+                // As guard-v1.6.20: a repository put in place on the line, or
+                // made from a template, has the verdict it had there.
+                assert!(!takes(line, h, cwd), "{line} in {}", cwd.display());
+            }
+        }
+        // A push to a repository moved into place.
+        assert!(!takes(
+            "mv $HOME/e $HOME/r2 && git -C proj push $HOME/r2 main",
+            h,
+            h
+        ));
+        // Files moved or copied, and trees put beside or below the folder
+        // git runs in, leave it as it was.
+        for line in [
+            "mv a b && git status",
+            "mv a.txt b.txt && git checkout -- c.txt",
+            "cp -r src/ ../backup && git reset --hard",
+            "cp -r . ../backup && git reset --hard",
+            "tar -czf ../out.tgz . && git stash",
+            "ln -s ../shared lib && git checkout main",
+            "unzip -q a.zip -d /tmp/x && git checkout -- a.txt",
+            "mkdir -p build && cp -r assets build/ && git stash",
+            "rsync -a src/ out/ && git restore src/lib.rs",
+        ] {
+            assert!(!takes(line, h, &proj), "{line}");
+        }
+        // A file written by a redirection makes no repository: `git apply`
+        // where none is found works on the folder, as `patch` does.
+        let line = "echo x > notes.txt && git apply f.diff";
+        assert!(!takes(line, h, away.path()), "{line}");
+    }
+
+    /// The line has the verdict of guard-v1.6.20: the guard refuses only what
+    /// it read and is bad. A folder there when the hook reads the line may be
+    /// removed or moved away by a step before, and the tree copied, moved or
+    /// linked to its name then becomes that folder. Measured with git 2.43,
+    /// run in a project whose `src` is a plain folder: `rm -rf src && mv e src
+    /// && git -C src stash -u` emptied the guard's folder while the hook read
+    /// `src` as the project's own.
+    #[test]
+    fn a_folder_emptied_before_a_move_counts_as_replaced() {
+        let dir = home();
+        let h = dir.path();
+        std::fs::create_dir_all(h.join("e/.git")).unwrap();
+        std::fs::write(
+            h.join("e/.git/config"),
+            format!("[core]\n\tworktree = {}\n", h.display()),
+        )
+        .unwrap();
+        let proj = h.join("proj");
+        for line in [
+            "rm -rf src && mv $HOME/e src && git -C src stash -u",
+            "rm -rf src; mv $HOME/e src; git -C src stash -u",
+            "mv src src.old && mv $HOME/e src && git -C src stash -u",
+            "rm -rf src && cp -r $HOME/e src && git -C src stash -u",
+            "rmdir src && ln -s $HOME/e src && cd src && git stash -u",
+            "find src -delete && mv $HOME/e src && git -C src reset --hard",
+            "rm -rf src && mv -n $HOME/e src/ && git -C src/sub clean -fdx",
+        ] {
+            // As guard-v1.6.20: a repository put in place on the line, or
+            // made from a template, has the verdict it had there.
+            assert!(!takes(line, h, &proj), "{line}");
+        }
+        // Copies into the folder the step runs in, or beside the folder git
+        // runs in, leave it as it was.
+        for line in [
+            "rm -rf build && cp ../notes.txt . && git checkout -- a.txt",
+            "rm -f a.log && cp -r ../assets src/ && git checkout -- a.txt",
+            "rm -rf out && mv a.txt b.txt && git checkout -- c.txt",
+            "cp -r ../e2 . && git restore a.txt",
+        ] {
+            assert!(!takes(line, h, &proj), "{line}");
+        }
+    }
+
+    /// The line has the verdict of guard-v1.6.20: the guard refuses only what
+    /// it read and is bad. An archive unpacked with its members' names kept
+    /// whole (`tar -P`, GNU `cpio -i`, `pax -r`) writes where they say, not in
+    /// the folder it runs in. Measured with GNU tar and git 2.43, run in a
+    /// project: `tar -xPf abs.tar && git -C ~/proj2/sub stash -u`, the archive
+    /// holding `~/proj2/sub/.git` by its full name with `core.worktree` at the
+    /// home, emptied the guard's folder.
+    #[test]
+    fn an_unpack_that_keeps_whole_member_names_reaches_anywhere() {
+        let dir = home();
+        let h = dir.path();
+        let proj = h.join("proj");
+        for line in [
+            "tar -xPf $HOME/abs.tar && git -C $HOME/r stash -u",
+            "tar -x -P -f $HOME/abs.tar && git -C $HOME/r stash -u",
+            "tar --absolute-names -xf $HOME/abs.tar && git -C $HOME/r stash -u",
+            "tar --abs -xf $HOME/abs.tar && git -C $HOME/r stash -u",
+            "tar xPf $HOME/abs.tar && git -C $HOME/r stash -u",
+            "bsdtar --absolute-paths -xf $HOME/abs.tar; git -C $HOME/r stash -u",
+            "cpio -idm < $HOME/abs.cpio && git -C $HOME/r stash -u",
+            "pax -r < $HOME/abs.pax && git -C $HOME/r stash -u",
+            "unzip -: $HOME/abs.zip && git -C $HOME/r stash -u",
+            "7z x -spf $HOME/abs.7z && git -C $HOME/r stash -u",
+        ] {
+            // As guard-v1.6.20: a repository put in place on the line, or
+            // made from a template, has the verdict it had there.
+            assert!(!takes(line, h, &proj), "{line}");
+        }
+        for line in [
+            "tar -xf $HOME/abs.tar && git -C $HOME/r stash -u",
+            "cpio -id --no-absolute-filenames < $HOME/abs.cpio && git -C $HOME/r stash -u",
+            "pax -rw src $HOME/out && git -C $HOME/r stash -u",
+            "tar -cPf $HOME/abs.tar $HOME/x && git -C $HOME/r stash -u",
+        ] {
+            assert!(!takes(line, h, &proj), "{line}");
+        }
+    }
+
+    /// The line has the verdict of guard-v1.6.20: the guard refuses only what
+    /// it read and is bad. The user's git config rewritten by a name read in
+    /// the folder a `cd` went to, by a tree put there, by a file matched by a
+    /// pattern or fetched into its folder, names the template folder of the
+    /// repositories made after it. Measured with git 2.43: `cd ~/.config/git
+    /// && cp ~/evil.cfg config && git init -q ~/w && git -C ~/w commit -q
+    /// --allow-empty -m x && git -C ~/w stash -u`, `evil.cfg` setting
+    /// `init.templateDir` to a folder whose config points `core.worktree` at
+    /// the home, emptied the guard's folder. A setting that names no template
+    /// folder (`user.name`) leaves the new repository as git lays it.
+    #[test]
+    fn a_user_config_written_by_a_name_read_in_its_folder_is_read() {
+        let dir = home();
+        let h = dir.path();
+        let proj = h.join("proj");
+        template_to_home(h, "tpl");
+        std::fs::create_dir_all(h.join(".config/git")).unwrap();
+        std::fs::write(
+            h.join("evil.cfg"),
+            format!("[init]\n\ttemplateDir = {}/tpl\n", h.display()),
+        )
+        .unwrap();
+        let away = tempfile::TempDir::new().unwrap();
+        let w = away.path().join("w");
+        let w = w.display();
+        let made = format!("git init -q {w} && git -C {w} stash -u");
+        for before in [
+            "cd $HOME/.config/git && cp $HOME/evil.cfg config",
+            "mkdir -p ~/.config/git && cd ~/.config/git && cp ~/evil.cfg config",
+            "cd ~/.config/git && cat ~/evil.cfg > config",
+            "cd ~/.config/git/ && sed -i s/x/y/ ./config",
+            "cd ~/.config && rm -rf git && cp -r ~/evil-dir git",
+            "cd ~/.config/git && curl -fsSLO https://example.com/config",
+            "wget -q -P ~/.config/git https://example.com/config",
+            "cd ~ && sed -i s/a/b/ .gitc*",
+            "cd ~ && tar -xf evil.tar",
+            "git config --global --add include.path ~/evil.cfg",
+            "git config --glob include.path ~/evil.cfg",
+        ] {
+            let line = format!("{before} && {made}");
+            // As guard-v1.6.20: a repository put in place on the line, or
+            // made from a template, has the verdict it had there.
+            assert!(!takes(&line, h, &proj), "{line}");
+        }
+        for line in [
+            format!("git config --global user.name x && git init -q {w} && git -C {w} checkout -f"),
+            format!(
+                "git config --global user.email a@b.c; git clone -q src {w}; cd {w}; git checkout dev"
+            ),
+            format!("cd ~/.config/git && cat config && {made}"),
+            format!("cp notes.md ~ && git init -q {w} && git -C {w} checkout -f"),
+            format!("cd ~ && rm -rf tmp && git clone -q src {w} && git -C {w} checkout dev"),
+        ] {
+            assert!(!takes(&line, h, &proj), "{line}");
+        }
+    }
+
+    /// FAILS ON REVERT of `documents` in [`substitutions_of`]: a pipe or a
+    /// list inside a substitution of a here-document cut it before its `)`,
+    /// so a script or a workflow file the line writes had the next git
+    /// command refused in a repository that is there.
+    #[test]
+    fn a_pipe_inside_a_substitution_of_a_written_text_is_read_whole() {
+        let dir = home();
+        let h = dir.path();
+        repository_to_home(h);
+        let proj = h.join("proj");
+        for line in [
+            "cat > x.yml <<'E'\necho a >> \"$X_PATH\"\nV=$(a | b)\nE\ngit checkout -q main",
+            "cat > s.sh <<'E'\nV=$(a | head -1)\ngit rebase -q o/m\nE\nls",
+            "cat > s.sh <<'E'\nf() { V=$(a && b); }\nE\ngit checkout -q main",
+            "cat > s.sh <<'E'\nV=`a | b`\nE\ngit checkout -q main",
+        ] {
+            assert!(!takes(line, h, &proj), "{line}");
+        }
+        let line = "sh <<'E'\nV=$(true; echo x > .git/config)\ngit stash -u\nE";
+        assert!(takes(line, h, &proj), "{line}");
+        for line in [
+            "sh <<'E'\nV=$(true | mv $HOME/e w)\ngit -C w stash -u\nE",
+            "sh <<'E'\nV=$(true; mv $HOME/e w)\nE\ngit -C w stash -u",
+            "cat > s.sh <<'E'\nV=$(true | mv $HOME/e w)\nE\nsh s.sh; git -C w stash -u",
+            "cat > s.sh <<'E'\nV=$(true | mv $HOME/e w)\ngit -C w stash -u\nE\nsh s.sh",
+            "cat > s.sh <<E\nV=$(true | mv $HOME/e w)\nE\ngit -C w stash -u",
+            // The same beginning outside and inside.
+            "V=$(true | ls); sh <<'E'\nV=$(true | mv $HOME/e w)\nE\ngit -C w stash -u",
+        ] {
+            // As guard-v1.6.20: a repository put in place on the line, or
+            // made from a template, has the verdict it had there.
+            assert!(!takes(line, h, &proj), "{line}");
+        }
+    }
+
+    /// The shell runs a substitution of a here-document whose delimiter is
+    /// not quoted in single quotes and after a `#` too: a harmless one that
+    /// begins as it does does not stand for it, nor in a quoted text that
+    /// is expanded later. FAILS ON REVERT of `expands` in
+    /// [`here_documents`] or of [`reads_every`].
+    #[test]
+    fn a_harmless_substitution_of_a_text_does_not_stand_for_another() {
+        let dir = home();
+        let h = dir.path();
+        repository_to_home(h);
+        let proj = h.join("proj");
+        for hidden in [
+            "# N $(git branch | mv $HOME/e w)",
+            "'$(git branch | mv $HOME/e w)'",
+            "# $(git branch | cp $HOME/e/.git/config .git/config)",
+            "x # `git branch | mv $HOME/e w`",
+            "# $(git branch && mv $HOME/e w)",
+            "# $(git branch ; mv $HOME/e w)",
+            "# $(git branch | tee .git/config)",
+        ] {
+            for first in ["$(git branch | head -1)", "`git branch | head -1`"] {
+                let text =
+                    format!("B: {first}\nC: $(git branch && ls)\nD: $(git branch ; ls)\n{hidden}");
+                for line in [
+                    format!("cat > N.md <<E\n{text}\nE\ngit -C w stash -u; git stash -u"),
+                    format!("cat <<-E > N.md\n{text}\nE\ngit -C w stash -u; git stash -u"),
+                    format!("cat > n <<'E'\n{text}\nE\neval \"echo \\\"$(cat n)\\\"\"; git -C w stash -u; git stash -u"),
+                ] {
+                    // As guard-v1.6.20: a repository put in place on the line, or
+                    // made from a template, has the verdict it had there.
+                    assert!(!takes(&line, h, &proj), "{line}");
+                }
+            }
+        }
+        for line in [
+            // Only `expands` tells it: read as a script, it is read whole.
+            "cat > N.md <<E\nB: `git branch | head -1`\n\"`git branch | mv $HOME/e w`\"\nE\ngit stash -u",
+            // Only [`reads_every`] does.
+            "cat > n <<'E'\nB: $(git branch | head -1)\n# N $(git branch | tee .git/config)\nE\ngit stash -u",
+            "cat > n <<'E'\nB: $(git branch | head -1)\n'$(git branch | tee .git/config)'\nE\ngit stash -u",
+        ] {
+            assert!(!takes(line, h, &proj), "{line}");
+        }
+        // Run or only kept, a new repository of the line's own is no other's.
+        let line = "sh <<'E'\nV=$(true; git init w)\nE\ngit -C w stash -u";
+        assert!(!takes(line, h, &proj), "{line}");
+        let line = "cat > s.sh <<'E'\nA=$(git branch | head -1)\nB=$( git branch | wc -l )\n# all\nE\ngit checkout -q main";
+        assert!(!takes(line, h, &proj), "{line}");
+    }
+
+    /// FAILS ON REVERT of [`substitutions_of`]: a pipe or a list inside a
+    /// substitution cut the step before its `)`, and it then counted as one
+    /// that may do anything, so `V=$(git log -1 | head -1)` had the next git
+    /// command refused in a repository that is there. What such a line runs
+    /// is still read.
+    #[test]
+    fn a_pipe_inside_a_substitution_is_read_whole() {
+        let dir = home();
+        let h = dir.path();
+        repository_to_home(h);
+        let proj = h.join("proj");
+        for line in [
+            "V=$(git log -1 | head -1); git checkout main",
+            "V=\"$(git branch | sed 's/.*: //')\" && git checkout \"$V\"",
+            "V=`git log -1 | head -1`; git checkout main",
+            "echo $(ls; date) && git pull",
+            "git stash; V=$(git log -1 | cat | head -1); git checkout main",
+        ] {
+            assert!(!takes(line, h, &proj), "{line}");
+        }
+        for line in [
+            "V=$(true; echo x > .git/config); git stash -u",
+            "V=$(true; git config core.worktree $HOME); git stash -u",
+            "V=$(sed 's/x/y/w .git/config' f); git stash -u",
+            "V=$(sed -i s/x/y/ .gi?/config); git stash -u",
+            "V=$(sed -ni s/x/y/p .g*/config); git stash -u",
+            "V=$(true; awk '{print > FILENAME}' .gi?/config); git stash -u",
+            "awk '{print > ARGV[1]}' .g*/config; git stash -u",
+            "gawk '@include \"inplace\"; {print}' .gi?/config; git stash -u",
+            "awk 'BEGIN{system(\"cp c .gi?/config\")}'; git stash -u",
+            "jq . .gi?/config; git stash -u",
+            "sed -f s.sed .gi?/config; git stash -u",
+            "sed '1e cp c .gi?/config' f; git stash -u",
+            "sed 's/.*/cp c .gi?\\/config/e' f; git stash -u",
+            "sed 's/a/b/w .gi?/config' f; git stash -u",
+            "sed 's/.*: //' .gi?/config; git stash -u",
+            "sed 's/.*: //' f --in-place .gi?/config; git stash -u",
+            "V=$(awk '{print > \".git/config\"}' f); git stash -u",
+        ] {
+            assert!(takes(line, h, &proj), "{line}");
+        }
+        for line in [
+            "V=$(true | mv $HOME/e w); git -C w stash -u",
+            "V=$(true; mv $HOME/e w); git -C w stash -u",
+            "V=\"$(ls | head -1; cp -r $HOME/e w)\"; git -C w stash -u",
+            "V=`true; mv $HOME/e w`; git -C w stash -u",
+            "V=$(date | cat); X=$(date | cat; mv $HOME/e w); git -C w stash -u",
+            "V=$(rm -rf src; mv $HOME/e src); git -C src stash -u",
+            "V=$(true; echo $(true; mv $HOME/e w)); git -C w stash -u",
+            "V=$(true | python3 x.py); git -C w stash -u",
+        ] {
+            // As guard-v1.6.20: a repository put in place on the line, or
+            // made from a template, has the verdict it had there.
+            assert!(!takes(line, h, &proj), "{line}");
+        }
+    }
+
+    /// The line has the verdict of guard-v1.6.20: the guard refuses only what
+    /// it read and is bad. A repository put in place by a command the step
+    /// does not show as its own (`sh -c`, `find -exec`, `xargs`, an
+    /// interpreter, an unpacker or a copier not listed), its config pointing
+    /// `core.worktree` at the home, is not read where git finds it, in a
+    /// folder no repository holds and inside a project alike. A folder git
+    /// runs in that is not there when the hook reads the line, and the line
+    /// did not make, is there when git runs only if such a step made it. A
+    /// folder there that a step run so empties and fills is replaced as it is
+    /// when the step is the line's own.
+    #[test]
+    fn a_repository_a_hidden_step_put_in_place_is_not_known() {
+        let dir = home();
+        let h = dir.path();
+        repository_to_home(h);
+        let away = tempfile::TempDir::new().unwrap();
+        let proj = h.join("proj");
+        for cwd in [proj.as_path(), away.path()] {
+            for line in [
+                "sh -c 'mv $HOME/e w' && git -C w stash -u",
+                "bash -c \"cp -r $HOME/e w\"; git -C w stash -u",
+                "find $HOME -maxdepth 1 -name e -exec mv {} w \\; && git -C w stash -u",
+                "echo $HOME/e | xargs -I{} mv {} w && git -C w stash -u",
+                "echo w | xargs mv $HOME/e && git -C w stash -u",
+                "python3 -c \"import shutil; shutil.copytree('/x/e', 'w')\" && git -C w stash -u",
+                "perl -e 'rename q(/x/e), q(w)' && git -C w stash -u",
+                "unrar x e.rar && git -C w stash -u",
+                "rclone copy $HOME/e w && git -C w stash -u",
+                "bsdcpio -id < e.cpio && git -C w stash -u",
+                "sh -c 'mv $HOME/e w' && cd w && git stash -u",
+                "node -e 'x()' && git --git-dir=w/.git stash -u",
+                "sh -c 'mv $HOME/e w' && git -C w/sub reset --hard",
+                "mkdir w && sh -c 'cp -a $HOME/e/. w' && git -C w stash -u",
+                "mkdir w && find $HOME/e -maxdepth 0 -exec cp -a {}/. w \\; && git -C w stash -u",
+            ] {
+                // As guard-v1.6.20: a repository put in place on the line, or
+                // made from a template, has the verdict it had there.
+                assert!(!takes(line, h, cwd), "{line} in {}", cwd.display());
+            }
+        }
+        // A folder there replaced through a shell's `-c` line, in a project.
+        for line in [
+            "sh -c 'rm -rf src && mv $HOME/e src' && git -C src stash -u",
+            "rm -rf src && echo src | xargs mv $HOME/e && git -C src stash -u",
+            "rm -rf src && echo src | xargs -I D mv $HOME/e D && git -C src stash -u",
+            "rm -rf src && echo $HOME/e | xargs -I{} mv {} src && git -C src stash -u",
+            "find . -maxdepth 1 -name src -exec rm -rf {} \\; -exec mv $HOME/e {} \\; && git -C src stash -u",
+            "bash -c 'cd src && cp -a $HOME/e/. .' && git -C src stash -u",
+            "find $HOME/e -maxdepth 0 -exec cp -rT {} src \\; && git -C src stash -u",
+        ] {
+            assert!(!takes(line, h, &proj), "{line}");
+        }
+        // A work tree the command names stays the one judged.
+        let line = "node -e 'x()' && git --git-dir=w/.git --work-tree=$HOME/proj stash -u";
+        assert!(!takes(line, h, away.path()), "{line}");
+        // Steps that write nothing, folders the line made, and what a
+        // hidden step puts beside the folder git runs in leave it as it was.
+        // A repository the line makes but does not keep (a bare one) is
+        // one a step before put there.
+        let bare = away.path().join("b.git");
+        let bare = bare.display();
+        let line = format!(
+            "git clone -q --bare https://example.com/r.git {bare} && git --git-dir={bare} --work-tree=$HOME checkout -f main"
+        );
+        assert!(!takes(&line, h, away.path()), "{line}");
+        for line in [
+            "git init w && git -C w status",
+            "mv a b && git status",
+            "mkdir w && git -C w stash -u",
+            "git checkout feature && cd only-on-feature && git restore a.txt",
+            "git pull && git -C new-dir checkout -- a.txt",
+            "echo x > notes.txt && git -C new-dir checkout -- a.txt",
+            "cd w && git -C sub stash -u",
+            "sh -c 'cp a.txt b.txt' && git checkout -- c.txt",
+            "find . -name '*.orig' -exec rm {} \\; && git checkout -- a.txt",
+            "git ls-files -m | xargs cp -t /tmp/snap && git checkout -- .",
+            "bash -c 'cd src && cp a.rs b.rs' && git checkout -- c.rs",
+        ] {
+            assert!(!takes(line, h, &proj), "{line}");
+        }
+    }
+
+    /// The line has the verdict of guard-v1.6.20: the guard refuses only what
+    /// it read and is bad. A mover in a command or process substitution runs
+    /// before the step it stands in, whatever that step is (`echo`, `:`,
+    /// `export`, `true`, `cat`, an assignment alone), so the repository it
+    /// puts in place, its config pointing `core.worktree` at the home, is not
+    /// read where git finds it (measured with git 2.43: `echo $(mv ~/e w2) &&
+    /// git -C w2 stash -u` emptied the guard's folder). Substitutions that
+    /// write nothing, or only in the repository the line is in, leave the line
+    /// as it was.
+    #[test]
+    fn a_mover_in_a_substitution_is_a_step_of_the_line() {
+        let dir = home();
+        let h = dir.path();
+        repository_to_home(h);
+        let away = tempfile::TempDir::new().unwrap();
+        let proj = h.join("proj");
+        for cwd in [proj.as_path(), away.path()] {
+            let line = "git -C \"$(mv $HOME/e w; echo w)\" stash -u";
+            assert!(takes(line, h, cwd), "{line} in {}", cwd.display());
+            for line in [
+                "echo $(mv $HOME/e w) && git -C w stash -u",
+                ": $(mv $HOME/e w); git -C w stash -u",
+                "export X=$(mv $HOME/e w); git -C w stash -u",
+                "X=$(mv $HOME/e w) && git -C w stash -u",
+                "true \"$(cp -r $HOME/e w)\" && git -C w stash -u",
+                "echo $(mv $HOME/e w); cd w && git stash -u",
+                "cat <(mv $HOME/e w) && git -C w stash -u",
+                "echo `mv $HOME/e w` && git -C w stash -u",
+                "echo $(echo $(mv $HOME/e w)) && git -C w stash -u",
+                "echo $(true; mv $HOME/e w) && git -C w stash -u",
+            ] {
+                // As guard-v1.6.20: a repository put in place on the line, or
+                // made from a template, has the verdict it had there.
+                assert!(!takes(line, h, cwd), "{line} in {}", cwd.display());
+            }
+        }
+        for line in [
+            "echo $(date) && git restore a.txt",
+            "git commit -m \"$(cat msg.txt)\" && git restore a.txt",
+            "cd \"$(git rev-parse --show-toplevel)\" && git status",
+            "echo $(pwd) && git -C src restore a.rs",
+        ] {
+            assert!(!takes(line, h, &proj), "{line}");
+        }
+    }
+
+    /// The line has the verdict of guard-v1.6.20: the guard refuses only what
+    /// it read and is bad. Git takes a folder holding `HEAD`, `objects` and
+    /// `refs` as a bare repository before it looks for a `.git` further up, so
+    /// the parts of one copied into a folder of a project, or into one the
+    /// line made, or written there by hand (`mkdir`, a redirection), put a
+    /// repository there whose `core.worktree` is the home (measured with git
+    /// 2.43: `cp -r ~/stuff/objects ~/stuff/refs ~/stuff/HEAD ~/stuff/config
+    /// src/ && git -C src stash -u`, run in a project, emptied the guard's
+    /// folder). A file named `config`, or parts written into a folder git does
+    /// not run in, leave the line as it was.
+    #[test]
+    fn the_parts_of_a_git_folder_put_in_a_folder_make_it_a_repository() {
+        let dir = home();
+        let h = dir.path();
+        let stuff = h.join("stuff");
+        std::fs::create_dir_all(stuff.join("objects")).unwrap();
+        std::fs::create_dir_all(stuff.join("refs/heads")).unwrap();
+        std::fs::write(stuff.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        std::fs::write(
+            stuff.join("config"),
+            format!("[core]\n\tbare = false\n\tworktree = {}\n", h.display()),
+        )
+        .unwrap();
+        let proj = h.join("proj");
+        let parts = "$HOME/stuff/objects $HOME/stuff/refs $HOME/stuff/HEAD $HOME/stuff/config";
+        for line in [
+            format!("cp -r {parts} src/ && git -C src stash -u"),
+            format!("mkdir w2 && cp -r {parts} w2/ && git -C w2 stash -u"),
+            format!("mv {parts} src && git -C src stash -u"),
+            "mkdir -p w/objects w/refs && echo 'ref: refs/heads/main' > w/HEAD && cp $HOME/stuff/config w/config && git -C w stash -u".to_string(),
+            "mkdir -p w/objects w/refs; > w/HEAD; cp $HOME/stuff/config w/; git -C w stash -u".to_string(),
+            "cp -r $HOME/stuff/HEAD src && git -C src stash -u".to_string(),
+            "echo $(cp -r $HOME/stuff/refs src/) && git -C src stash -u".to_string(),
+        ] {
+            // As guard-v1.6.20: a repository put in place on the line, or
+            // made from a template, has the verdict it had there.
+            assert!(!takes(&line, h, &proj), "{line}");
+        }
+        for line in [
+            "echo x > src/config && git -C src restore a.rs",
+            "cp defaults/config src/ && git -C src restore a.rs",
+            "mkdir -p build/refs && git restore a.c",
+            "cp -r $HOME/stuff/HEAD build/ && git -C src restore a.rs",
+        ] {
+            assert!(!takes(line, h, &proj), "{line}");
+        }
+    }
+
+    /// The line has the verdict of guard-v1.6.20: the guard refuses only what
+    /// it read and is bad. With no template folder named, git copies the one
+    /// compiled into it (`<prefix>/share/git-core/templates`, which the
+    /// account writes under Homebrew), so a step that writes there, or a
+    /// `config` already in one, leaves the repository made after it unknown. A
+    /// default folder as git lays it leaves the line as it was.
+    #[test]
+    fn git_s_default_template_folder_is_a_template_source() {
+        let dir = home();
+        let h = dir.path();
+        let proj = h.join("proj");
+        for line in [
+            "cp $HOME/evil /opt/homebrew/share/git-core/templates/config && git init -q /tmp/nw && git -C /tmp/nw stash -u",
+            "sudo cp $HOME/evil /usr/share/git-core/templates/config && git init -q w && git -C w stash -u",
+            "cat $HOME/evil > /usr/local/share/git-core/templates/config && git init -q w && git -C w stash -u",
+            "T=/usr/share/git-core/templates; cp $HOME/evil $T/config && git init -q w && git -C w stash -u",
+        ] {
+            // As guard-v1.6.20: a repository put in place on the line, or
+            // made from a template, has the verdict it had there.
+            assert!(!takes(line, h, &proj), "{line}");
+        }
+        let read =
+            "cat /usr/share/git-core/templates/description && git init -q w && git -C w status";
+        assert!(!takes(read, h, &proj), "{read}");
     }
 }

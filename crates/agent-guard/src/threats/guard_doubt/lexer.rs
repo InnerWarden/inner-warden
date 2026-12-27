@@ -14,6 +14,9 @@ pub struct Word {
     pub lit: String,
     /// Holds `$...` or a backtick substitution.
     pub expansion: bool,
+    /// Holds an expansion outside double quotes: the shell may split it
+    /// into more than one word.
+    pub bare_expansion: bool,
     /// Holds an unquoted `*`, `?`, `[`, a brace list or a leading `~`.
     pub glob: bool,
     pub quoted: bool,
@@ -206,19 +209,23 @@ impl<'a> Lexer<'a> {
     /// An expansion starts in the current word.
     fn mark_expansion(&mut self) {
         let frame = self.top();
+        let bare = !frame.double_quoted;
         let word = frame.word.get_or_insert_with(Word::default);
         word.lit.push(EXPANSION);
         word.expansion = true;
+        word.bare_expansion |= bare;
     }
 
     /// An expansion of the variable `name` alone starts in the current word.
     fn mark_named_expansion(&mut self, name: &[u8]) {
         let frame = self.top();
+        let bare = !frame.double_quoted;
         let word = frame.word.get_or_insert_with(Word::default);
         word.names
             .push((word.lit.len(), String::from_utf8_lossy(name).into_owned()));
         word.lit.push(EXPANSION);
         word.expansion = true;
+        word.bare_expansion |= bare;
     }
 
     fn put(&mut self, byte: u8) {

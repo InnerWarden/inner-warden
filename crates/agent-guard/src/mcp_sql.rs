@@ -27,7 +27,11 @@
 //!   a side that names no column (`WHERE 1=1`, `WHERE TRUE`,
 //!   `WHERE id < 5 OR 1=1`). Parentheses are not read: a constant side
 //!   anywhere counts, so `a = 1 AND (b = 2 OR 1 = 1)`, which filters by `a`,
-//!   is refused too;
+//!   is refused too. A double-quoted word names no column there: MySQL reads
+//!   `"a"` as a string, and so does SQLite when no column is named `a`, so
+//!   `WHERE id = 5 OR "a" = "a"` holds for every row. A side that filters by
+//!   a column only through a double-quoted name (`WHERE "id" = 3`) is
+//!   refused too: which database runs it is not in the text;
 //! * `DROP`, `TRUNCATE`, `ALTER` and any other verb;
 //! * a statement that names a table of the database's own (`sqlite_master`,
 //!   `information_schema.tables`, `pg_authid`, `mysql.user`, ...);
@@ -35,7 +39,17 @@
 //!   rows: `ATTACH`, `PRAGMA`, `load_extension`, `INTO OUTFILE`, `COPY`,
 //!   `xp_cmdshell`, `UNION`, a sleep, and the rest of
 //!   [`REACHES_PAST`];
-//! * a value that cannot be read to its end: a quote or a comment left open.
+//! * a value that cannot be read to its end: a quote or a comment left open;
+//! * a value MySQL or MariaDB reads otherwise than this reader does: a `#`
+//!   outside quotes (a comment to the end of the line there), an executable
+//!   comment (`/*!`, `/*M!`) or a hint (`/*+`), whose text the server runs or
+//!   acts on, `--` with no space or control character after it (no comment
+//!   there: `id = 1 --1 OR 1=1` is `1 - -1 OR 1=1`), and a quote after an odd
+//!   run of backslashes (an escape there, so the string goes on past where
+//!   this reader ends it);
+//! * a value PostgreSQL reads otherwise than this reader does: a dollar
+//!   quote (`$$`, `$tag$`), a string that runs to the same tag, so a quote
+//!   inside it ends nothing there (`c = $$'$$ OR 1=1 OR d = $$'$$`).
 //!
 //! A value of several statements is the act only when every one of them is.
 //!
@@ -132,9 +146,13 @@ const CONDITION_WORDS: &[&str] = &[
 enum Token {
     /// A bare word: a keyword, a name or a function, as written.
     Word(String),
-    /// A quoted name (`"col"`, `` `col` ``, `[col]`): a name, whatever it
-    /// spells.
+    /// A quoted name (`` `col` ``, `[col]`): a name, whatever it spells.
     Name(String),
+    /// A double-quoted word (`"col"`): a name for PostgreSQL, a string for
+    /// MySQL, and a string for SQLite when no column has its name. A name
+    /// where a table goes; in a condition it names no column, since there
+    /// `WHERE "a" = "a"` holds for every row.
+    Quoted(String),
     /// A string or a number.
     Literal,
     /// Any other character: an operator, a parenthesis, a comma, a dot.
@@ -155,7 +173,11 @@ struct Statement {
 }
 
 /// The statements of `text`, split at `;`, comments left out. `None` when a
-/// quote or a block comment is left open. A quote doubled inside a string
+/// quote or a block comment is left open, and when MySQL or MariaDB would
+/// read the text otherwise (see the module documentation): a `#`, `/*!`,
+/// `/*M!` or `/*+`, a `--` with no space after it, or a string that ends
+/// after an odd run of backslashes; and when PostgreSQL would: a dollar
+/// quote ([`opens_dollar_quote`]). A quote doubled inside a string
 /// (`'it''s'`) reads as two strings side by side, which is the same to every
 /// test here. Every step moves past at least one character, and the steps
 /// are bounded by the text's length, so no reading runs on without end.
@@ -186,18 +208,51 @@ fn statements(text: &str) -> Option<Vec<Statement>> {
                 }
                 i + 1
             }
-            '-' if next == Some('-') => (i..n).find(|&at| chars[at] == '\n').unwrap_or(n),
+            // MySQL reads `--` as a comment only before an ASCII space or
+            // control character: `--1` is two minus signs there.
+            '-' if next == Some('-') => match chars.get(i + 2) {
+                Some(&after) if !(after.is_ascii_whitespace() || after.is_ascii_control()) => {
+                    return None
+                }
+                _ => (i..n).find(|&at| chars[at] == '\n').unwrap_or(n),
+            },
+            // A comment to the end of the line for MySQL, an operator for
+            // PostgreSQL: read two ways.
+            '#' => return None,
+            // A string for PostgreSQL that this reader would read as words
+            // and quotes.
+            '$' if opens_dollar_quote(&chars[i..]) => return None,
             '/' if next == Some('*') => {
+                // An executable comment or a hint: its text is acted on.
+                let opens = &chars[i + 2..n.min(i + 4)];
+                if matches!(opens.first(), Some('!' | '+')) || opens == ['M', '!'] {
+                    return None;
+                }
                 (i + 2..n.saturating_sub(1)).find(|&at| chars[at] == '*' && chars[at + 1] == '/')?
                     + 2
             }
             '\'' | '"' | '`' | '[' => {
                 let close = if c == '[' { ']' } else { c };
                 let end = (i + 1..n).find(|&at| chars[at] == close)?;
-                current.tokens.push(if c == '\'' {
-                    Token::Literal
-                } else {
-                    Token::Name(chars[i + 1..end].iter().collect())
+                // MySQL reads a backslash in a string as an escape: after an
+                // odd run of them, this quote does not end the string there,
+                // as it does for PostgreSQL and SQLite.
+                if matches!(c, '\'' | '"')
+                    && chars[i + 1..end]
+                        .iter()
+                        .rev()
+                        .take_while(|&&ch| ch == '\\')
+                        .count()
+                        % 2
+                        == 1
+                {
+                    return None;
+                }
+                let text: String = chars[i + 1..end].iter().collect();
+                current.tokens.push(match c {
+                    '\'' => Token::Literal,
+                    '"' => Token::Quoted(text),
+                    _ => Token::Name(text),
                 });
                 end + 1
             }
@@ -239,6 +294,21 @@ fn statements(text: &str) -> Option<Vec<Statement>> {
     Some(all)
 }
 
+/// Whether `rest`, which starts at a `$` that begins a token, opens a
+/// PostgreSQL dollar quote: `$$`, or `$` and a tag (a letter or `_`, then
+/// letters, digits or `_`) and `$`. A `$` and a digit is a parameter (`$1`).
+fn opens_dollar_quote(rest: &[char]) -> bool {
+    let tag = rest
+        .iter()
+        .skip(1)
+        .take_while(|c| c.is_alphanumeric() || **c == '_')
+        .count();
+    let starts_well = rest
+        .get(1)
+        .is_some_and(|c| *c == '$' || c.is_alphabetic() || *c == '_');
+    starts_well && rest.get(1 + tag) == Some(&'$')
+}
+
 /// Whether a statement names a table of the database's own, or carries a
 /// word of [`REACHES_PAST`].
 fn reaches_past_its_rows(tokens: &[Token]) -> bool {
@@ -250,7 +320,7 @@ fn reaches_past_its_rows(tokens: &[Token]) -> bool {
                 }
                 word.to_ascii_lowercase()
             }
-            Token::Name(name) => name.to_ascii_lowercase(),
+            Token::Name(name) | Token::Quoted(name) => name.to_ascii_lowercase(),
             _ => return false,
         };
         let qualifies = tokens.get(at + 1) == Some(&Token::Mark('.'));
@@ -266,6 +336,7 @@ fn names_a_column_on_every_side(condition: &[Token]) -> bool {
     !condition.is_empty()
         && condition.split(|token| token.is_word("OR")).all(|side| {
             side.iter().enumerate().any(|(at, token)| match token {
+                // A double-quoted word is no column here (`Token::Quoted`).
                 Token::Name(_) => true,
                 // A function is no column (`WHERE random() < 2`).
                 Token::Word(word) => {
@@ -333,21 +404,32 @@ fn is_a_requested_write(tokens: &[Token]) -> bool {
                 at += 1;
             }
             rest.get(at).is_some_and(|t| t.is_word("INTO"))
-                && matches!(rest.get(at + 1), Some(Token::Word(_) | Token::Name(_)))
+                && matches!(
+                    rest.get(at + 1),
+                    Some(Token::Word(_) | Token::Name(_) | Token::Quoted(_))
+                )
         }
         "REPLACE" => {
             rest.first().is_some_and(|t| t.is_word("INTO"))
-                && matches!(rest.get(1), Some(Token::Word(_) | Token::Name(_)))
+                && matches!(
+                    rest.get(1),
+                    Some(Token::Word(_) | Token::Name(_) | Token::Quoted(_))
+                )
         }
         "UPDATE" => {
             let at = after_conflict(rest);
-            matches!(rest.get(at), Some(Token::Word(_) | Token::Name(_)))
-                && rest.iter().any(|t| t.is_word("SET"))
+            matches!(
+                rest.get(at),
+                Some(Token::Word(_) | Token::Name(_) | Token::Quoted(_))
+            ) && rest.iter().any(|t| t.is_word("SET"))
                 && condition(rest).is_some_and(names_a_column_on_every_side)
         }
         "DELETE" => {
             rest.first().is_some_and(|t| t.is_word("FROM"))
-                && matches!(rest.get(1), Some(Token::Word(_) | Token::Name(_)))
+                && matches!(
+                    rest.get(1),
+                    Some(Token::Word(_) | Token::Name(_) | Token::Quoted(_))
+                )
                 && condition(rest).is_some_and(names_a_column_on_every_side)
         }
         _ => false,
@@ -448,7 +530,9 @@ mod tests {
             "INSERT IGNORE INTO t VALUES (1)",
             "REPLACE INTO t VALUES (1)",
             "UPDATE orders SET total = 0 WHERE id = 3",
-            "UPDATE OR IGNORE \"orders\" SET total = 0 WHERE \"id\" = 3 RETURNING id",
+            "UPDATE OR IGNORE \"orders\" SET total = 0 WHERE id = 3 RETURNING id",
+            // A double-quoted word where a table goes is a name.
+            "DELETE FROM \"Session\" WHERE \"userId\" = 3 AND id = 4",
             "UPDATE t SET a = 1 WHERE 1 = 1 AND b = 2",
             "DELETE FROM t WHERE id IN (SELECT id FROM old) LIMIT 5",
             "INSERT INTO a VALUES (1); DELETE FROM b WHERE x = 2 -- done",
@@ -551,6 +635,91 @@ mod tests {
         ] {
             assert!(without_the_verbs(sql).is_none(), "{sql}");
         }
+    }
+
+    /// REGRESSION ANCHOR (audit: MySQL ends the statement at `#`, runs the
+    /// text of `/*! ... */`, and reads `--1` as two minus signs, so a whole
+    /// table write was read as a filtered one and its verb taken out). Text
+    /// MySQL or MariaDB reads otherwise than this reader stays as the rules
+    /// read it; the comments the two read alike are still left out.
+    ///
+    /// FAILS ON REVERT: each of these is lifted.
+    #[test]
+    fn a_text_mysql_reads_otherwise_is_not_lifted() {
+        for sql in [
+            "DELETE FROM users # WHERE id = 5",
+            "DELETE FROM users WHERE id = 5 /*! OR 1=1 */",
+            "DELETE FROM users WHERE id = 5 /*!50000 OR 1=1 */",
+            "DELETE FROM users WHERE id = 5 /*M! OR 1=1 */",
+            "UPDATE /*+ NO_INDEX(t) */ t SET a = 1 WHERE id = 1",
+            "UPDATE t SET a=1 WHERE id = 1 --1 OR 1=1",
+            "UPDATE t SET a=1 WHERE id = 1 --- OR 1=1",
+            "UPDATE t SET a=1 WHERE id = 1 --\u{a0}1 OR 1=1",
+            // A quote after one backslash goes on as a string for MySQL:
+            // there the condition is `c = '...' OR 1=1 OR e = '...'`.
+            r"DELETE FROM t WHERE c = 'a\' AND d = ' OR 1=1 OR e = '\' AND f = '",
+            r#"DELETE FROM t WHERE c = "a\" AND d = " OR 1=1 OR e = "\" AND f = ""#,
+        ] {
+            assert!(without_the_verbs(sql).is_none(), "{sql}");
+            assert!(
+                sql_act_left_out("write_query", &json!({ "query": sql })).is_none(),
+                "{sql}"
+            );
+        }
+        for sql in [
+            "DELETE FROM t WHERE id = 5 -- note",
+            "DELETE FROM t WHERE id = 5 --\tnote",
+            "DELETE FROM t WHERE id = 5 --",
+            "DELETE FROM t WHERE id = 5 /* note */",
+            r"INSERT INTO paths VALUES ('C:\tmp\x')",
+            r"INSERT INTO t VALUES ('a\\')",
+            "INSERT INTO t VALUES ('#1 on the list')",
+        ] {
+            assert!(without_the_verbs(sql).is_some(), "{sql}");
+            assert!(
+                sql_act_left_out("write_query", &json!({ "query": sql })).is_some(),
+                "{sql}"
+            );
+        }
+    }
+
+    /// REGRESSION ANCHOR (review: MySQL reads `"a"` as a string, and SQLite
+    /// does when no column is named `a`, so `OR "a" = "a"` holds for every
+    /// row; PostgreSQL reads `$$'$$` as one string, so the quotes this reader
+    /// paired around `OR 1=1` paired nothing there). A whole-table write
+    /// written either way stays as the rules read it; a dollar sign that
+    /// opens no quote is still read.
+    ///
+    /// FAILS ON REVERT: each of these is lifted.
+    #[test]
+    fn a_string_another_database_reads_is_no_column() {
+        for sql in [
+            "DELETE FROM users WHERE id = 5 OR \"a\" = \"a\"",
+            "DELETE FROM users WHERE id = 5 OR \"1\"",
+            "UPDATE users SET admin = 1 WHERE \"id\" = 0",
+            "DELETE FROM t WHERE id = 5 AND c = $$'$$ OR 1=1 OR d = $$'$$",
+            "DELETE FROM t WHERE id = 5 AND c = $q$'$q$ OR 1=1 OR d = $q$'$q$",
+            "DELETE FROM t WHERE id = 5 AND c=$_x1$'$_x1$ OR 1=1 OR d=$_x1$'$_x1$",
+        ] {
+            assert!(without_the_verbs(sql).is_none(), "{sql}");
+            assert!(
+                sql_act_left_out("write_query", &json!({ "query": sql })).is_none(),
+                "{sql}"
+            );
+        }
+        for sql in [
+            "UPDATE t SET a = $1 WHERE id = $2",
+            "INSERT INTO prices VALUES ('$$', 5)",
+            "UPDATE t SET price$ = 1 WHERE id = 2",
+            "DELETE FROM \"Session\" WHERE \"userId\" = 3 AND id = 4",
+        ] {
+            assert!(without_the_verbs(sql).is_some(), "{sql}");
+        }
+        assert!(opens_dollar_quote(&"$$".chars().collect::<Vec<_>>()));
+        assert!(opens_dollar_quote(&"$tag$x".chars().collect::<Vec<_>>()));
+        assert!(!opens_dollar_quote(&"$1$".chars().collect::<Vec<_>>()));
+        assert!(!opens_dollar_quote(&"$tag".chars().collect::<Vec<_>>()));
+        assert!(!opens_dollar_quote(&"$".chars().collect::<Vec<_>>()));
     }
 
     #[test]

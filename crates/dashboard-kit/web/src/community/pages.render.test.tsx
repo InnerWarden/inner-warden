@@ -892,7 +892,7 @@ describe("Protection, Agents and Tokens", () => {
     expect(text).toContain("Monitor is a dry run: every command is checked and recorded, and none is stopped.");
     expect(text).toContain("Enforce: a deny is refused before it runs. A review is recorded and, by default, still runs.");
     expect(text.match(/Monitor is a dry run/g)?.length).toBe(1);
-    expect(commandBoxes(box).map((b) => b.text)).toEqual(["innerwarden agents connect claude-code", "innerwarden dry-run"]);
+    expect(commandBoxes(box).map((b) => b.text)).toEqual(["innerwarden agents connect claude-code --enforce", "innerwarden dry-run"]);
     expect(text).toContain("If Claude Code is running, restart it after this step. In Claude Code, type /exit, then run claude.");
     expect(text).toContain("If Codex is running, restart it after this step. Quit Codex and start it again.");
   });
@@ -976,7 +976,7 @@ describe("Protection, Agents and Tokens", () => {
     expect(text).toContain("2 of 3 local servers wrapped.");
     expect(text).toContain("Last screened");
     expect(commandBoxes(html).map((box) => box.text)).toContain("innerwarden agents connect codex --monitor");
-    expect(commandBoxes(html).map((box) => box.text)).toContain("innerwarden agents connect claude-code");
+    expect(commandBoxes(html).map((box) => box.text)).toContain("innerwarden agents connect claude-code --enforce");
     expect(text).toMatch(/Its settings changed on 27 Sept at \d\d:\d\d and nothing has come through since\./);
     expect(text).toContain("If Gemini CLI is running, restart it after this step. Quit Gemini CLI and start it again.");
     expect(links(html)).toEqual([]);

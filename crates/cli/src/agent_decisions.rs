@@ -526,11 +526,16 @@ pub fn covers_sentence(agent: &str) -> String {
     )
 }
 
+/// Who says an instance runs confined, and what a relaxation does without it:
+/// no reading from inside the jail reaches that level.
+const CONFINED_NEEDS_THE_HOST: &str = "InnerWarden Pro on this host is what confirms that an \
+     instance runs confined: without it this is recorded and loosens nothing.";
+
 /// The sentence every relaxation carries.
 pub fn applies_sentence(agent: &str, confined: usize, other: usize) -> String {
     format!(
         "Applies only to instances that run confined; the others keep your general rules. \
-         {confined} confined and {other} other {} today. {}",
+         {confined} confined and {other} other {} today. {CONFINED_NEEDS_THE_HOST} {}",
         instances_word(other),
         covers_sentence(agent)
     )
@@ -659,7 +664,7 @@ pub fn effect(
                 format!(
                     "Allow {} for {agent} ({whom}). Applies only to instances that run \
                      confined; the others keep your general rules. {confined} run confined now. \
-                     {}",
+                     {CONFINED_NEEDS_THE_HOST} {}",
                     rule.value(),
                     covers_sentence(agent)
                 ),
@@ -1284,6 +1289,30 @@ mod tests {
              confined instance. InnerWarden's host install on this host is asked about every shell command \
              of its 2 identified instances."
         );
+    }
+
+    /// FAILS ON REVERT of `CONFINED_NEEDS_THE_HOST` in either sentence: with
+    /// Community alone a relaxation is recorded and nothing is loosened, and
+    /// the text the person confirms has to say so.
+    #[test]
+    fn a_relaxation_says_what_it_does_without_the_host_install() {
+        let allow = effect(
+            &parse(&args("allow claude-code --category bare_ip_fetch --system")).unwrap(),
+            &Edit::Allow {
+                rule: AllowRule::Category("bare_ip_fetch".into()),
+                instance: None,
+            },
+            &AgentProfiles::default(),
+            &AgentProfiles::default(),
+            &[],
+            "maria",
+        );
+        for text in [allow.before, applies_sentence("claude-code", 0, 2)] {
+            assert!(
+                text.contains("without it this is recorded and loosens nothing"),
+                "{text}"
+            );
+        }
     }
 
     #[test]

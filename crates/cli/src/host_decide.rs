@@ -45,9 +45,11 @@
 //! * the `trust` label the decision records is the hook's own reading; what
 //!   the host said is recorded beside it, as what the host said.
 //!
-//! Without a profiles file, without `contain --identity`, with
-//! `INNERWARDEN_AGENT_URL=off`, or without a 200 from the host, nothing here
-//! changes the decision or adds a label.
+//! Without a profiles file, without `contain --identity`, or without a 200
+//! from the host, nothing here changes the decision or adds a label.
+//! `INNERWARDEN_AGENT_URL` is not read for this route: inside the jail the
+//! agent chooses the environment, and `off` there turned the question off
+//! (the second floor reads no variable either).
 
 // The request is made from a jail, which exists on Linux only; the decisions
 // and their tests run everywhere.
@@ -73,14 +75,12 @@ pub const ASK_TIMEOUT: Duration = Duration::from_millis(400);
 /// jail the agent chooses the environment, so no variable may move it.
 pub const HOST_URL: &str = "https://127.0.0.1:8787";
 
-/// PURE. The full URL the hook asks, from the value of
-/// `INNERWARDEN_AGENT_URL`: `None` when it says `off`, the fixed loopback
-/// address for any other value, which is ignored for this route.
-pub fn instance_decide_url(var: Option<&str>) -> Option<String> {
-    match var.map(str::trim) {
-        Some(value) if value.eq_ignore_ascii_case("off") => None,
-        _ => Some(format!("{HOST_URL}{INSTANCE_DECIDE_ROUTE}")),
-    }
+/// PURE. The full URL the hook asks: the fixed loopback address, whatever
+/// `INNERWARDEN_AGENT_URL` says (`_var`), `off` included. In the jail the
+/// agent sets the variable, and `off` turned the host's question off for
+/// every command it ran.
+pub fn instance_decide_url(_var: Option<&str>) -> Option<String> {
+    Some(format!("{HOST_URL}{INSTANCE_DECIDE_ROUTE}"))
 }
 
 /// PURE. When the hook asks the host about a shell command of `agent_type`
@@ -716,20 +716,26 @@ mod tests {
     // -- where and when ------------------------------------------------------
 
     /// FAILS ON REVERT: honour another value of the variable and the hook
-    /// asks wherever the agent points it.
+    /// asks wherever the agent points it; honour `off` and an agent in the
+    /// jail turns the host's question off by setting it.
     #[test]
-    fn the_url_is_fixed_and_off_turns_it_off() {
+    fn the_url_is_fixed_and_no_value_turns_it_off() {
         let fixed = "https://127.0.0.1:8787/api/agent/instance-decide";
         assert_eq!(instance_decide_url(None).as_deref(), Some(fixed));
-        for other in ["https://127.0.0.1:9999", "http://localhost:8787", "", " "] {
+        for other in [
+            "https://127.0.0.1:9999",
+            "http://localhost:8787",
+            "",
+            " ",
+            "off",
+            "OFF",
+            " off ",
+        ] {
             assert_eq!(
                 instance_decide_url(Some(other)).as_deref(),
                 Some(fixed),
                 "{other:?}"
             );
-        }
-        for off in ["off", "OFF", " off "] {
-            assert_eq!(instance_decide_url(Some(off)), None, "{off:?}");
         }
     }
 
@@ -904,7 +910,7 @@ mod tests {
                 url.as_deref()
             ));
         }
-        assert_eq!(instance_decide_url(Some("off")), None);
+        assert_eq!(instance_decide_url(Some("off")).as_deref(), url.as_deref());
     }
 
     #[test]

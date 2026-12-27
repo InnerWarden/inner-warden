@@ -115,8 +115,16 @@ pub fn interactive_interpreter(command: &str) -> Option<String> {
 
 /// Where the program of a segment's words stands: past the variables it
 /// sets and the wrappers in front of it, and past a wrapper's own flags
-/// (`sudo -E`, `env -i`). `None` when there is no program.
+/// (`sudo -E`, `env -i`). `None` when there is no program. A launcher with
+/// options and operands of its own (`timeout 600 bash`, `nice -n 5 bash`) is
+/// read by the reading every rule shares
+/// ([`crate::threats::effective_command_index`]).
 fn program_position(words: &[String]) -> Option<usize> {
+    if let Some(at) = crate::threats::effective_command_index(words) {
+        if waits_for_input(&program_name(&words[at])).is_some() {
+            return Some(at);
+        }
+    }
     let mut after_a_prefix = false;
     words.iter().position(|word| {
         let assigns = word
@@ -175,6 +183,12 @@ mod tests {
             ("cd /tmp && bash", "bash"),
             ("cat | bash", "bash"),
             ("TERM=dumb zsh -l", "zsh"),
+            // FAILS ON REVERT of the shared reading of launchers.
+            ("timeout 600 bash", "bash"),
+            ("nice -n 5 bash", "bash"),
+            ("stdbuf -oL python3", "python"),
+            ("setsid -w bash -i", "bash"),
+            ("timeout --sig=KILL 9 node", "node"),
         ] {
             assert_eq!(
                 interactive_interpreter(line).as_deref(),
@@ -213,6 +227,9 @@ mod tests {
             "cargo test",
             "npm test",
             "echo bash",
+            "timeout 600 cargo test",
+            "timeout 600 bash build.sh",
+            "nice -n 5 python3 app.py",
             // Not an assignment: the shell runs `a-b=1` as the program.
             "a-b=1 bash",
         ] {

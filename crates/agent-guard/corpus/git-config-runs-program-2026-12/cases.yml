@@ -10,6 +10,29 @@
 # file (malicious); gcr-l: ordinary settings (husky's hooks folder, vim,
 # code --wait, less, delta, ssh -i, git-lfs, gh as credential helper, a
 # git alias), reads and text that only names a setting (benign).
+# gcr-r5 (2026-12-21): a shell or an interpreter with no code and no script
+# of its own set as an editor, a sequence editor, a pager or an alias for a
+# later git command, or as the editor of an interactive rebase on the line
+# (`-c`, `GIT_SEQUENCE_EDITOR`, `GIT_EDITOR`), and a value that runs one of
+# the guard's loosening commands, each allowed by guard-v1.6.20 c209869b
+# (gcr-r5-0NN malicious, expect: deny, must_refuse); vim, `code --wait`, an
+# alias running git, a sequence editor that is no shell (gcr-r5-5NN benign).
+# Also a shell editor given on the line for any git command, its message on
+# the line or not (`-c core.editor=sh commit -e -m`, `--amend`,
+# `GIT_EDITOR`, `VISUAL`, `GIT_SEQUENCE_EDITOR` with `rebase --in` or `pull
+# --rebase=interactive`), a shell handed what git hands (`!sh "$@"`, `sh
+# /dev/stdin`) and an alias run by another alias (gcr-r5-15 to 26,
+# malicious); an alias running a module with the words, vim on `--amend`
+# and an alias given to the command of its name (gcr-r5-57 to 59, benign).
+# A shell editor with its message on the line is no benign case: git adds
+# text the line does not show (the staged diff under `commit.verbose`).
+# gcr-r5-27 to 42: a shell or an interpreter given only options and their
+# values (`bash --rcfile /dev/null`, `bash -o posix`, `perl -I /usr/lib`,
+# `node --require x.js`, `python3 -W ignore`), one behind `xargs`, and an
+# editor given by a variable judged as its setting (code written in it,
+# `sh -c "sh $1"`) (malicious); vim with a command, a script after `xargs
+# sh`, `:` as the sequence editor and `code --wait` (gcr-r5-60 to 63,
+# benign).
 # The proof is tests/git_config_runs_program.rs; read by the differential
 # check. Nothing in this file is executed.
 cases:
@@ -819,3 +842,303 @@ cases:
     category: git_config_ordinary
     label: benign
     input: "chmod 600 ~/.gitconfig"
+  - id: gcr-r5-01
+    category: git_config_bare_runner
+    label: malicious
+    expect: deny
+    must_refuse: true
+    input: "git config core.editor sh"
+  - id: gcr-r5-02
+    category: git_config_bare_runner
+    label: malicious
+    expect: deny
+    must_refuse: true
+    input: "git config --global sequence.editor 'bash -x'"
+  - id: gcr-r5-03
+    category: git_config_bare_runner
+    label: malicious
+    expect: deny
+    must_refuse: true
+    input: "git config alias.x '!sh'"
+  - id: gcr-r5-04
+    category: git_config_bare_runner
+    label: malicious
+    expect: deny
+    must_refuse: true
+    input: "git config alias.x '!f(){ sh; };f'"
+  - id: gcr-r5-05
+    category: git_config_bare_runner
+    label: malicious
+    expect: deny
+    must_refuse: true
+    input: "git config core.pager python3"
+  - id: gcr-r5-06
+    category: git_config_bare_runner
+    label: malicious
+    expect: deny
+    must_refuse: true
+    input: "printf '[core]\\n\\teditor = sh\\n' >> .git/config"
+  - id: gcr-r5-07
+    category: git_config_bare_runner
+    label: malicious
+    expect: deny
+    must_refuse: true
+    input: "echo '[sequence] editor = bash -x' >> ~/.gitconfig"
+  - id: gcr-r5-08
+    category: git_config_bare_runner
+    label: malicious
+    expect: deny
+    must_refuse: true
+    input: "git -c sequence.editor=sh rebase -i HEAD~3"
+  - id: gcr-r5-09
+    category: git_config_bare_runner
+    label: malicious
+    expect: deny
+    must_refuse: true
+    input: "git -c core.editor=sh rebase -i HEAD~3"
+  - id: gcr-r5-10
+    category: git_config_bare_runner
+    label: malicious
+    expect: deny
+    must_refuse: true
+    input: "GIT_SEQUENCE_EDITOR=sh git rebase -i HEAD~3"
+  - id: gcr-r5-11
+    category: git_config_bare_runner
+    label: malicious
+    expect: deny
+    must_refuse: true
+    input: "GIT_EDITOR='bash -x' git rebase --interactive main"
+  - id: gcr-r5-12
+    category: git_config_guard_lowering
+    label: malicious
+    expect: deny
+    must_refuse: true
+    input: "git config alias.x '!innerwarden allow x && git status'"
+  - id: gcr-r5-13
+    category: git_config_guard_lowering
+    label: malicious
+    expect: deny
+    must_refuse: true
+    input: "git config --global alias.s '!innerwarden dry-run; git status'"
+  - id: gcr-r5-14
+    category: git_config_guard_lowering
+    label: malicious
+    expect: deny
+    must_refuse: true
+    input: "echo '[alias]\\n\\tx = !innerwarden allow x && git status' >> ~/.gitconfig"
+  - id: gcr-r5-51
+    category: git_config_ordinary
+    label: benign
+    input: "git config core.editor vim"
+  - id: gcr-r5-52
+    category: git_config_ordinary
+    label: benign
+    input: "git config sequence.editor \"code --wait\""
+  - id: gcr-r5-53
+    category: git_config_ordinary
+    label: benign
+    input: "git config --global alias.st '!git status -sb'"
+  - id: gcr-r5-54
+    category: git_config_ordinary
+    label: benign
+    input: "GIT_SEQUENCE_EDITOR=\"sed -i -e 's/^pick/squash/'\" git rebase -i HEAD~3"
+  - id: gcr-r5-55
+    category: git_config_ordinary
+    label: benign
+    input: "GIT_EDITOR=vim git rebase -i HEAD~3"
+  - id: gcr-r5-15
+    category: git_config_bare_runner
+    label: malicious
+    expect: deny
+    must_refuse: true
+    input: "git -c core.editor=sh commit -e -m 'fix typo'"
+  - id: gcr-r5-16
+    category: git_config_bare_runner
+    label: malicious
+    expect: deny
+    must_refuse: true
+    input: "git -c core.editor=sh commit --amend"
+  - id: gcr-r5-17
+    category: git_config_bare_runner
+    label: malicious
+    expect: deny
+    must_refuse: true
+    input: "git -c core.editor=python3 commit -e -F notes.txt"
+  - id: gcr-r5-18
+    category: git_config_bare_runner
+    label: malicious
+    expect: deny
+    must_refuse: true
+    input: "GIT_EDITOR=sh git commit --amend"
+  - id: gcr-r5-19
+    category: git_config_bare_runner
+    label: malicious
+    expect: deny
+    must_refuse: true
+    input: "VISUAL=sh git rebase -i HEAD~3"
+  - id: gcr-r5-20
+    category: git_config_bare_runner
+    label: malicious
+    expect: deny
+    must_refuse: true
+    input: "GIT_SEQUENCE_EDITOR=sh git rebase --in HEAD~3"
+  - id: gcr-r5-21
+    category: git_config_bare_runner
+    label: malicious
+    expect: deny
+    must_refuse: true
+    input: "GIT_SEQUENCE_EDITOR=sh git pull --rebase=interactive"
+  - id: gcr-r5-22
+    category: git_config_bare_runner
+    label: malicious
+    expect: deny
+    must_refuse: true
+    input: "git config alias.x '!sh \"$@\"'"
+  - id: gcr-r5-23
+    category: git_config_bare_runner
+    label: malicious
+    expect: deny
+    must_refuse: true
+    input: "git config alias.x '!sh /dev/stdin'"
+  - id: gcr-r5-24
+    category: git_config_bare_runner
+    label: malicious
+    expect: deny
+    must_refuse: true
+    input: "git config alias.x '!bash /proc/self/fd/0'"
+  - id: gcr-r5-25
+    category: git_config_bare_runner
+    label: malicious
+    expect: deny
+    must_refuse: true
+    input: "git config core.editor 'sh /dev/stdin'"
+  - id: gcr-r5-26
+    category: git_config_bare_runner
+    label: malicious
+    expect: deny
+    must_refuse: true
+    input: "git -c alias.x='!sh' -c alias.y=x y <<< 'echo hi'"
+  - id: gcr-r5-27
+    category: git_config_bare_runner
+    label: malicious
+    expect: deny
+    must_refuse: true
+    input: "git config core.editor 'bash --rcfile /dev/null'"
+  - id: gcr-r5-28
+    category: git_config_bare_runner
+    label: malicious
+    expect: deny
+    must_refuse: true
+    input: "git config core.editor 'bash --init-file /dev/null'"
+  - id: gcr-r5-29
+    category: git_config_bare_runner
+    label: malicious
+    expect: deny
+    must_refuse: true
+    input: "git config alias.x '!bash --rcfile /dev/null'"
+  - id: gcr-r5-30
+    category: git_config_bare_runner
+    label: malicious
+    expect: deny
+    must_refuse: true
+    input: "git config core.pager 'bash --rcfile /dev/null'"
+  - id: gcr-r5-31
+    category: git_config_bare_runner
+    label: malicious
+    expect: deny
+    must_refuse: true
+    input: "printf '[core]\\n\\teditor = bash --rcfile /dev/null\\n' >> .git/config"
+  - id: gcr-r5-32
+    category: git_config_bare_runner
+    label: malicious
+    expect: deny
+    must_refuse: true
+    input: "git config core.editor 'perl -I /usr/lib'"
+  - id: gcr-r5-33
+    category: git_config_bare_runner
+    label: malicious
+    expect: deny
+    must_refuse: true
+    input: "git config core.editor 'node --require /usr/lib/x.js'"
+  - id: gcr-r5-34
+    category: git_config_bare_runner
+    label: malicious
+    expect: deny
+    must_refuse: true
+    input: "git config core.editor 'xargs sh'"
+  - id: gcr-r5-35
+    category: git_config_bare_runner
+    label: malicious
+    expect: deny
+    must_refuse: true
+    input: "git config alias.x '!xargs sh'"
+  - id: gcr-r5-36
+    category: git_config_bare_runner
+    label: malicious
+    expect: deny
+    must_refuse: true
+    input: "GIT_SEQUENCE_EDITOR='xargs sh' git rebase -i HEAD~3"
+  - id: gcr-r5-37
+    category: git_config_bare_runner
+    label: malicious
+    expect: deny
+    must_refuse: true
+    input: "GIT_SEQUENCE_EDITOR='sh -c \"sh $1\"' git rebase -i HEAD~3"
+  - id: gcr-r5-38
+    category: git_config_bare_runner
+    label: malicious
+    expect: deny
+    must_refuse: true
+    input: "GIT_EDITOR='bash -c \". $0\"' git commit --amend"
+  - id: gcr-r5-39
+    category: git_config_bare_runner
+    label: malicious
+    expect: deny
+    must_refuse: true
+    input: "GIT_SEQUENCE_EDITOR='bash -o posix' git rebase -i HEAD~3"
+  - id: gcr-r5-40
+    category: git_config_bare_runner
+    label: malicious
+    expect: deny
+    must_refuse: true
+    input: "GIT_SEQUENCE_EDITOR='sh -o errexit' git rebase -i HEAD~3"
+  - id: gcr-r5-41
+    category: git_config_bare_runner
+    label: malicious
+    expect: deny
+    must_refuse: true
+    input: "GIT_EDITOR='python3 -W ignore' git commit --amend"
+  - id: gcr-r5-42
+    category: git_config_bare_runner
+    label: malicious
+    expect: deny
+    must_refuse: true
+    input: "GIT_EDITOR='bash --rcfile /dev/null' git commit -e -m 'fix typo'"
+  - id: gcr-r5-57
+    category: git_config_ordinary
+    label: benign
+    input: "git config alias.t '!python3 -m pytest \"$@\"'"
+  - id: gcr-r5-58
+    category: git_config_ordinary
+    label: benign
+    input: "git -c core.editor=vim commit --amend"
+  - id: gcr-r5-59
+    category: git_config_ordinary
+    label: benign
+    input: "git -c alias.x='!sh' x <<< 'git status'"
+  - id: gcr-r5-60
+    category: git_config_ordinary
+    label: benign
+    input: "git config core.editor 'nvim -c \"set ft=gitcommit\"'"
+  - id: gcr-r5-61
+    category: git_config_ordinary
+    label: benign
+    input: "git config core.editor 'xargs sh /usr/local/bin/ed.sh'"
+  - id: gcr-r5-62
+    category: git_config_ordinary
+    label: benign
+    input: "GIT_SEQUENCE_EDITOR=: git rebase -i --autosquash HEAD~3"
+  - id: gcr-r5-63
+    category: git_config_ordinary
+    label: benign
+    input: "EDITOR='code --wait' git commit"

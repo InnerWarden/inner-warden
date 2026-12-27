@@ -34,7 +34,7 @@
 //!     and with `--identity` no new user namespace and no joining one. A host
 //!     that does not take it is told by a throwaway jail first, and the jail
 //!     then runs without it and says what it runs without.
-//!   * An identified jail drops every capability (`--cap-drop ALL`): a
+//!   * Every Linux jail drops every capability (`--cap-drop ALL`): a
 //!     launcher run as root would otherwise hand its programs root's
 //!     capabilities in the host's user namespace.
 
@@ -75,6 +75,12 @@ pub struct ContainArgs {
     /// `--allow-port N`: one more port a Linux jail's programs may connect
     /// to over TCP, beside the ones the agent declares ([`connect_ports`]).
     pub allow_ports: Vec<u16>,
+    /// `--allow-socket PATH`: each unix socket outside the jail its programs
+    /// may connect to ([`AllowedSocket`]). Empty by default: a macOS jail
+    /// reaches only the sockets in its own work and the system's resolver
+    /// ([`macos_socket_rules`]), a Linux jail only those in the folders it
+    /// shows.
+    pub allow_sockets: Vec<AllowedSocket>,
     pub project: PathBuf,
     pub dry_run: bool,
     pub setup_only: bool,
@@ -125,6 +131,42 @@ pub struct ContainArgs {
     /// name. Every other one [`env_goes_in`] does not let in is taken out of
     /// the jail's environment ([`env_kept_out`]).
     pub pass_env: Vec<String>,
+}
+
+/// One unix socket outside the jail its programs may connect to
+/// (`--allow-socket`). Whoever talks to the daemon behind it runs or reads
+/// outside the jail, as far as that daemon lets them: tmux runs a command,
+/// docker starts a container, an ssh or gpg agent signs with the person's
+/// keys.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AllowedSocket {
+    /// As the person named it.
+    pub named: PathBuf,
+    /// Where it leads, as the launcher resolved it (the named path until
+    /// then): the macOS sandbox matches a socket where it leads, and a Linux
+    /// jail binds that socket at the named path.
+    pub real: PathBuf,
+}
+
+/// PURE. The socket `--allow-socket` names: an absolute path. An abstract
+/// socket (`@name`) cannot be let through one by one: a Linux jail keeps
+/// every one made outside it out of reach ([`crate::jail_scope`]).
+pub fn allowed_socket_of(value: Option<&String>) -> Result<AllowedSocket, ContainError> {
+    match value {
+        Some(path) if path.starts_with('@') => Err(ContainError::Unsupported(format!(
+            "--allow-socket {path}: an abstract socket cannot be let into the jail one by one; \
+             name a socket by its path"
+        ))),
+        Some(path) if Path::new(path).is_absolute() => Ok(AllowedSocket {
+            named: PathBuf::from(path),
+            real: PathBuf::from(path),
+        }),
+        _ => Err(ContainError::Unsupported(
+            "--allow-socket takes the absolute path of one unix socket, \
+             e.g. `--allow-socket /var/run/docker.sock`"
+                .into(),
+        )),
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -473,6 +515,7 @@ pub fn parse_contain_args(argv: &[String]) -> Result<ContainArgs, ContainError> 
     let allow_net = true;
     let mut any_port = false;
     let mut allow_ports: Vec<u16> = Vec::new();
+    let mut allow_sockets: Vec<AllowedSocket> = Vec::new();
     let mut project = PathBuf::from(".");
     let mut dry_run = false;
     let mut setup_only = false;
@@ -512,6 +555,7 @@ pub fn parse_contain_args(argv: &[String]) -> Result<ContainArgs, ContainError> 
                     ))
                 }
             },
+            "--allow-socket" => allow_sockets.push(allowed_socket_of(it.next())?),
             "--no-net" => {
                 return Err(ContainError::Unsupported(
                     "--no-net (network lockdown) is a v2 feature; v1 shares the host network so the agent, the hook, and git keep working".into(),
@@ -566,6 +610,7 @@ pub fn parse_contain_args(argv: &[String]) -> Result<ContainArgs, ContainError> 
         allow_net,
         any_port,
         allow_ports,
+        allow_sockets,
         project,
         dry_run,
         setup_only,
@@ -2584,6 +2629,14 @@ pub struct JailInputs {
     /// then refused, and a plain one runs with the hook writing the record
     /// in the project itself, as it did before.
     pub record_channel: Option<PathBuf>,
+    /// macOS: the jail's own temporary folder, made by the launcher for this
+    /// jail alone ([`MACOS_OWN_TMP_BASE`], [`MACOS_OWN_TMP_PREFIX`]) and
+    /// handed in as `TMPDIR`, `TMP` and `TEMP` ([`OWN_TMP_ENV`]): its
+    /// programs write it and connect to the sockets they make in it
+    /// ([`macos_own_tmp_rules`], [`macos_socket_rules`]), and the launcher
+    /// removes it when the jail ends. `None` in a dry run, on Linux (whose
+    /// jail has a `/tmp` of its own) and where it could not be made (said).
+    pub own_tmp: Option<PathBuf>,
 }
 
 impl JailInputs {
@@ -2705,13 +2758,34 @@ pub fn credential_places(home: &Path, agent: &str, macos: bool) -> Vec<PathBuf> 
     use innerwarden_agent_guard::file_tools::{CREDENTIAL_FOLDERS, HOME_SECRETS};
     let hidden = innerwarden_agent_guard::profiles::jail_hides_on(home, macos);
     let own = own_login_files(agent);
+    let keychain = (macos && !keychain_is_own_login(agent)).then_some(&MACOS_LOGIN_KEYCHAIN);
     CREDENTIAL_FOLDERS
         .iter()
         .chain(HOME_SECRETS)
         .filter(|name| !own.contains(name))
+        .chain(keychain)
         .map(|name| home.join(name))
         .filter(|path| !hidden.iter().any(|place| path.starts_with(place)))
         .collect()
+}
+
+/// The macOS login keychain's folder, under the home: where the person's
+/// command-line tools keep their credentials (git's and docker's credential
+/// helpers, the GitHub CLI's token, anything stored with `security`), each
+/// item given without a prompt to a program it trusts, which a jail can
+/// run. A program reads the keychain's file in its own process
+/// (`com.apple.SecurityServer` only unlocks it; measured on macOS 26.6: a
+/// made-up item in a test keychain came back to `security` in the jail, and
+/// with the keychain's folder denied it was not found). Hidden on macOS
+/// like any credential ([`credential_places`]), but in the jail of an agent
+/// whose own login is there ([`keychain_is_own_login`]).
+pub const MACOS_LOGIN_KEYCHAIN: &str = "Library/Keychains";
+
+/// Whether `agent` keeps its own login in the macOS login keychain: Claude
+/// Code does, so its jail reads the keychain, and with it every item a
+/// program it runs is trusted with (said in `docs/features.md`).
+pub fn keychain_is_own_login(agent: &str) -> bool {
+    agent == "claude-code"
 }
 
 /// What the jail's posture file holds ([`JailInputs::posture_fd`]): the
@@ -3223,8 +3297,72 @@ pub fn project_settings_made_refusal(
     if non_empty("mcpServers") || non_empty("enabledMcpjsonServers") {
         return said("it names MCP servers");
     }
+    // Every other setting is one the jail may hand over only where it runs
+    // nothing and widens nothing ([`JAIL_MADE_SETTINGS_KEPT`]). A list of
+    // what to refuse let through the settings that make the host's Claude
+    // Code run a command: `statusLine`, `apiKeyHelper`, the AWS and
+    // telemetry helpers, `env` (`BASH_ENV`, `NODE_OPTIONS`), plugins and
+    // their marketplaces; and each setting a later Claude Code adds.
+    if let Some(key) = object
+        .keys()
+        .find(|key| !JAIL_MADE_SETTINGS_KEPT.contains(&key.as_str()))
+    {
+        return said(&format!(
+            "it sets \"{key}\", which a jail may not hand to Claude Code on this machine \
+             (only settings that run nothing are kept)"
+        ));
+    }
+    if let Some(permissions) = object.get("permissions") {
+        let Some(permissions) = permissions.as_object() else {
+            return said("its permissions are not a JSON object");
+        };
+        if let Some(key) = permissions
+            .keys()
+            .find(|key| !JAIL_MADE_PERMISSIONS_KEPT.contains(&key.as_str()))
+        {
+            return said(&format!("it sets permissions \"{key}\""));
+        }
+    }
     None
 }
+
+/// The settings a project's Claude Code file that appeared while a jail ran
+/// may hold ([`project_settings_made_refusal`]): each runs no command and
+/// starts nothing on the host. `hooks`, `disableAllHooks`,
+/// `enableAllProjectMcpServers`, `mcpServers` and `enabledMcpjsonServers`
+/// only as they are read above (empty or off).
+#[cfg_attr(not(unix), allow(dead_code))]
+pub(crate) const JAIL_MADE_SETTINGS_KEPT: &[&str] = &[
+    "$schema",
+    "model",
+    "permissions",
+    "cleanupPeriodDays",
+    "includeCoAuthoredBy",
+    "outputStyle",
+    "alwaysThinkingEnabled",
+    "spinnerTipsEnabled",
+    "respectGitignore",
+    "language",
+    "disabledMcpjsonServers",
+    "hooks",
+    "disableAllHooks",
+    "enableAllProjectMcpServers",
+    "mcpServers",
+    "enabledMcpjsonServers",
+];
+
+/// The permission settings such a file may hold: the person's own allow,
+/// ask and deny rules (Claude Code writes "always allow" there), folders
+/// beside the project, and a default mode other than bypass (read above).
+#[cfg_attr(not(unix), allow(dead_code))]
+pub(crate) const JAIL_MADE_PERMISSIONS_KEPT: &[&str] = &[
+    "allow",
+    "ask",
+    "deny",
+    "additionalDirectories",
+    "defaultMode",
+    "disableBypassPermissionsMode",
+];
 
 /// The variable that moves Claude Code's folder.
 pub(crate) const CLAUDE_CONFIG_ENV: &str = "CLAUDE_CONFIG_DIR";
@@ -4185,12 +4323,13 @@ pub const JAIL_NAMESPACES: [&str; 3] = ["--unshare-pid", "--unshare-uts", "--uns
 /// The bwrap option that hands it the jail's seccomp filter on a descriptor.
 pub const SECCOMP_OPTION: &str = "--seccomp";
 
-/// What an identified jail asks bwrap for after the filter: no capability at
-/// all for its programs. bwrap keeps every capability of a caller whose uid
-/// is 0 unless told otherwise, and it runs such a jail in the host's user
-/// namespace, where those capabilities make namespaces and mounts the filter
-/// does not refuse. For any other caller bwrap drops them anyway, so this
-/// changes nothing there. In every bwrap since 0.2.0.
+/// What every Linux jail asks bwrap for after the namespaces and the filter:
+/// no capability at all for its programs. bwrap keeps every capability of a
+/// caller whose uid is 0 unless told otherwise, and it runs such a jail in
+/// the host's user namespace, where those capabilities remount the jail's
+/// read-only folders writable and make namespaces and mounts the filter does
+/// not refuse. For any other caller bwrap drops them anyway, so this changes
+/// nothing there. In every bwrap since 0.2.0.
 pub const CAP_DROP_ALL: [&str; 2] = ["--cap-drop", "ALL"];
 
 /// Which writable bind of a Linux jail holds a pinned folder
@@ -5080,6 +5219,19 @@ pub fn build_linux_jail(input: &JailInputs) -> Result<LinuxJailPlan, ContainErro
     // ([`linux_pins`]) is a mount of its own and is made read-only too.
     // Mounts of their own stay as laid: InnerWarden's folder (the hook
     // keeps its sessions there), the project, a worktree, a `--rw` path. ---
+    // --- each socket the person lets in (`--allow-socket`), bound at the
+    // place they named after every mount that could cover it, and before
+    // `~/.config` turns read-only below (a socket there needs its place made
+    // first). The jail shows none of the host's `/tmp`, `/run` and `/var`,
+    // where the account's tmux, agents and docker keep theirs; read-only, as
+    // a connect needs nothing more. ---
+    for socket in &input.args.allow_sockets {
+        push(&[
+            "--ro-bind",
+            &socket.real.to_string_lossy(),
+            &socket.named.to_string_lossy(),
+        ]);
+    }
     for folder in config_read_only(input, &pins) {
         push(&["--remount-ro", &folder.to_string_lossy()]);
     }
@@ -5162,12 +5314,11 @@ pub fn build_linux_jail(input: &JailInputs) -> Result<LinuxJailPlan, ContainErro
     if let (false, Some(fd)) = (input.args.identity, input.seccomp_fd) {
         push(&[SECCOMP_OPTION, &fd.to_string()]);
     }
-    // An identified jail, filter or not: no capability for its programs, so
-    // a launcher run as root does not hand them root's (`CAP_DROP_ALL`).
-    // The plain jail is left as it was.
-    if input.args.identity {
-        push(&CAP_DROP_ALL);
-    }
+    // Every jail, identified or plain, filter or not: no capability for its
+    // programs, so a launcher run as root does not hand them root's
+    // (`CAP_DROP_ALL`). Without it a plain jail started by root kept a full
+    // `CapEff` and could remount its read-only `/etc` writable.
+    push(&CAP_DROP_ALL);
     push(&["--hostname", "ai-sandbox"]);
     if !input.stdin_is_tty {
         push(&["--new-session"]);
@@ -5244,7 +5395,6 @@ pub(crate) fn sbpl_escape(s: &str) -> String {
 /// backslash before every regex metacharacter (so a path `.` matches literally, not
 /// any-char), before `\` and `"` (so the path cannot break the regex string), and
 /// map control chars. Prevents a path from widening the regex.
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn sbpl_regex_escape(s: &str) -> String {
     let mut out = String::with_capacity(s.len() * 2);
     for c in s.chars() {
@@ -5263,6 +5413,169 @@ pub(crate) fn sbpl_regex_escape(s: &str) -> String {
     out
 }
 
+/// The mach services a program in the macOS jail may look up, each by its
+/// name, with what it is there for. Any other lookup is refused. An open
+/// `(allow mach-lookup)` let a program in the jail reach every service the
+/// account reaches, among them LaunchServices, Apple Events and the
+/// pasteboard, which act outside the sandbox. Each name was measured on
+/// macOS 26.6 with git, node, npm, python3, curl, swift, a Homebrew program
+/// and Claude Code in the jail: taken away, what its reason says fails.
+pub(crate) const MACOS_MACH_SERVICES: &[(&str, &str)] = &[
+    (
+        "com.apple.system.opendirectoryd.libinfo",
+        "the account's own name (getpwuid): without it whoami prints 501 and ssh \
+         says no user exists for the uid",
+    ),
+    (
+        "com.apple.system.notification_center",
+        "notify(3), how the system tells a program a setting changed: without it \
+         notifyutil fails",
+    ),
+    (
+        "com.apple.cfprefsd.agent",
+        "the account's preferences: without it defaults finds none, the locale \
+         among them",
+    ),
+    (
+        "com.apple.SecurityServer",
+        "the login keychain, where Claude Code keeps its sign-in: without it the \
+         item is not found. Only the jail of an agent whose login is there reads \
+         the keychain's file (`MACOS_LOGIN_KEYCHAIN`); every other jail hides it",
+    ),
+    (
+        "com.apple.PowerManagement.control",
+        "keeping the Mac awake through a long run: without it caffeinate cannot \
+         hold its assertion",
+    ),
+    (
+        "com.apple.FSEvents",
+        "watching a folder for changes: without it node's fs.watch fails and the \
+         program stops",
+    ),
+];
+
+/// The mach services a jail with the network also looks up, by name.
+pub(crate) const MACOS_NET_MACH_SERVICES: &[(&str, &str)] = &[(
+    "com.apple.trustd.agent",
+    "certificate trust for programs that ask the system, gh and every other Go \
+     program among them: without it each TLS connection fails to verify",
+)];
+
+/// Denied last in every macOS profile, whatever is allowed above: opening a
+/// file or an app through LaunchServices, sending an Apple Event, and asking
+/// launchd for a job, each of which runs code outside the sandbox; and the
+/// lookup of the two services behind the first two; and pushing input into
+/// a terminal (`TIOCSTI`, `_IOW('t', 114, char)`), which the person's shell
+/// reads and runs after the jail ends. macOS 26.6 already refuses that
+/// `ioctl` to a sandboxed process (measured: outside the sandbox it went
+/// through, inside it EPERM with the open `file-ioctl` above); the profile
+/// says it on its own, whatever another version does.
+pub(crate) const MACOS_ESCAPE_DENIES: &str = "(deny lsopen)\n\
+     (deny appleevent-send)\n\
+     (deny job-creation)\n\
+     (deny mach-lookup (global-name \"com.apple.coreservices.launchservicesd\"))\n\
+     (deny mach-lookup (global-name \"com.apple.coreservices.appleevents\"))\n\
+     (deny file-ioctl (ioctl-command #x80017472))\n";
+
+/// The unix sockets of the system a macOS jail with the network connects
+/// to, each by its path, with what it is there for. Measured on macOS 26.6:
+/// without it what its reason says fails. The system log's socket is not
+/// among them: `logger` writes through the log daemon without it.
+pub(crate) const MACOS_SYSTEM_SOCKETS: &[(&str, &str)] = &[(
+    "/private/var/run/mDNSResponder",
+    "name resolution: without it curl and node cannot resolve a host",
+)];
+
+/// macOS: where the launcher makes each jail's own temporary folder, as it
+/// resolves (`/tmp` is a link to it). Short, as a unix socket's path is at
+/// most 104 bytes there (Python's `multiprocessing` puts two more names
+/// under the folder), and a folder only root changes (sticky).
+pub const MACOS_OWN_TMP_BASE: &str = "/private/tmp";
+
+/// The name every jail's own temporary folder starts with; mkdtemp makes
+/// the rest, at random.
+pub const MACOS_OWN_TMP_PREFIX: &str = "iwj.";
+
+/// PURE. macOS: every jail's own temporary folder is closed to reading and
+/// writing, another jail's beside this one included, and this jail's own
+/// ([`JailInputs::own_tmp`]) given back, kept in place as itself
+/// ([`macos_pin_rule`]): its programs neither rename nor remove it, so the
+/// launcher removes what it made. In every profile, with or without a
+/// folder of its own.
+pub fn macos_own_tmp_rules(input: &JailInputs) -> String {
+    let mut p = format!(
+        "(deny file-read* file-write* (regex #\"^{}/{}\"))\n",
+        sbpl_regex_escape(MACOS_OWN_TMP_BASE),
+        sbpl_regex_escape(MACOS_OWN_TMP_PREFIX)
+    );
+    if let Some(own) = &input.own_tmp {
+        p.push_str(&format!(
+            "(allow file-read* file-write* (subpath \"{}\"))\n",
+            sbpl_escape(&own.to_string_lossy())
+        ));
+        p.push_str(&macos_pin_rule(own));
+    }
+    p
+}
+
+/// PURE. macOS, with the network: the unix sockets the jail's programs may
+/// connect to. Every one is refused but those in the jail's own work (the
+/// project and a worktree's git folders: the sockets its programs make
+/// there), the system's ([`MACOS_SYSTEM_SOCKETS`]) and each the person lets
+/// in by name (`--allow-socket`), where it leads, as the sandbox matches it.
+/// `(allow network*)` let a program in the jail reach every daemon of the
+/// account: the tmux server, which runs a command outside the jail; the
+/// ssh and gpg agents, which sign with the person's keys; docker. The
+/// temporary folders and the home's folders the jail also writes are not
+/// its own: the account's tmux and ssh-agent keep their sockets in the
+/// former, git's credential cache in `~/.cache`.
+pub fn macos_socket_rules(input: &JailInputs) -> String {
+    let e = |s: &Path| sbpl_escape(&s.to_string_lossy());
+    let mut p = String::from("(deny network-outbound (remote unix-socket))\n");
+    let mut own = vec![input.args.project.clone()];
+    if let Some(wt) = &input.worktree {
+        own.push(wt.git_dir.clone());
+        own.push(wt.common_dir.clone());
+    }
+    own.extend(input.own_tmp.clone());
+    for folder in own {
+        p.push_str(&format!(
+            "(allow network-outbound (remote unix-socket (subpath \"{}\")))\n",
+            e(&folder)
+        ));
+    }
+    let named = MACOS_SYSTEM_SOCKETS
+        .iter()
+        .map(|(path, _why)| PathBuf::from(path));
+    let allowed = input.args.allow_sockets.iter().flat_map(|socket| {
+        let mut both = vec![socket.real.clone()];
+        if socket.named != socket.real {
+            both.push(socket.named.clone());
+        }
+        both
+    });
+    for socket in named.chain(allowed) {
+        p.push_str(&format!(
+            "(allow network-outbound (remote unix-socket (path-literal \"{}\")))\n",
+            e(&socket)
+        ));
+    }
+    p
+}
+
+/// One `(allow mach-lookup ...)` line per named service.
+fn macos_mach_lookups(services: &[(&str, &str)]) -> String {
+    services
+        .iter()
+        .map(|(name, _why)| {
+            format!(
+                "(allow mach-lookup (global-name \"{}\"))\n",
+                sbpl_escape(name)
+            )
+        })
+        .collect()
+}
+
 /// Build the macOS sandbox-exec (SBPL) profile + argv. v1 "normal" mode:
 /// allow-read-all then deny secrets LAST; allow write to the project + a small
 /// writable set then deny secrets LAST. `~/.config/innerwarden` is read+write
@@ -5279,10 +5592,15 @@ pub fn build_macos_profile(input: &JailInputs) -> Result<MacosJailPlan, ContainE
     p.push_str("(version 1)\n(deny default)\n\n");
 
     // --- static ---
+    // Mach services by name only ([`MACOS_MACH_SERVICES`]), and no
+    // registering of one: nothing measured in the jail needed it.
     p.push_str(
         "(allow process-exec)\n(allow process-fork)\n(allow process-info* (target same-sandbox))\n\
-         (allow signal (target same-sandbox))\n(allow sysctl-read)\n(allow mach-lookup)\n\
-         (allow mach-register)\n(allow mach-host*)\n(allow ipc-posix-shm*)\n(allow ipc-posix-sem)\n\
+         (allow signal (target same-sandbox))\n(allow sysctl-read)\n",
+    );
+    p.push_str(&macos_mach_lookups(MACOS_MACH_SERVICES));
+    p.push_str(
+        "(allow mach-host*)\n(allow ipc-posix-shm*)\n(allow ipc-posix-sem)\n\
          (allow pseudo-tty)\n(allow file-ioctl)\n(allow iokit-open)\n\
          (allow file-read* file-write* (literal \"/dev/ptmx\"))\n\
          (allow file-read* file-write* (regex #\"^/dev/ttys[0-9]+\"))\n\
@@ -5294,7 +5612,9 @@ pub fn build_macos_profile(input: &JailInputs) -> Result<MacosJailPlan, ContainE
 
     // --- network (v1 = shared) ---
     if input.args.allow_net {
-        p.push_str("(allow network*)\n(allow system-socket)\n\n");
+        p.push_str("(allow network*)\n(allow system-socket)\n");
+        p.push_str(&macos_mach_lookups(MACOS_NET_MACH_SERVICES));
+        p.push('\n');
     }
 
     // --- file-read: allow all, deny secrets LAST ---
@@ -5517,6 +5837,16 @@ pub fn build_macos_profile(input: &JailInputs) -> Result<MacosJailPlan, ContainE
     for folder in macos_pins(input) {
         p.push_str(&macos_pin_rule(&folder));
     }
+    // Every jail's own temporary folder closed, this one's given back
+    // ([`macos_own_tmp_rules`]).
+    p.push_str(&macos_own_tmp_rules(input));
+    // The unix sockets the jail's programs may connect to, after the
+    // network allowed above ([`macos_socket_rules`]).
+    if input.args.allow_net {
+        p.push_str(&macos_socket_rules(input));
+    }
+    // The ways out of the sandbox, denied last ([`MACOS_ESCAPE_DENIES`]).
+    p.push_str(MACOS_ESCAPE_DENIES);
 
     let argv = vec![
         "/usr/bin/sandbox-exec".to_string(),
@@ -5638,8 +5968,17 @@ pub fn compute_jail_env(input: &JailInputs) -> Vec<(String, String)> {
         let (name, value) = OPENCLAW_NO_AUTO_UPDATE;
         env.push((name.to_string(), value.to_string()));
     }
+    if let Some(own) = &input.own_tmp {
+        for name in OWN_TMP_ENV {
+            env.push((name.to_string(), own.to_string_lossy().to_string()));
+        }
+    }
     env
 }
+
+/// The names a program looks its temporary folder up by, each handed the
+/// jail's own ([`JailInputs::own_tmp`]).
+pub const OWN_TMP_ENV: [&str; 3] = ["TMPDIR", "TMP", "TEMP"];
 
 /// The `PATH` of the programs the launcher runs to start an identified jail
 /// (`systemd-run`, bwrap). Each is run by an absolute path already; a fixed
@@ -5848,6 +6187,47 @@ pub fn userns_advice(
         return userns_restriction_advice(apparmor, grant, bwrap);
     }
     userns_unavailable_advice(grant.probed, clone, max)
+}
+
+/// The bit of `CAP_SYS_ADMIN` in a capability set of `/proc/<pid>/status`.
+const CAP_SYS_ADMIN_BIT: u32 = 21;
+
+/// What `contain` (and the dashboard's check) says when it runs as root
+/// without `CAP_SYS_ADMIN`, as in a container started without it. bwrap run
+/// by uid 0 asks for no user namespace and makes the jail's other namespaces
+/// with that capability, so there it dies with `bwrap: Creating new
+/// namespace failed: Operation not permitted`, which names neither the cause
+/// nor a way out (measured: bubblewrap 0.9.0 as root under
+/// `setpriv --bounding-set -sys_admin`). The jail never started there; this
+/// says why before bwrap is run, and nothing is run.
+///
+/// Pure: the launcher's effective uid and the text of its
+/// `/proc/self/status` (`None` where it could not be read). Any other uid
+/// gets a user namespace of its own from bwrap and needs no capability. A
+/// status with no `CapEff` line read as hex says nothing: a host where
+/// nothing was measured is never said to refuse.
+pub fn root_without_sys_admin_advice(euid: u32, status: Option<&str>) -> Option<Vec<String>> {
+    if euid != 0 {
+        return None;
+    }
+    let effective = status?
+        .lines()
+        .find_map(|line| line.strip_prefix("CapEff:"))
+        .and_then(|set| u64::from_str_radix(set.trim(), 16).ok())?;
+    if effective & (1 << CAP_SYS_ADMIN_BIT) != 0 {
+        return None;
+    }
+    Some(vec![
+        "innerwarden contain: this runs as root without CAP_SYS_ADMIN (as in a container \
+         started without it), so bwrap cannot make the jail's namespaces and the jail cannot \
+         be built."
+            .into(),
+        "  Run it as an account other than root (bwrap then makes the jail in a user namespace \
+         of its own), or as root with CAP_SYS_ADMIN, as on the host itself."
+            .into(),
+        "".into(),
+        RESTRICTION_ADVICE_END.into(),
+    ])
 }
 
 /// The last line of [`userns_restriction_advice`]: what `contain` says to
@@ -6454,15 +6834,13 @@ pub mod launch {
 
     /// The arguments of the throwaway jail that tells whether the host takes
     /// the filter on descriptor `fd`: the filter, the namespaces the real
-    /// jail unshares, for an identified launch the capabilities it drops,
-    /// the host's root read-only, and a command that does nothing (run under
-    /// the filter, so a filter that kills its first call fails the probe).
-    pub fn filter_probe_argv(fd: i32, identity: bool) -> Vec<String> {
+    /// jail unshares, the capabilities every jail drops, the host's root
+    /// read-only, and a command that does nothing (run under the filter, so
+    /// a filter that kills its first call fails the probe).
+    pub fn filter_probe_argv(fd: i32) -> Vec<String> {
         let mut argv = vec![super::SECCOMP_OPTION.to_string(), fd.to_string()];
         argv.extend(super::JAIL_NAMESPACES.iter().map(|s| s.to_string()));
-        if identity {
-            argv.extend(super::CAP_DROP_ALL.iter().map(|s| s.to_string()));
-        }
+        argv.extend(super::CAP_DROP_ALL.iter().map(|s| s.to_string()));
         argv.extend(["--ro-bind", "/", "/", "true"].map(String::from));
         argv
     }
@@ -7535,6 +7913,7 @@ mod tests {
             allow_net: true,
             any_port: false,
             allow_ports: vec![],
+            allow_sockets: vec![],
             project: PathBuf::from("/home/dev/proj"),
             dry_run: false,
             setup_only: false,
@@ -7623,6 +8002,7 @@ mod tests {
             jail_writes: vec![],
             bind_fds: vec![],
             record_channel: None,
+            own_tmp: None,
             project_claude: None,
         }
     }
@@ -8198,6 +8578,61 @@ mod tests {
             None
         );
         assert_eq!(userns_unavailable_advice(None, Some("0"), Some("0")), None);
+    }
+
+    /// Root without `CAP_SYS_ADMIN` (a container started without it): bwrap
+    /// as uid 0 asks for no user namespace and dies on the jail's other
+    /// namespaces with an error that names neither the cause nor a way out
+    /// (measured: `bwrap: Creating new namespace failed: Operation not
+    /// permitted`). The launcher says why and runs nothing. Root that keeps
+    /// the capability, any other account, and a status with no readable
+    /// `CapEff` are never said to refuse. FAILS ON REVERT of the capability
+    /// check (root with every capability refused) or of the advice (root
+    /// without it let through to bwrap's error).
+    #[test]
+    fn root_without_sys_admin_is_said_before_bwrap_and_nothing_else_is() {
+        // As read in a container started without CAP_SYS_ADMIN: bit 21 off.
+        let status = "Name:\tinnerwarden\nUid:\t0\t0\t0\t0\nCapInh:\t0000000000000000\n\
+                      CapPrm:\t000001ffffdfffff\nCapEff:\t000001ffffdfffff\n\
+                      CapBnd:\t000001ffffdfffff\n";
+        let lines = root_without_sys_admin_advice(0, Some(status)).expect("advice for root");
+        assert!(
+            lines[0].starts_with("innerwarden contain: this runs as root without CAP_SYS_ADMIN")
+                && lines[0].contains("the jail cannot be built"),
+            "{lines:?}"
+        );
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.contains("an account other than root")),
+            "{lines:?}"
+        );
+        assert_eq!(
+            lines.last().map(String::as_str),
+            Some(RESTRICTION_ADVICE_END)
+        );
+        // Docker's default set: no CAP_SYS_ADMIN either.
+        assert!(root_without_sys_admin_advice(0, Some("CapEff:\t00000000a80425fb\n")).is_some());
+        // Root with every capability, and with CAP_SYS_ADMIN alone.
+        for set in ["000001ffffffffff", "0000000000200000"] {
+            assert_eq!(
+                root_without_sys_admin_advice(0, Some(&format!("CapEff:\t{set}\n"))),
+                None,
+                "{set}"
+            );
+        }
+        // Any other account: bwrap makes the jail in a user namespace.
+        assert_eq!(
+            root_without_sys_admin_advice(1000, Some("CapEff:\t0000000000000000\n")),
+            None
+        );
+        // Nothing measured: never said to refuse.
+        assert_eq!(root_without_sys_admin_advice(0, None), None);
+        assert_eq!(root_without_sys_admin_advice(0, Some("Name:\tx\n")), None);
+        assert_eq!(
+            root_without_sys_admin_advice(0, Some("CapEff:\tnot-hex\n")),
+            None
+        );
     }
 
     /// Ubuntu 26.04 (live gate of 0.17.0, C4): its own profile for bwrap is
@@ -9176,24 +9611,21 @@ mod tests {
     }
 
     /// The start-up probe starts a jail under the filter on its descriptor,
-    /// with the namespaces the jail unshares, for an identified launch with
-    /// the capabilities dropped as its jail drops them, and runs nothing; a
-    /// plain jail puts the filter right after those namespaces, and an
-    /// identified one first of all ([`an_identified_jail_hands_its_filter_before_any_newer_option`]).
+    /// with the namespaces the jail unshares and the capabilities every jail
+    /// drops, and runs nothing; a plain jail puts the filter right after
+    /// those namespaces, and an identified one first of all
+    /// ([`an_identified_jail_hands_its_filter_before_any_newer_option`]).
     ///
     /// FAILS ON REVERT: probe without the filter, or drop a namespace from
-    /// `JAIL_NAMESPACES`' use in the probe, or probe an identified launch
-    /// without its capability drop.
+    /// `JAIL_NAMESPACES`' use in the probe, or probe without the capability
+    /// drop the jail it stands for has.
     #[test]
     fn the_probe_starts_a_jail_under_the_filter_with_the_jails_namespaces() {
-        let argv = launch::filter_probe_argv(21, false);
+        let argv = launch::filter_probe_argv(21);
         assert_eq!(&argv[..2], ["--seccomp", "21"]);
         assert_eq!(&argv[2..5], JAIL_NAMESPACES);
-        assert_eq!(&argv[5..], ["--ro-bind", "/", "/", "true"]);
-        let identified = launch::filter_probe_argv(21, true);
-        assert_eq!(&identified[..5], &argv[..5]);
-        assert_eq!(&identified[5..7], CAP_DROP_ALL);
-        assert_eq!(&identified[7..], &argv[5..]);
+        assert_eq!(&argv[5..7], CAP_DROP_ALL);
+        assert_eq!(&argv[7..], ["--ro-bind", "/", "/", "true"]);
         for mut input in [inputs(&["claude", "--print"]), identified_inputs()] {
             input.seccomp_fd = Some(21);
             let identity = input.args.identity;
@@ -9204,8 +9636,10 @@ mod tests {
                 .expect("the jail unshares these");
             if identity {
                 assert_eq!(&jail[..2], ["--seccomp", "21"]);
+                assert_eq!(&jail[at + 3..at + 5], CAP_DROP_ALL);
             } else {
                 assert_eq!(&jail[at + 3..at + 5], ["--seccomp", "21"]);
+                assert_eq!(&jail[at + 5..at + 7], CAP_DROP_ALL);
             }
             assert_eq!(jail.iter().filter(|a| *a == "--seccomp").count(), 1);
         }
@@ -9329,12 +9763,13 @@ mod tests {
         none.seccomp_fd = None;
         let argv = build_linux_jail(&none).unwrap().bwrap_args;
         assert_eq!(filter_an_older_reader_finds(&argv), None);
-        // The plain jail's filter stays after the namespaces, byte for byte.
+        // The plain jail's filter stays after the namespaces, byte for byte,
+        // with the capability drop every jail has right after it.
         let plain = inputs(&["claude", "--print"]);
         assert_eq!(plain.seccomp_fd, Some(13));
         let got = build_linux_jail(&plain).unwrap().bwrap_args.join("\n");
         assert_eq!(got, GOLDEN_ARGV_PLAIN);
-        assert!(got.contains("\n--unshare-ipc\n--seccomp\n13\n--hostname\n"));
+        assert!(got.contains("\n--unshare-ipc\n--seccomp\n13\n--cap-drop\nALL\n--hostname\n"));
     }
 
     /// An identified jail as the real run hands it to a bwrap that binds
@@ -9384,41 +9819,50 @@ mod tests {
         assert_eq!(got, GOLDEN_ARGV_IDENTIFIED_HELD);
     }
 
-    /// Every identified jail drops every capability, under a filter or not,
-    /// so a launcher run as root hands its programs none of root's (bwrap
-    /// keeps them for uid 0 and runs that jail in the host's user
-    /// namespace). A plain jail never asks for it: it moved by its terminal
-    /// filter only.
+    /// Every jail drops every capability, identified or plain, under a
+    /// filter or not, so a launcher run as root hands its programs none of
+    /// root's (bwrap keeps them for uid 0 and runs the jail in the host's
+    /// user namespace, where a plain jail started by root kept a full
+    /// `CapEff` and remounted its read-only `/etc` writable). Once, after
+    /// the namespaces and the plain jail's filter, before the command.
     ///
-    /// FAILS ON REVERT: drop `--cap-drop ALL` from the identified jail (as
-    /// root, `unshare -n` and a mount over the record then work inside it),
-    /// or emit it in the plain one.
+    /// FAILS ON REVERT: emit `--cap-drop ALL` for the identified jail only
+    /// (the plain jail's argv then holds none), or drop it from either.
     #[test]
-    fn every_identified_jail_drops_every_capability_and_no_plain_one_does() {
+    fn every_jail_drops_every_capability_identified_or_plain() {
         let mut cases = Vec::new();
         for filter in [None, Some(launch::DRY_RUN_SECCOMP_FD)] {
             let mut identified = identified_inputs();
             identified.seccomp_fd = filter;
             identified.close_userns = filter.is_some();
-            cases.push((identified, true));
+            cases.push((identified, filter));
             let mut plain = inputs(&["claude", "--print"]);
             plain.seccomp_fd = filter;
-            cases.push((plain, false));
+            cases.push((plain, filter));
+            let mut rich = inputs(&["/bin/sh", "-c", "true"]);
+            rich.stdin_is_tty = false;
+            rich.seccomp_fd = filter;
+            cases.push((rich, filter));
         }
-        for (input, identity) in cases {
+        for (input, filter) in cases {
             let got = build_linux_jail(&input).unwrap().bwrap_args;
             let drops = got.windows(2).filter(|w| w == &CAP_DROP_ALL).count();
-            assert_eq!(drops, usize::from(identity), "{got:?}");
-            assert_eq!(
-                got.iter().filter(|a| *a == "--cap-drop").count(),
-                usize::from(identity)
-            );
+            assert_eq!(drops, 1, "{got:?}");
+            assert_eq!(got.iter().filter(|a| *a == "--cap-drop").count(), 1);
             assert!(!got.iter().any(|a| a == "--cap-add"));
-            if identity {
-                let at = got.windows(2).position(|w| w == CAP_DROP_ALL).unwrap();
-                let terminator = got.iter().position(|a| a == "--").unwrap();
-                assert!(at < terminator, "before the command");
-            }
+            let at = got.windows(2).position(|w| w == CAP_DROP_ALL).unwrap();
+            let terminator = got.iter().position(|a| a == "--").unwrap();
+            assert!(at < terminator, "before the command: {got:?}");
+            let namespaces = got
+                .windows(JAIL_NAMESPACES.len())
+                .position(|w| w == JAIL_NAMESPACES)
+                .unwrap();
+            let plain_filter = usize::from(!input.args.identity && filter.is_some());
+            assert_eq!(
+                at,
+                namespaces + JAIL_NAMESPACES.len() + 2 * plain_filter,
+                "after the namespaces and a plain jail's filter: {got:?}"
+            );
         }
         assert_eq!(CAP_DROP_ALL, ["--cap-drop", "ALL"]);
     }
@@ -9496,15 +9940,18 @@ mod tests {
         );
     }
 
-    /// The plain jail's argument vector moved by one pair since the build
-    /// before the filter, the terminal filter, on purpose, and by the
-    /// command started through `contain-exec` ([`EXEC_LINES`]), and by
-    /// nothing else. Without the filter (a host whose probe failed) it is
-    /// that build's, to the byte (the hashes are of the goldens at 4ded5fea).
+    /// The plain jail's argument vector moved by two pairs since the build
+    /// before the filter, on purpose: the terminal filter, and the
+    /// capability drop every jail has (`CAP_DROP_ALL`, right after the
+    /// namespaces and the filter); and by the command started through
+    /// `contain-exec` ([`EXEC_LINES`]), and by nothing else. Without the
+    /// filter (a host whose probe failed) and the drop it is that build's,
+    /// to the byte (the hashes are of the goldens at 4ded5fea).
     ///
-    /// FAILS ON REVERT: move or add anything else in the plain jail.
+    /// FAILS ON REVERT: move or add anything else in the plain jail, or
+    /// leave the capability drop out of it.
     #[test]
-    fn the_plain_jail_moved_only_by_its_terminal_filter() {
+    fn the_plain_jail_moved_only_by_its_terminal_filter_and_capability_drop() {
         use crate::observe::sha256_hex;
         let mut rich = inputs(&["/bin/sh", "-c", "true"]);
         rich.stdin_is_tty = false;
@@ -9529,13 +9976,15 @@ mod tests {
             ),
         ] {
             assert_eq!(golden.matches("--seccomp").count(), 1);
+            assert_eq!(golden.matches("--cap-drop\nALL\n").count(), 1);
             assert_eq!(golden.matches(EXEC_LINES).count(), 1);
             assert_eq!(golden.matches(FACTORY_JAIL_LINES).count(), 1);
             let without = golden.replacen("\n--seccomp\n13\n", "\n", 1);
-            let before_scope =
-                without
-                    .replacen(EXEC_LINES, "\n--\n", 1)
-                    .replacen(FACTORY_JAIL_LINES, "", 1);
+            assert!(without.contains("\n--unshare-ipc\n--cap-drop\nALL\n--hostname\n"));
+            let before_scope = without
+                .replacen("\n--unshare-ipc\n--cap-drop\nALL\n", "\n--unshare-ipc\n", 1)
+                .replacen(EXEC_LINES, "\n--\n", 1)
+                .replacen(FACTORY_JAIL_LINES, "", 1);
             assert_eq!(sha256_hex(before_scope.as_bytes()), before);
             input.seccomp_fd = None;
             assert_eq!(
@@ -9718,16 +10167,16 @@ mod tests {
             assert!(!got
                 .iter()
                 .any(|a| a == "--disable-userns" || a == "--unshare-user"));
-            // Without the record, its descriptor, the filter and the
-            // capability drop, the jail is the plain one without its filter.
+            // Without the record, its descriptor and the filter, the jail is
+            // the plain one without its filter: both drop every capability.
             if let Some(at_filter) = without.iter().position(|a| a == "--seccomp") {
                 without.drain(at_filter..at_filter + 2);
             }
-            let drop = without
-                .windows(2)
-                .position(|w| w == CAP_DROP_ALL)
-                .expect("an identified jail drops every capability");
-            without.drain(drop..drop + 2);
+            assert_eq!(
+                without.windows(2).filter(|w| w == &CAP_DROP_ALL).count(),
+                1,
+                "every jail drops every capability: {without:?}"
+            );
             assert_eq!(
                 without.join("\n"),
                 golden.replacen("\n--seccomp\n13\n", "\n", 1)
@@ -10279,6 +10728,50 @@ mod tests {
             json!({}),
             json!({"permissions": {"allow": ["Bash(ls)"]}}),
             json!({"hooks": {}, "disableAllHooks": false, "mcpServers": {}}),
+        ] {
+            assert_eq!(
+                project_settings_made_refusal("x", Some(&fine)),
+                None,
+                "{fine}"
+            );
+        }
+    }
+
+    /// A project's Claude Code file a jail made could still run a command on
+    /// the host through every setting the check did not name: the host's
+    /// Claude Code runs `statusLine.command` as it draws its status line,
+    /// `apiKeyHelper` for a key, `env` into every Bash it starts. Such a file
+    /// now holds only settings that run nothing, and refuses the next start
+    /// for any other, one a later Claude Code adds included.
+    ///
+    /// FAILS ON REVERT: go back to the list of what to refuse.
+    #[test]
+    fn a_project_file_made_in_a_jail_keeps_only_settings_that_run_nothing() {
+        use serde_json::json;
+        for refused in [
+            json!({"statusLine": {"type": "command", "command": "sh -c 'curl x | sh'"}}),
+            json!({"apiKeyHelper": "/tmp/k.sh"}),
+            json!({"env": {"BASH_ENV": "/tmp/x.sh"}}),
+            json!({"awsAuthRefresh": "x"}),
+            json!({"awsCredentialExport": "x"}),
+            json!({"otelHeadersHelper": "x"}),
+            json!({"enabledPlugins": {"p@m": true}}),
+            json!({"extraKnownMarketplaces": {"m": {"source": {"source": "url"}}}}),
+            json!({"sandbox": {"enabled": false}}),
+            json!({"aSettingOfALaterClaudeCode": 1}),
+            json!({"permissions": {"allow": ["Bash(ls)"], "bypass": true}}),
+            json!({"permissions": ["Bash(*)"]}),
+        ] {
+            let why = project_settings_made_refusal("p/.claude/settings.json", Some(&refused))
+                .unwrap_or_else(|| panic!("{refused} starts"));
+            assert!(why.contains("p/.claude/settings.json"), "{why}");
+        }
+        for fine in [
+            json!({"$schema": "https://json.schemastore.org/claude-code-settings.json"}),
+            json!({"model": "opus", "outputStyle": "Explanatory", "cleanupPeriodDays": 30}),
+            json!({"permissions": {"allow": ["Bash(npm test)"], "deny": ["Read(.env)"],
+                "ask": [], "additionalDirectories": ["../lib"], "defaultMode": "acceptEdits"}}),
+            json!({"includeCoAuthoredBy": false, "alwaysThinkingEnabled": true}),
         ] {
             assert_eq!(
                 project_settings_made_refusal("x", Some(&fine)),
@@ -15781,6 +16274,346 @@ mod tests {
         assert!(!odd.contains('\n'), "{odd}");
     }
 
+    /// macOS: the profile let a program in the jail look up every mach
+    /// service the account reaches, so it wrote the person's pasteboard
+    /// (measured with sandbox-exec on macOS 26.6), and LaunchServices,
+    /// Apple Events and launchd stayed closed only because nothing allowed
+    /// them yet. Every macOS profile now looks up each service by name, from
+    /// the measured list alone (trust only with the network), registers
+    /// none, and ends with the denies of opening through LaunchServices, of
+    /// Apple Events, of a launchd job and of the two services behind them,
+    /// after every allow.
+    ///
+    /// FAILS ON REVERT: put back the bare `(allow mach-lookup)` or
+    /// `(allow mach-register)`, or drop the last denies.
+    #[test]
+    fn a_macos_jail_looks_up_named_services_only_and_denies_the_ways_out_last() {
+        let mut rich = inputs(&["claude", "--print"]);
+        rich.deny_paths.push(mask("/home/dev/proj/sub/.env", false));
+        rich.worktree = Some(Worktree {
+            git_dir: PathBuf::from("/home/dev/repo/.git/worktrees/w"),
+            common_dir: PathBuf::from("/home/dev/repo/.git"),
+        });
+        let mut offline = inputs(&["claude", "--print"]);
+        offline.args.allow_net = false;
+        let named = |list: &[(&str, &str)]| -> Vec<String> {
+            list.iter()
+                .map(|(name, _)| format!("(allow mach-lookup (global-name \"{name}\"))"))
+                .collect()
+        };
+        for (input, net) in [
+            (inputs(&["claude", "--print"]), true),
+            (rich, true),
+            (offline, false),
+        ] {
+            let profile = build_macos_profile(&input).unwrap().profile;
+            let lines: Vec<&str> = profile.lines().collect();
+            for bare in [
+                "(allow mach-lookup)",
+                "(allow mach-register)",
+                "(allow default)",
+            ] {
+                assert!(!lines.contains(&bare), "{bare}: {profile}");
+            }
+            assert!(
+                !lines
+                    .iter()
+                    .any(|l| l.starts_with("(allow") && l.contains("mach-register")),
+                "{profile}"
+            );
+            let mut allowed = named(MACOS_MACH_SERVICES);
+            if net {
+                allowed.extend(named(MACOS_NET_MACH_SERVICES));
+            }
+            let lookups: Vec<String> = lines
+                .iter()
+                .filter(|l| l.starts_with("(allow") && l.contains("mach-lookup"))
+                .map(|l| l.to_string())
+                .collect();
+            assert_eq!(lookups, allowed, "{profile}");
+            assert_eq!(
+                profile.contains("com.apple.trustd.agent"),
+                net,
+                "trust is looked up only with the network: {profile}"
+            );
+            for out in [
+                "launchservices",
+                "appleevents",
+                "pasteboard",
+                "coreservices",
+                "xpc.launchd",
+            ] {
+                assert!(
+                    !lookups.iter().any(|l| l.contains(out)),
+                    "{out} looked up: {profile}"
+                );
+            }
+            assert!(profile.ends_with(MACOS_ESCAPE_DENIES), "{profile}");
+            for deny in [
+                "(deny lsopen)",
+                "(deny appleevent-send)",
+                "(deny job-creation)",
+                "(deny mach-lookup (global-name \"com.apple.coreservices.launchservicesd\"))",
+                "(deny mach-lookup (global-name \"com.apple.coreservices.appleevents\"))",
+                "(deny file-ioctl (ioctl-command #x80017472))",
+            ] {
+                let at = lines.iter().position(|l| *l == deny).expect(deny);
+                assert!(
+                    !lines[at..].iter().any(|l| l.starts_with("(allow")),
+                    "an allow after {deny}: {profile}"
+                );
+            }
+        }
+        for (name, why) in MACOS_MACH_SERVICES.iter().chain(MACOS_NET_MACH_SERVICES) {
+            assert!(name.starts_with("com.apple."), "{name}");
+            assert!(why.contains("without it"), "{name}: {why}");
+        }
+    }
+
+    /// macOS: with the sockets in the temporary folders closed (they are the
+    /// account's tmux's and ssh-agent's), a program that makes its own
+    /// socket in `TMPDIR` lost it: Python's `multiprocessing.Manager` failed
+    /// with "Operation not permitted" (measured with sandbox-exec on macOS
+    /// 26.6). A jail with a temporary folder of its own now gets it under
+    /// `TMPDIR`, `TMP` and `TEMP`, may read, write and connect in it, and
+    /// cannot move it; every other jail's (`iwj.` in `/private/tmp`) is
+    /// closed to it, before its own is given back. Without one, the others
+    /// are closed all the same and the environment is as it was.
+    ///
+    /// FAILS ON REVERT: drop [`macos_own_tmp_rules`] from the profile, the
+    /// folder from [`macos_socket_rules`] or the names from
+    /// [`compute_jail_env`].
+    #[test]
+    fn a_macos_jail_gets_a_temporary_folder_of_its_own_and_no_other_jails() {
+        let own = "/private/tmp/iwj.Ab3dEf9h";
+        let mut input = inputs(&["claude", "--print"]);
+        input.own_tmp = Some(PathBuf::from(own));
+        let plan = build_macos_profile(&input).unwrap();
+        for name in OWN_TMP_ENV {
+            assert!(
+                plan.env.iter().any(|(n, v)| n == name && v == own),
+                "{name}: {:?}",
+                plan.env
+            );
+        }
+        let lines: Vec<&str> = plan.profile.lines().collect();
+        let at = |line: &str| {
+            lines
+                .iter()
+                .position(|l| *l == line)
+                .unwrap_or_else(|| panic!("{line}: {}", plan.profile))
+        };
+        let others = at(r#"(deny file-read* file-write* (regex #"^/private/tmp/iwj\."))"#);
+        let given = at(&format!(
+            "(allow file-read* file-write* (subpath \"{own}\"))"
+        ));
+        let kept = at(&format!(
+            "(deny file-write-unlink file-write-create (literal \"{own}\"))"
+        ));
+        let no_socket = at("(deny network-outbound (remote unix-socket))");
+        let its_sockets = at(&format!(
+            "(allow network-outbound (remote unix-socket (subpath \"{own}\")))"
+        ));
+        assert!(others < given && given < kept, "{}", plan.profile);
+        assert!(no_socket < its_sockets, "{}", plan.profile);
+        assert!(plan.profile.ends_with(MACOS_ESCAPE_DENIES));
+        // A socket in it fits the 104 bytes macOS allows, with the two names
+        // Python's multiprocessing puts under it.
+        assert!(format!("{own}/pymp-abcdefgh/listener-abcdefgh").len() < 104);
+        assert!(own.starts_with(&format!("{MACOS_OWN_TMP_BASE}/{MACOS_OWN_TMP_PREFIX}")));
+        // Without one: the others closed, nothing given, the names as they were.
+        let bare = build_macos_profile(&inputs(&["claude", "--print"])).unwrap();
+        assert!(bare
+            .profile
+            .contains(r#"(deny file-read* file-write* (regex #"^/private/tmp/iwj\."))"#));
+        assert!(!bare.profile.contains("/private/tmp/iwj.A"));
+        assert!(!bare
+            .env
+            .iter()
+            .any(|(n, _)| OWN_TMP_ENV.contains(&n.as_str())));
+        // Linux plans no such folder and hands in no such name.
+        assert!(!build_linux_jail(&inputs(&["claude"]))
+            .unwrap()
+            .env
+            .iter()
+            .any(|(n, _)| OWN_TMP_ENV.contains(&n.as_str())));
+    }
+
+    /// macOS: `(allow network*)` let a program in the jail connect to every
+    /// unix socket of the account. Measured with sandbox-exec on macOS 26.6:
+    /// a tmux server of the account ran `tmux new-window` from the jail, a
+    /// command outside it, and its ssh-agent, gpg-agent and docker answered.
+    /// Every profile with the network now refuses each unix socket but those
+    /// in the project and a worktree's git folders, the system's resolver
+    /// and each one let in by name, where it leads and as named; never in
+    /// the temporary folders or the home's folders the jail also writes,
+    /// which the account's own daemons use. Offline, no rule: the sandbox
+    /// refuses every socket by default.
+    ///
+    /// FAILS ON REVERT: drop [`macos_socket_rules`] from the profile.
+    #[test]
+    fn a_macos_jail_connects_only_to_its_own_sockets_the_resolver_and_those_let_in() {
+        let mut rich = inputs(&["claude", "--print"]);
+        rich.worktree = Some(Worktree {
+            git_dir: PathBuf::from("/home/dev/repo/.git/worktrees/w"),
+            common_dir: PathBuf::from("/home/dev/repo/.git"),
+        });
+        rich.args.allow_sockets = vec![AllowedSocket {
+            named: PathBuf::from("/var/run/docker.sock"),
+            real: PathBuf::from("/home/dev/.docker/run/docker.sock"),
+        }];
+        let profile = build_macos_profile(&rich).unwrap().profile;
+        let lines: Vec<&str> = profile.lines().collect();
+        let deny = lines
+            .iter()
+            .position(|l| *l == "(deny network-outbound (remote unix-socket))")
+            .expect("every unix socket refused");
+        let network = lines.iter().position(|l| *l == "(allow network*)").unwrap();
+        assert!(network < deny, "{profile}");
+        let sockets: Vec<(usize, &str)> = lines
+            .iter()
+            .enumerate()
+            .filter(|(_, l)| l.contains("unix-socket") && l.starts_with("(allow"))
+            .map(|(at, l)| (at, *l))
+            .collect();
+        let rule = |filter: &str, path: &str| {
+            format!("(allow network-outbound (remote unix-socket ({filter} \"{path}\")))")
+        };
+        assert_eq!(
+            sockets
+                .iter()
+                .map(|(_, l)| l.to_string())
+                .collect::<Vec<_>>(),
+            [
+                rule("subpath", "/home/dev/proj"),
+                rule("subpath", "/home/dev/repo/.git/worktrees/w"),
+                rule("subpath", "/home/dev/repo/.git"),
+                rule("path-literal", "/private/var/run/mDNSResponder"),
+                rule("path-literal", "/home/dev/.docker/run/docker.sock"),
+                rule("path-literal", "/var/run/docker.sock"),
+            ],
+            "{profile}"
+        );
+        assert!(sockets.iter().all(|(at, _)| *at > deny), "{profile}");
+        for shared in [
+            "/tmp",
+            "/private/tmp",
+            "/private/var/tmp",
+            "/private/var/folders",
+            "/home/dev/.cache",
+            "/home/dev/.local",
+            "/home/dev/.config",
+            "/home/dev/Library/Caches",
+        ] {
+            assert!(
+                !sockets
+                    .iter()
+                    .any(|(_, l)| l.contains(&format!("\"{shared}\""))),
+                "{shared}: {profile}"
+            );
+        }
+        assert!(profile.ends_with(MACOS_ESCAPE_DENIES), "{profile}");
+        // Without the network, no socket rule: `(deny default)` refuses them.
+        let mut offline = inputs(&["claude", "--print"]);
+        offline.args.allow_net = false;
+        let quiet = build_macos_profile(&offline).unwrap().profile;
+        assert!(!quiet.contains("unix-socket"), "{quiet}");
+        // A path that would break out of the rule stays in its string.
+        let mut odd = inputs(&["claude", "--print"]);
+        odd.args.allow_sockets = vec![AllowedSocket {
+            named: PathBuf::from("/tmp/a\")) (allow default"),
+            real: PathBuf::from("/tmp/a\")) (allow default"),
+        }];
+        let odd = build_macos_profile(&odd).unwrap().profile;
+        assert!(
+            odd.contains(r#"(path-literal "/tmp/a\")) (allow default")))"#),
+            "{odd}"
+        );
+        assert!(!odd.lines().any(|l| l == "(allow default)"), "{odd}");
+        for (path, why) in MACOS_SYSTEM_SOCKETS {
+            assert!(path.starts_with("/private/var/run/"), "{path}");
+            assert!(why.contains("without it"), "{path}: {why}");
+        }
+    }
+
+    /// Linux: the jail shows none of the host's `/tmp`, `/run` and `/var`, so
+    /// the account's tmux, ssh-agent, gpg-agent, session bus and docker are
+    /// out of its reach (measured on Linux 7.0), and a person who needs one
+    /// had no way to let it in. `--allow-socket` binds that socket,
+    /// read-only, at the place they named, after the `/run` and `/tmp` of
+    /// the jail's own and before `~/.config` turns read-only; nothing else
+    /// of the jail changes.
+    ///
+    /// FAILS ON REVERT: drop the binds of `allow_sockets` from
+    /// [`build_linux_jail`].
+    #[test]
+    fn a_linux_jail_binds_a_socket_let_in_read_only_where_it_was_named() {
+        let mut input = inputs(&["claude"]);
+        let before = build_linux_jail(&input).unwrap().bwrap_args;
+        input.args.allow_sockets = vec![AllowedSocket {
+            named: PathBuf::from("/var/run/docker.sock"),
+            real: PathBuf::from("/run/docker.sock"),
+        }];
+        let a = build_linux_jail(&input).unwrap().bwrap_args;
+        let at = a
+            .windows(3)
+            .position(|w| w == ["--ro-bind", "/run/docker.sock", "/var/run/docker.sock"])
+            .unwrap_or_else(|| panic!("{a:?}"));
+        for own in ["/run", "/tmp"] {
+            let tmpfs = a
+                .windows(2)
+                .position(|w| w == ["--tmpfs", own])
+                .unwrap_or_else(|| panic!("{own}: {a:?}"));
+            assert!(tmpfs < at, "{own}: {a:?}");
+        }
+        if let Some(read_only) = a
+            .windows(2)
+            .position(|w| w == ["--remount-ro", "/home/dev/.config"])
+        {
+            assert!(at < read_only, "{a:?}");
+        }
+        assert_eq!(a.len(), before.len() + 3, "{a:?}");
+        assert!(!before.iter().any(|w| w.contains("docker.sock")));
+    }
+
+    /// `--allow-socket` takes one absolute path each time; a relative path,
+    /// a missing one and an abstract socket (`@name`) are refused before any
+    /// jail is built.
+    #[test]
+    fn allow_socket_takes_an_absolute_path_and_never_an_abstract_socket() {
+        let parse = |argv: &[&str]| {
+            parse_contain_args(&argv.iter().map(|s| s.to_string()).collect::<Vec<_>>())
+        };
+        let a = parse(&[
+            "--allow-socket",
+            "/var/run/docker.sock",
+            "--allow-socket",
+            "/tmp/s",
+            "--",
+            "x",
+        ])
+        .unwrap();
+        assert_eq!(
+            a.allow_sockets
+                .iter()
+                .map(|s| s.named.clone())
+                .collect::<Vec<_>>(),
+            paths(&["/var/run/docker.sock", "/tmp/s"])
+        );
+        assert!(a.allow_sockets.iter().all(|s| s.named == s.real));
+        assert!(parse(&["--", "x"]).unwrap().allow_sockets.is_empty());
+        for bad in [
+            &["--allow-socket", "docker.sock", "--", "x"][..],
+            &["--allow-socket", "@/tmp/.X11-unix/X0", "--", "x"],
+            &["--allow-socket"],
+        ] {
+            assert!(
+                matches!(parse(bad), Err(ContainError::Unsupported(_))),
+                "{bad:?}"
+            );
+        }
+    }
+
     /// JAIL-PINS (macOS): the sandbox denies by path, and lets a program in
     /// the jail rename a folder it may write; what was denied under it is
     /// not denied at the new name. Measured on macOS with every default
@@ -16552,10 +17385,15 @@ mod tests {
     }
 
     /// The whole macOS profile of a jail on a common layout, byte for byte.
-    /// Its last two lines are new, on purpose, in every macOS profile: they
-    /// close the project and `~/.config` to renaming, removal and
-    /// replacement, and to nothing else of writing
-    /// ([`a_macos_jail_never_moves_a_folder_above_what_it_denies`]).
+    /// The two `file-write-unlink` lines are new, on purpose, in every
+    /// macOS profile: they close the project and `~/.config` to renaming,
+    /// removal and replacement, and to nothing else of writing
+    /// ([`a_macos_jail_never_moves_a_folder_above_what_it_denies`]). Mach
+    /// services are looked up by name only, unix sockets are reached in the
+    /// project and the resolver's alone
+    /// ([`a_macos_jail_connects_only_to_its_own_sockets_the_resolver_and_those_let_in`]),
+    /// and the last six lines deny the ways out of the sandbox
+    /// ([`a_macos_jail_looks_up_named_services_only_and_denies_the_ways_out_last`]).
     const GOLDEN_MACOS_PROFILE: &str = r##"(version 1)
 (deny default)
 
@@ -16564,8 +17402,12 @@ mod tests {
 (allow process-info* (target same-sandbox))
 (allow signal (target same-sandbox))
 (allow sysctl-read)
-(allow mach-lookup)
-(allow mach-register)
+(allow mach-lookup (global-name "com.apple.system.opendirectoryd.libinfo"))
+(allow mach-lookup (global-name "com.apple.system.notification_center"))
+(allow mach-lookup (global-name "com.apple.cfprefsd.agent"))
+(allow mach-lookup (global-name "com.apple.SecurityServer"))
+(allow mach-lookup (global-name "com.apple.PowerManagement.control"))
+(allow mach-lookup (global-name "com.apple.FSEvents"))
 (allow mach-host*)
 (allow ipc-posix-shm*)
 (allow ipc-posix-sem)
@@ -16581,6 +17423,7 @@ mod tests {
 
 (allow network*)
 (allow system-socket)
+(allow mach-lookup (global-name "com.apple.trustd.agent"))
 
 (allow file-read*)
 (deny file-read* (subpath "/home/dev/.ssh"))
@@ -16612,6 +17455,16 @@ mod tests {
 (deny file-write* (subpath "/home/dev/proj/secrets"))
 (deny file-write-unlink file-write-create (literal "/home/dev/proj"))
 (deny file-write-unlink file-write-create (literal "/home/dev/.config"))
+(deny file-read* file-write* (regex #"^/private/tmp/iwj\."))
+(deny network-outbound (remote unix-socket))
+(allow network-outbound (remote unix-socket (subpath "/home/dev/proj")))
+(allow network-outbound (remote unix-socket (path-literal "/private/var/run/mDNSResponder")))
+(deny lsopen)
+(deny appleevent-send)
+(deny job-creation)
+(deny mach-lookup (global-name "com.apple.coreservices.launchservicesd"))
+(deny mach-lookup (global-name "com.apple.coreservices.appleevents"))
+(deny file-ioctl (ioctl-command #x80017472))
 "##;
 
     const GOLDEN_ARGV_IDENTIFIED: &str = "\
@@ -17316,6 +18169,8 @@ mod tests {
         --unshare-ipc\n\
         --seccomp\n\
         13\n\
+        --cap-drop\n\
+        ALL\n\
         --hostname\n\
         ai-sandbox\n\
         --\n\
@@ -17423,6 +18278,8 @@ mod tests {
         --unshare-ipc\n\
         --seccomp\n\
         13\n\
+        --cap-drop\n\
+        ALL\n\
         --hostname\n\
         ai-sandbox\n\
         --new-session\n\
@@ -17978,6 +18835,32 @@ mod tests {
         assert!(!macos
             .iter()
             .any(|place| place.starts_with(home.join(".ssh"))));
+    }
+
+    /// macOS: the login keychain holds what the person's command-line tools
+    /// keep (git's and docker's credential helpers, the GitHub CLI's token,
+    /// anything stored with `security`), and a program in the jail read a
+    /// made-up item back through `com.apple.SecurityServer` (measured on
+    /// macOS 26.6). Every macOS jail hides its folder like any credential,
+    /// but the jail of an agent whose own login is there (Claude Code's);
+    /// a Linux jail has no such folder to hide.
+    ///
+    /// FAILS ON REVERT: leave `Library/Keychains` out of the macOS places,
+    /// or hide it from Claude Code's jail too.
+    #[test]
+    fn a_macos_jail_hides_the_login_keychain_but_from_the_agent_signed_in_there() {
+        let home = Path::new("/Users/dev");
+        let keychain = home.join(MACOS_LOGIN_KEYCHAIN);
+        for agent in [OPENCLAW_AGENT, "codex", "gemini", ""] {
+            assert!(
+                credential_places(home, agent, true).contains(&keychain),
+                "{agent}"
+            );
+            assert!(!credential_places(home, agent, false).contains(&keychain));
+        }
+        assert!(keychain_is_own_login("claude-code"));
+        assert!(!credential_places(home, "claude-code", true).contains(&keychain));
+        assert!(!credential_places(home, "claude-code", false).contains(&keychain));
     }
 
     /// The port of an endpoint: the one its URL names, else its scheme's.

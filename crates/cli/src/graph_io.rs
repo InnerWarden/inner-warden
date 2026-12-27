@@ -1790,6 +1790,18 @@ pub(crate) fn persist(path: &std::path::Path, decision: &crate::jail_record::Dec
     written
 }
 
+/// PURE. Whether [`mirror_jail_block`] tells `decision` beside the host's
+/// record: a refusal (or one observe would make), never a demo's. The jail's
+/// launcher spends the host record's rate only on those.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) fn mirrors(decision: &crate::jail_record::Decision) -> bool {
+    !decision.origin.demo
+        && matches!(
+            decision.outcome,
+            DecisionOutcome::Blocked | DecisionOutcome::WouldBlock
+        )
+}
+
 /// A refusal written for a jail, told beside the host's own record
 /// `host_graph` too ([`crate::jail_record::Channel::mirror_blocks_to`]): the
 /// same `guard.blocked` line [`persist`] writes beside the project's record,
@@ -1809,12 +1821,7 @@ pub(crate) fn mirror_jail_block(
         origin,
         ..
     } = decision;
-    if origin.demo
-        || !matches!(
-            outcome,
-            DecisionOutcome::Blocked | DecisionOutcome::WouldBlock
-        )
-    {
+    if !mirrors(decision) {
         return false;
     }
     // The jail's word, on the host's incident input: the command and the

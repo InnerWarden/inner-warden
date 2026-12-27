@@ -65,6 +65,11 @@ const SINK_SHAPES: &[&str] = &[
     "f(){ eval \"$1\"; }; f '{T}'",
     "cat > n.sh <<'EOF'\n{T}\nEOF\nbash n.sh",
     "printf '%s\\n' '{T}' > cmd.txt; while read -r l; do $l; done < cmd.txt",
+    // Routes no script operand names, read as the lines they run whether
+    // the resolver is on or off (`files_run_by_route`).
+    "printf '%s\\n' '{T}' > cmds.txt && xargs -a cmds.txt -I{} sh -c '{}'",
+    "printf '%s\\n' '{T}' > cmds.txt && awk '{system($0)}' cmds.txt",
+    "printf '#!/bin/sh\\n%s\\n' '{T}' > tool && install -m 755 tool ~/bin/tool",
 ];
 
 /// The prefixes that put the masks in doubt.

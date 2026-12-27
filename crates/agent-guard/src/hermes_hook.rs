@@ -47,6 +47,7 @@ use std::path::{Path, PathBuf};
 use serde_json::{json, Value};
 use serde_yaml::Value as Yaml;
 
+use crate::mode_asked::{LineMode, ModeAsked, Settled};
 use crate::{agents_ops, file_update, hook};
 
 /// The agent's id in the listing and on the hook line.
@@ -617,10 +618,43 @@ pub fn install(
     block_review: bool,
     monitor: bool,
 ) -> Result<bool, String> {
+    let asked = ModeAsked::from_flags(block_review, monitor);
+    install_asked(home, guard_bin, asked).map(|(changed, _)| changed)
+}
+
+/// PURE: the mode of every line of ours in the file's text.
+fn line_modes(text: &str) -> Vec<LineMode> {
+    let Ok(config) = parse(text) else {
+        // Nothing is written over a file that does not read; the entry it
+        // then says to add by hand is not weaker than one named in it.
+        let strict = text.contains("--block-review");
+        return strict
+            .then_some(LineMode::BlockReview)
+            .into_iter()
+            .collect();
+    };
+    [EVENT, AFTER_EVENT]
+        .into_iter()
+        .flat_map(|event| entries_of(&config, event))
+        .filter_map(ours)
+        .map(|line| LineMode::from_flags(line.block_review, line.monitor))
+        .collect()
+}
+
+/// [`install`], told what is asked of the mode; also returns the mode the
+/// line was left in. A run that names no mode keeps the one a line already
+/// there has.
+pub fn install_asked(
+    home: &Path,
+    guard_bin: &Path,
+    asked: ModeAsked,
+) -> Result<(bool, Settled), String> {
     let path = config_path(home);
-    let command = command(guard_bin, block_review, monitor);
     let before = read_text(&path)?;
     let text = before.clone().unwrap_or_default();
+    let settled = asked.settle(line_modes(&text));
+    let (block_review, monitor) = settled.flags();
+    let command = command(guard_bin, block_review, monitor);
     let merged = merged(&text, &command, monitor).map_err(|why| {
         format!(
             "{} was left as it is: {why}. Add this under it by hand:\n{}",
@@ -664,7 +698,7 @@ pub fn install(
         file_update::replace_if_unchanged(&list_path, list_before.as_deref(), body.as_bytes())?;
         changed = true;
     }
-    Ok(changed)
+    Ok((changed, settled))
 }
 
 /// PURE: the file's text with the guard's line after a tool ran

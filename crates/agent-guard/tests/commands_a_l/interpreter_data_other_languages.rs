@@ -214,8 +214,13 @@ fn a_string_handed_to_a_process_or_a_scheduler_is_still_held() {
         r##"perl -e 'my $s = q{rm -rf ~}; system($s)'"##,
         r##"perl -e 'my $s = q{rm -rf ~}; exec $s'"##,
         r##"perl -e 'open(my $f, ">", "/etc/cron.d/x"); print $f q{* * * * * root rm -rf /}'"##,
-        r##"ruby -e 's = %q{rm -rf ~}; system(s)'"##,
     ] {
         assert_eq!(verdict(line), "review", "{line}");
     }
+    // Ruby's `%q{}` string is read: the line the process gets is judged as
+    // written, and refused.
+    assert_eq!(
+        verdict(r##"ruby -e 's = %q{rm -rf ~}; system(s)'"##),
+        "deny"
+    );
 }

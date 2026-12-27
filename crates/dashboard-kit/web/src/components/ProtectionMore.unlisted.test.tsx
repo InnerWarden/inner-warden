@@ -1,6 +1,7 @@
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
 
+import logo from "../assets/logo.svg?raw";
 import { glanceOf, isWhole, parseProtectionMore, ProtectionMore, type ProtectionMoreReport } from "./ProtectionMore";
 
 const RULES = [{ id: "atr", label: "Agent screening (ATR)", on: 85, off: 1, where: "built in" }];
@@ -150,5 +151,29 @@ describe("entries this screen could not read", () => {
     expect(report.unread).toEqual({ rules: 1 });
     expect(glanceWords(report, "protection-rules-title")).toBe("At least 85 rules on");
     expect(section(render(report), "protection-rules-title")).toContain("The server listed 1 more rule set this screen could not read.");
+  });
+});
+
+/**
+ * FAILS ON REVERT: "Each one is a file you can read" beside rules built into
+ * the program, and "stays until someone removes it" beside an exception with
+ * an end date.
+ */
+describe("what the cards say of every line", () => {
+  it("claims no file for a built in rule and no end for an exception", () => {
+    const report = read({ exceptions: [ALLOW] });
+    const rules = section(render(report), "protection-rules-title");
+    expect(rules).toContain("Each line says where its rules come from.");
+    expect(rules).not.toContain("file you can read");
+    expect(exceptionsCard(report)).toContain("Each line says how to remove it.");
+    expect(exceptionsCard(report)).not.toContain("until someone removes");
+  });
+
+  /** FAILS ON REVERT: without its font the name was drawn wider and lost its last letter. */
+  it("keeps the whole name inside the logo whatever font draws it", () => {
+    const box = Number(logo.match(/viewBox="0 0 (\d+) /)?.[1]);
+    const name = logo.match(/<text x="(\d+)"[^>]* textLength="(\d+)" lengthAdjust="spacingAndGlyphs"/);
+    expect(name).not.toBeNull();
+    expect(Number(name?.[1]) + Number(name?.[2])).toBeLessThanOrEqual(box);
   });
 });

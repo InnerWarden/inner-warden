@@ -258,14 +258,14 @@ fn a_switch_from_an_agents_shell_keeps_block_review() {
 }
 
 /// The person, from their own terminal, still takes `--block-review` off
-/// with a plain connect, and a home with no such line is not raised by an
+/// with `--guard` (a plain connect keeps it), and a home with no such line is not raised by an
 /// agent's `enforce`.
 #[test]
 fn the_person_still_lowers_it_and_nothing_is_raised_unasked() {
     let home = home_with("innerwarden hook --block-review --agent claude-code");
     let out = run(
         home.path(),
-        &["agents", "connect", "claude-code"],
+        &["agents", "connect", "claude-code", "--guard", "--operator"],
         None,
         None,
     );

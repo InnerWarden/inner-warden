@@ -56,7 +56,7 @@ describe("the mode box (spec 6.2, section 1)", () => {
     // Claude Code has a switch of its own: it is offered, and the way back for
     // every agent carries every agent's restart words.
     const steps = box.action?.steps ?? [];
-    expect(steps.map(({ step }) => step.command)).toEqual(["innerwarden agents connect claude-code", "innerwarden dry-run"]);
+    expect(steps.map(({ step }) => step.command)).toEqual(["innerwarden agents connect claude-code --enforce", "innerwarden dry-run"]);
     expect(steps[0].restarts.map((restart) => restart.agent)).toEqual(["Claude Code"]);
     expect(steps[1].restarts).toHaveLength(4);
   });

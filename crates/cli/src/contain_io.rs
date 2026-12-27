@@ -9,6 +9,7 @@ use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 
+use innerwarden_agent_guard::mode_asked::{LineMode, ModeAsked};
 use innerwarden_agent_guard::{file_update, hook};
 
 use crate::contain::{
@@ -150,13 +151,12 @@ pub fn cmd(rest: &[String]) -> ExitCode {
             mode_given,
             args.mode.clone(),
             |block_review, monitor| {
-                hook::install_hook(
+                hook::install_hook_asked(
                     &home,
                     &args.agent,
                     settings_named,
                     &hook_cli,
-                    block_review,
-                    monitor,
+                    ModeAsked::Exactly(LineMode::from_flags(block_review, monitor)),
                 )
             },
             arm_wait,
@@ -307,13 +307,12 @@ pub fn cmd(rest: &[String]) -> ExitCode {
             mode_given,
             input.args.mode.clone(),
             |block_review, monitor| {
-                hook::install_hook(
+                hook::install_hook_asked(
                     &input.home,
                     &input.args.agent,
                     settings_named,
                     &hook_cli,
-                    block_review,
-                    monitor,
+                    ModeAsked::Exactly(LineMode::from_flags(block_review, monitor)),
                 )
             },
             arm_wait,
@@ -1591,12 +1590,43 @@ fn resolve_inputs(
 }
 
 /// [`resolve_inputs`], with the worktree (and the line said of it) given.
+/// Each socket `--allow-socket` names, with where it leads now
+/// ([`crate::contain::AllowedSocket::real`]). The launch is refused where
+/// no unix socket is there: a jail never lets in a file or a folder by it.
+#[cfg(unix)]
+fn resolve_allowed_sockets(
+    mut args: ContainArgs,
+) -> Result<ContainArgs, crate::contain::ContainError> {
+    use std::os::unix::fs::FileTypeExt;
+    for socket in &mut args.allow_sockets {
+        let real = std::fs::canonicalize(&socket.named)
+            .ok()
+            .filter(|real| std::fs::metadata(real).is_ok_and(|m| m.file_type().is_socket()));
+        match real {
+            Some(real) => socket.real = real,
+            None => {
+                return Err(crate::contain::ContainError::Unsupported(format!(
+                    "--allow-socket {}: no unix socket is there",
+                    crate::contain::printable(&socket.named)
+                )))
+            }
+        }
+    }
+    Ok(args)
+}
+
+#[cfg(not(unix))]
+fn resolve_allowed_sockets(args: ContainArgs) -> Result<ContainArgs, crate::contain::ContainError> {
+    Ok(args)
+}
+
 fn resolve_planned(
     args: ContainArgs,
     home: PathBuf,
     iw_binary: PathBuf,
     found: (Option<Worktree>, Option<String>),
 ) -> Result<JailInputs, crate::contain::ContainError> {
+    let args = resolve_allowed_sockets(args)?;
     // Canonicalize TMPDIR too (macOS $TMPDIR is under the /var symlink) so the
     // writable-set rule matches the resolved path.
     let tmpdir = launcher_tmpdir();
@@ -2026,6 +2056,7 @@ fn resolve_planned(
         jail_writes: facts.writable.clone(),
         bind_fds: Vec::new(),
         record_channel: None,
+        own_tmp: None,
         project_claude,
     })
 }
@@ -3444,7 +3475,7 @@ fn run_linux(input: &JailInputs, marks: bool) -> ExitCode {
         .flatten();
     let dry_filter = dry_bwrap.as_ref().map(|bwrap| {
         dry_run_filter(restriction_advice(bwrap, false), || {
-            filter_plan_for_channel(bwrap, input.args.identity)
+            filter_plan_for_channel(bwrap)
         })
     });
     let dry_rules = dry_filter.as_ref().and_then(DryRunFilter::filter);
@@ -4177,6 +4208,25 @@ fn make_autostart_entries(input: &JailInputs) -> Result<bool, crate::contain::Co
 /// to: bwrap, once it runs; 0 before.
 static JAIL_CHILD: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
 
+/// An end signal a handler was to pass on before the jail's pid was known
+/// ([`JAIL_CHILD`] still 0): [`jail_started`] passes it on then, so a kill
+/// that came while the jail was starting is never lost.
+#[cfg(unix)]
+static JAIL_END_PENDING: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+
+/// Pass `signal` on to the jail, or keep it for [`jail_started`] while the
+/// jail has no pid yet. Async-signal-safe: atomics and kill.
+#[cfg(unix)]
+fn pass_on_to_jail(signal: libc::c_int) {
+    let child = JAIL_CHILD.load(std::sync::atomic::Ordering::SeqCst);
+    if child > 0 {
+        // SAFETY: kill is async-signal-safe.
+        unsafe { libc::kill(child, signal) };
+    } else {
+        JAIL_END_PENDING.store(signal, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
 #[cfg(target_os = "linux")]
 extern "C" fn pass_end_signal(
     signal: libc::c_int,
@@ -4193,11 +4243,7 @@ extern "C" fn pass_end_signal(
     let from_terminal =
         signal == libc::SIGINT && !info.is_null() && unsafe { (*info).si_code } == libc::SI_KERNEL;
     if !from_terminal {
-        let child = JAIL_CHILD.load(std::sync::atomic::Ordering::SeqCst);
-        if child > 0 {
-            // SAFETY: kill is async-signal-safe.
-            unsafe { libc::kill(child, signal) };
-        }
+        pass_on_to_jail(signal);
     }
 }
 
@@ -4224,11 +4270,20 @@ fn hold_end_signals() {
     }
 }
 
-/// The jail's bwrap, started: the signals [`hold_end_signals`] holds are
-/// passed on to it from now.
+/// The jail's bwrap (or sandbox-exec), started: the signals
+/// [`hold_end_signals`] holds are passed on to it from now, and one that
+/// came while it was starting ([`JAIL_END_PENDING`]) is passed on now.
 fn jail_started(child: &std::process::Child) {
     if let Ok(pid) = i32::try_from(child.id()) {
         JAIL_CHILD.store(pid, std::sync::atomic::Ordering::SeqCst);
+        #[cfg(unix)]
+        {
+            let pending = JAIL_END_PENDING.swap(0, std::sync::atomic::Ordering::SeqCst);
+            if pending > 0 {
+                // SAFETY: a plain kill of the child just started.
+                unsafe { libc::kill(pid, pending) };
+            }
+        }
     }
 }
 
@@ -4457,7 +4512,7 @@ fn run_unrecorded(bwrap: &Path, input: &JailInputs, marks: bool) -> ExitCode {
     #[cfg(target_os = "linux")]
     let posture = posture_pipe(&input.home);
     #[cfg(target_os = "linux")]
-    let (filter, userns_closed) = unrecorded_filter(bwrap, input.args.identity);
+    let (filter, userns_closed) = unrecorded_filter(bwrap);
     #[cfg(target_os = "linux")]
     let closed = JailInputs {
         close_userns: userns_closed,
@@ -4515,8 +4570,8 @@ fn run_unrecorded(bwrap: &Path, input: &JailInputs, marks: bool) -> ExitCode {
 /// one where the host takes only that. What it lost is said once; `None`
 /// where the host took neither or the pipe could not be made.
 #[cfg(target_os = "linux")]
-fn unrecorded_filter(bwrap: &Path, identity: bool) -> (Option<std::io::PipeReader>, bool) {
-    let plan = filter_plan_for_channel(bwrap, identity);
+fn unrecorded_filter(bwrap: &Path) -> (Option<std::io::PipeReader>, bool) {
+    let plan = filter_plan_for_channel(bwrap);
     for line in &plan.said {
         eprintln!("{line}");
     }
@@ -4589,7 +4644,17 @@ fn filter_pipe(rules: innerwarden_agent_guard::seccomp::Rules) -> Option<std::io
 /// root-only, and a profile file on disk says nothing of what is loaded (the
 /// distribution's own, Ubuntu 26.04, is loaded and named otherwise). A dry
 /// run, which runs nothing, goes by the files on disk.
+///
+/// Root without `CAP_SYS_ADMIN` is said first, from this process's own
+/// status and with no probe: bwrap run by uid 0 asks for no user namespace,
+/// so what it would answer about one is not the reason.
 fn restriction_advice(bwrap: &Path, probe: bool) -> Option<Vec<String>> {
+    if let Some(lines) = crate::contain::root_without_sys_admin_advice(
+        own_uid(),
+        std::fs::read_to_string("/proc/self/status").ok().as_deref(),
+    ) {
+        return Some(lines);
+    }
     let sysctl =
         std::fs::read_to_string("/proc/sys/kernel/apparmor_restrict_unprivileged_userns").ok();
     let grant = crate::contain::UsernsGrant {
@@ -5842,8 +5907,8 @@ fn helper_env(command: &mut Command) {
 }
 
 /// Start the throwaway jail under this build's filter with `rules`, shaped
-/// as the launch's jail (`identity`: its capabilities dropped): `Ran` only
-/// when it ran and exited 0 within five seconds. Its `true` runs under the
+/// as every jail (its capabilities dropped): `Ran` only when it ran and
+/// exited 0 within five seconds. Its `true` runs under the
 /// filter, so a filter this kernel cannot load, or one whose architecture is
 /// not the kernel's (a binary under emulation), fails here and never in the
 /// jail. A filter whose pipe cannot be made, or a bwrap the launcher has not
@@ -5854,7 +5919,6 @@ fn helper_env(command: &mut Command) {
 fn filter_probe(
     bwrap: &Path,
     rules: innerwarden_agent_guard::seccomp::Rules,
-    identity: bool,
 ) -> crate::contain::launch::ProbeAnswer {
     use crate::contain::launch::ProbeAnswer;
     use std::os::fd::AsRawFd;
@@ -5868,7 +5932,6 @@ fn filter_probe(
     command
         .args(crate::contain::launch::filter_probe_argv(
             filter.as_raw_fd(),
-            identity,
         ))
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -5959,24 +6022,15 @@ fn filter_host_here(osrelease: &Path) -> crate::contain::launch::FilterHost {
 #[cfg(target_os = "linux")]
 fn filter_plan_here(bwrap: &Path, identity: bool) -> crate::contain::launch::FilterPlan {
     let host = filter_host_here(Path::new(OSRELEASE));
-    crate::contain::launch::filter_plan(identity, host, |rules| {
-        filter_probe(bwrap, rules, identity)
-    })
+    crate::contain::launch::filter_plan(identity, host, |rules| filter_probe(bwrap, rules))
 }
 
 /// [`filter_plan_here`] asking for the identified filter in every jail,
-/// a plain one included (probed under the plain jail's own options): a
-/// jail that holds the launcher's record channel keeps its user namespaces
-/// closed.
-#[cfg(target_os = "linux")]
-fn filter_plan_for_channel(bwrap: &Path, identity: bool) -> crate::contain::launch::FilterPlan {
-    let host = filter_host_here(Path::new(OSRELEASE));
-    crate::contain::launch::filter_plan(true, host, |rules| filter_probe(bwrap, rules, identity))
-}
-
-#[cfg(not(target_os = "linux"))]
-fn filter_plan_for_channel(bwrap: &Path, identity: bool) -> crate::contain::launch::FilterPlan {
-    filter_plan_here(bwrap, identity)
+/// a plain one included (probed under the options every jail has, its
+/// capabilities dropped): a jail that holds the launcher's record channel
+/// keeps its user namespaces closed.
+fn filter_plan_for_channel(bwrap: &Path) -> crate::contain::launch::FilterPlan {
+    filter_plan_here(bwrap, true)
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -6193,6 +6247,12 @@ fn run_macos(input: &JailInputs) -> ExitCode {
                 crate::contain::printable(&folder)
             );
         }
+        println!(
+            "# would make {}/{}<random> (empty, 0700), the jail's own TMPDIR, TMP and TEMP, \
+             and remove it when the jail ends",
+            crate::contain::MACOS_OWN_TMP_BASE,
+            crate::contain::MACOS_OWN_TMP_PREFIX
+        );
         println!("# --- argv ---");
         println!(
             "/usr/bin/sandbox-exec -p <profile> -- {}",
@@ -6219,12 +6279,157 @@ fn run_macos(input: &JailInputs) -> ExitCode {
     }
     made_before_the_sandbox(input);
     announce(input);
+    // The jail's own temporary folder, made last before the jail starts and
+    // removed once it ends ([`JailInputs::own_tmp`]); the profile is
+    // planned again to name it. One that cannot be made is said, and the
+    // jail runs with the account's, without its sockets, as before.
+    let with_own;
+    let input = match own_tmp_made() {
+        Ok(dir) => {
+            with_own = JailInputs {
+                own_tmp: Some(dir),
+                ..input.clone()
+            };
+            &with_own
+        }
+        Err(why) => {
+            eprintln!(
+                "innerwarden contain: the jail gets no temporary folder of its own ({why}); \
+                 its programs use yours, and reach no socket in it"
+            );
+            input
+        }
+    };
+    let plan = match build_macos_profile(input) {
+        Ok(p) => p,
+        Err(e) => {
+            own_tmp_removed(input);
+            eprintln!("innerwarden contain: {e}");
+            return ExitCode::from(2);
+        }
+    };
     // argv = [sandbox-exec, -p, <profile>, --, child...]; run argv[1..] under the
     // resolved binary.
     let mut command = Command::new(sb);
     command.args(&plan.argv[1..]).envs(plan.env.iter().cloned());
     without_credentials(&mut command, input);
-    exit_from(command.status())
+    // A signal that would end the launcher first (a kill, a hangup) is
+    // passed on to the jail instead, so the launcher outlives it and
+    // removes the folder ([`hold_end_signals_for_macos`]).
+    hold_end_signals_for_macos();
+    let status = command.spawn().and_then(|mut child| {
+        jail_started(&child);
+        child.wait()
+    });
+    own_tmp_removed(input);
+    exit_from(status)
+}
+
+/// macOS: the jail's own temporary folder, made now in
+/// [`crate::contain::MACOS_OWN_TMP_BASE`]: [`crate::contain::MACOS_OWN_TMP_PREFIX`]
+/// and a random name, new, 0700 ([`own_tmp_made_in`]). Only where that
+/// folder is root's, sticky and not a link: elsewhere another account
+/// could have put something of its own there first.
+#[cfg(unix)]
+fn own_tmp_made() -> Result<PathBuf, String> {
+    use std::os::unix::fs::MetadataExt;
+    let base = Path::new(crate::contain::MACOS_OWN_TMP_BASE);
+    let meta = std::fs::symlink_metadata(base)
+        .map_err(|e| format!("{}: {e}", crate::contain::printable(base)))?;
+    if !meta.is_dir() || meta.uid() != 0 || meta.mode() & 0o1000 == 0 {
+        return Err(format!(
+            "{} is not root's shared folder",
+            crate::contain::printable(base)
+        ));
+    }
+    own_tmp_made_in(base).map_err(|e| e.to_string())
+}
+
+#[cfg(not(unix))]
+fn own_tmp_made() -> Result<PathBuf, String> {
+    Err("no such folder on this system".into())
+}
+
+/// A new folder in `base` named [`crate::contain::MACOS_OWN_TMP_PREFIX`] and
+/// eight random characters, by mkdtemp: made new or not at all (never one
+/// already there, never through a link at the name), 0700.
+#[cfg(unix)]
+fn own_tmp_made_in(base: &Path) -> std::io::Result<PathBuf> {
+    use std::os::unix::ffi::{OsStrExt, OsStringExt};
+    let template = base.join(format!("{}XXXXXXXX", crate::contain::MACOS_OWN_TMP_PREFIX));
+    let mut bytes = std::ffi::CString::new(template.as_os_str().as_bytes())
+        .map_err(|_| std::io::Error::from(std::io::ErrorKind::InvalidInput))?
+        .into_bytes_with_nul();
+    // SAFETY: `bytes` is a writable, nul-terminated template mkdtemp fills
+    // in place.
+    let made = unsafe { libc::mkdtemp(bytes.as_mut_ptr().cast()) };
+    if made.is_null() {
+        return Err(std::io::Error::last_os_error());
+    }
+    bytes.pop();
+    Ok(PathBuf::from(std::ffi::OsString::from_vec(bytes)))
+}
+
+/// The jail's own temporary folder, removed after the jail ended, and what
+/// its programs left in it; never through a link (`remove_dir_all` removes
+/// a link, not what it leads to). One that cannot be removed (a program
+/// there took the owner's rights from a folder in it) is said.
+fn own_tmp_removed(input: &JailInputs) {
+    let Some(dir) = &input.own_tmp else {
+        return;
+    };
+    if let Err(e) = remove_own_tmp(dir) {
+        eprintln!(
+            "innerwarden contain: the jail's temporary folder {} was not removed ({e}); \
+             the Mac empties it when it starts again",
+            crate::contain::printable(dir)
+        );
+    }
+}
+
+/// [`own_tmp_removed`]'s removal: the folder and all in it, a link in it
+/// removed as a link; one already gone is no error.
+fn remove_own_tmp(dir: &Path) -> std::io::Result<()> {
+    match std::fs::remove_dir_all(dir) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        done => done,
+    }
+}
+
+/// macOS: from the moment the jail is about to start, SIGINT, SIGTERM and
+/// SIGHUP no longer end the launcher before the jail. SIGTERM and SIGHUP a
+/// program sent the launcher are passed on to the jail
+/// ([`pass_on_but_interrupt`]); a Ctrl-C reaches the jail's process group
+/// on its own and is not sent twice. A handler, never "ignore": the jail's
+/// programs get each signal as usual.
+#[cfg(unix)]
+fn hold_end_signals_for_macos() {
+    for signal in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
+        // SAFETY: a zeroed sigaction is a valid value to fill in; the
+        // handler only reads an atomic and calls kill.
+        unsafe {
+            let mut action: libc::sigaction = std::mem::zeroed();
+            action.sa_sigaction = pass_on_but_interrupt as extern "C" fn(libc::c_int) as usize;
+            action.sa_flags = libc::SA_RESTART;
+            libc::sigemptyset(&mut action.sa_mask);
+            libc::sigaction(signal, &action, std::ptr::null_mut());
+        }
+    }
+}
+
+#[cfg(not(unix))]
+fn hold_end_signals_for_macos() {}
+
+/// [`hold_end_signals_for_macos`]'s handler: every signal but SIGINT passed
+/// on to the jail. Unlike Linux ([`pass_end_signal`]), a SIGINT a program
+/// sent cannot be told from a Ctrl-C there: macOS hands both with
+/// `si_code` 0 (measured on 26.6, `kill -INT` and a Ctrl-C through a pty),
+/// so none is passed on, and a program ends the jail with SIGTERM.
+#[cfg(unix)]
+extern "C" fn pass_on_but_interrupt(signal: libc::c_int) {
+    if signal != libc::SIGINT {
+        pass_on_to_jail(signal);
+    }
 }
 
 fn announce(input: &JailInputs) {
@@ -6371,6 +6576,98 @@ fn arm_wait(tried: u32) {
 
 #[cfg(test)]
 mod tests {
+    /// The jail's own temporary folder is made new each time, named
+    /// `iwj.` and eight random characters, 0700, and never where a folder
+    /// is not; removed with what a program left in it, a link in it as a
+    /// link (what it leads to stays), and a second removal is no error.
+    ///
+    /// FAILS ON REVERT: make it with `create_dir_all` of a fixed name (two
+    /// jails share it, mode from the umask), or remove it following links.
+    #[cfg(unix)]
+    #[test]
+    fn a_jails_own_temporary_folder_is_new_private_and_removed_without_following_links() {
+        use std::os::unix::fs::PermissionsExt;
+        let base = tempfile::TempDir::new().unwrap();
+        let one = super::own_tmp_made_in(base.path()).unwrap();
+        let two = super::own_tmp_made_in(base.path()).unwrap();
+        assert_ne!(one, two);
+        for dir in [&one, &two] {
+            assert_eq!(dir.parent(), Some(base.path()));
+            let name = dir.file_name().unwrap().to_string_lossy().to_string();
+            assert!(
+                name.starts_with(crate::contain::MACOS_OWN_TMP_PREFIX)
+                    && name.len() == crate::contain::MACOS_OWN_TMP_PREFIX.len() + 8,
+                "{name}"
+            );
+            let meta = std::fs::symlink_metadata(dir).unwrap();
+            assert!(meta.is_dir());
+            assert_eq!(meta.permissions().mode() & 0o777, 0o700);
+        }
+        assert!(super::own_tmp_made_in(&base.path().join("not-there")).is_err());
+        let outside = tempfile::TempDir::new().unwrap();
+        std::fs::write(outside.path().join("keep"), "KEEP").unwrap();
+        std::fs::create_dir_all(one.join("pymp-x/deep")).unwrap();
+        std::fs::write(one.join("pymp-x/deep/f"), "x").unwrap();
+        std::os::unix::fs::symlink(outside.path(), one.join("link")).unwrap();
+        super::remove_own_tmp(&one).unwrap();
+        assert!(!one.exists());
+        assert_eq!(
+            std::fs::read_to_string(outside.path().join("keep")).unwrap(),
+            "KEEP"
+        );
+        super::remove_own_tmp(&one).unwrap();
+        assert!(two.exists());
+    }
+
+    /// A kill passed on while the jail was starting (its pid not known
+    /// yet) was lost, and the jail ran on. It is kept and passed on as soon
+    /// as the jail has a pid; a SIGINT is never kept (a Ctrl-C reaches the
+    /// jail's group on its own).
+    ///
+    /// FAILS ON REVERT: drop [`super::JAIL_END_PENDING`] from
+    /// [`super::pass_on_to_jail`] or from [`super::jail_started`].
+    #[cfg(unix)]
+    #[test]
+    fn an_end_signal_while_the_jail_starts_reaches_it_once_it_runs() {
+        use std::os::unix::process::ExitStatusExt;
+        use std::sync::atomic::Ordering::SeqCst;
+        super::JAIL_CHILD.store(0, SeqCst);
+        super::pass_on_but_interrupt(libc::SIGINT);
+        assert_eq!(super::JAIL_END_PENDING.load(SeqCst), 0);
+        super::pass_on_but_interrupt(libc::SIGTERM);
+        let mut child = std::process::Command::new("sleep")
+            .arg("5")
+            .spawn()
+            .unwrap();
+        super::jail_started(&child);
+        let status = child.wait().unwrap();
+        super::JAIL_CHILD.store(0, SeqCst);
+        assert_eq!(status.signal(), Some(libc::SIGTERM), "{status:?}");
+        assert_eq!(super::JAIL_END_PENDING.load(SeqCst), 0);
+    }
+
+    /// The jail's temporary folder replaced by a link at its name is
+    /// removed as a link: what it leads to stays (the launcher removes it
+    /// with `remove_dir_all`, which never follows one, at the top or
+    /// below).
+    #[cfg(unix)]
+    #[test]
+    fn a_link_at_the_jails_temporary_folder_is_removed_as_a_link() {
+        let base = tempfile::TempDir::new().unwrap();
+        let outside = tempfile::TempDir::new().unwrap();
+        std::fs::create_dir(outside.path().join("deep")).unwrap();
+        std::fs::write(outside.path().join("deep/keep"), "KEEP").unwrap();
+        let dir = super::own_tmp_made_in(base.path()).unwrap();
+        std::fs::remove_dir(&dir).unwrap();
+        std::os::unix::fs::symlink(outside.path(), &dir).unwrap();
+        super::remove_own_tmp(&dir).unwrap();
+        assert!(std::fs::symlink_metadata(&dir).is_err());
+        assert_eq!(
+            std::fs::read_to_string(outside.path().join("deep/keep")).unwrap(),
+            "KEEP"
+        );
+    }
+
     /// Every program this file starts outside the launch paths runs under
     /// `helper_env` (root's two folders as PATH, no loader variable): Active
     /// Defence reads the same rule off the shipped source before it pins a
@@ -6521,7 +6818,7 @@ mod tests {
         ]
         .into_iter()
         .map(|rules| {
-            let answer = filter_probe(Path::new("/bin/true"), rules, true);
+            let answer = filter_probe(Path::new("/bin/true"), rules);
             format!("{rules:?}={answer:?}")
         })
         .collect()
@@ -10204,13 +10501,12 @@ mod tests {
     /// A Claude Code home under `dir` whose settings wire InnerWarden's hook
     /// in the mode given by the flags, written by the real installer.
     fn hook_home(dir: &std::path::Path, block_review: bool, monitor: bool) -> std::path::PathBuf {
-        super::hook::install_hook(
+        super::hook::install_hook_asked(
             dir,
             "claude-code",
             None,
             std::path::Path::new("/usr/local/bin/innerwarden"),
-            block_review,
-            monitor,
+            super::ModeAsked::Exactly(super::LineMode::from_flags(block_review, monitor)),
         )
         .expect("the installer writes a scratch home");
         dir.join(".claude").join("settings.json")
@@ -10278,13 +10574,12 @@ mod tests {
                     hook_home(dir.path(), false, false);
                     return Err(lost.clone());
                 }
-                super::hook::install_hook(
+                super::hook::install_hook_asked(
                     dir.path(),
                     "claude-code",
                     None,
                     std::path::Path::new("/usr/local/bin/innerwarden"),
-                    block_review,
-                    monitor,
+                    super::ModeAsked::Exactly(super::LineMode::from_flags(block_review, monitor)),
                 )
                 .map(|_| ())
             },
@@ -10336,7 +10631,7 @@ mod tests {
         let text = include_str!("contain_io.rs");
         let shipped = &text[..text.find("#[cfg(test)]\nmod tests {").unwrap_or(text.len())];
         let calls: Vec<usize> = shipped
-            .match_indices("hook::install_hook(")
+            .match_indices("hook::install_hook_asked(")
             .map(|(at, _)| at)
             .collect();
         assert_eq!(calls.len(), 2, "the places that arm the hook changed");

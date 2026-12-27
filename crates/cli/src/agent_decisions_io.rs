@@ -545,6 +545,7 @@ pub(crate) fn local_records(dir: &Path, uid: u32) -> Vec<InstanceFacts> {
             record,
             user: None,
             project_dir,
+            record_in_project: false,
         });
     }
     out.sort_by(|a, b| a.record.instance_id.cmp(&b.record.instance_id));
@@ -679,7 +680,7 @@ pub fn add_project_activity(facts: &mut DashboardFacts) {
         PathBuf,
         Option<std::collections::BTreeMap<String, innerwarden_graph::InstanceActivity>>,
     > = std::collections::BTreeMap::new();
-    for record in &facts.records {
+    for record in &mut facts.records {
         let id = &record.record.instance_id;
         let Some(dir) = &record.project_dir else {
             continue;
@@ -692,7 +693,8 @@ pub fn add_project_activity(facts: &mut DashboardFacts) {
             .or_insert_with(|| project_graph_activity(dir, uid))
             .as_mut()
             .and_then(|by_id| by_id.remove(id));
-        crate::dashboard_identity::merge_project_activity(&mut facts.activity, id, found);
+        record.record_in_project =
+            crate::dashboard_identity::merge_project_activity(&mut facts.activity, id, found);
     }
 }
 

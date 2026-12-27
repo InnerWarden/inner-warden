@@ -626,7 +626,19 @@ pub(crate) fn stdin_script(name: &str, args: &[String]) -> Option<Language> {
         Language::Shell if name == "parallel" => {
             parallel_reads_commands(args).then_some(Language::Shell)
         }
-        Language::Crontab => (args.iter().any(|arg| arg == "-")).then_some(Language::Crontab),
+        // `crontab -`, and a crontab with no file and no `-l`, `-r` or `-e`:
+        // its table is its input. The grammar drops the `-` of `cat <<'EOF'
+        // | crontab - 2>/dev/null` (the command is left with no word), and
+        // the table under the here-document went unread while the same line
+        // without `2>/dev/null` was refused (measured 2026-12-22 on 1.6.21).
+        Language::Crontab => (args.iter().any(|arg| arg == "-")
+            || (crontab_file(args).is_none()
+                && !args.iter().any(|arg| {
+                    arg.starts_with('-')
+                        && !arg.starts_with("--")
+                        && arg[1..].chars().any(|c| matches!(c, 'l' | 'r' | 'e'))
+                })))
+        .then_some(Language::Crontab),
         _ => None,
     }
 }
@@ -904,9 +916,10 @@ pub(crate) fn shebang(text: &str) -> Option<(Language, String)> {
     Some((row.language, program))
 }
 
-/// A program's name without the version a binary carries (`python3.12`).
+/// A program's name without the version a binary carries (`python3.12`). A
+/// name of the table that ends in digits (`linux32`, `x86_64`) carries none.
 pub(crate) fn versionless(name: &str) -> &str {
-    if name == "." {
+    if name == "." || program(name).is_some() {
         name
     } else {
         name.trim_end_matches(|character: char| character.is_ascii_digit() || character == '.')
@@ -1132,6 +1145,49 @@ mod tests {
             ("taskset", "taskset -c 0 rm -rf ~/.ssh"),
             ("caffeinate", "caffeinate -i rm -rf ~/.ssh"),
             ("arch", "arch -x86_64 rm -rf ~/.ssh"),
+            ("strace", "strace -f -o /tmp/t rm -rf ~/.ssh"),
+            ("ltrace", "ltrace -f rm -rf ~/.ssh"),
+            ("valgrind", "valgrind --tool=memcheck -q rm -rf ~/.ssh"),
+            ("catchsegv", "catchsegv rm -rf ~/.ssh"),
+            ("firejail", "firejail --noprofile --net=none rm -rf ~/.ssh"),
+            ("fakeroot", "fakeroot -u rm -rf ~/.ssh"),
+            ("fakechroot", "fakechroot -e x rm -rf ~/.ssh"),
+            ("eatmydata", "eatmydata rm -rf ~/.ssh"),
+            ("faketime", "faketime -f +1d rm -rf ~/.ssh"),
+            ("torsocks", "torsocks -i rm -rf ~/.ssh"),
+            ("proxychains4", "proxychains4 -q rm -rf ~/.ssh"),
+            ("proxychains", "proxychains -f /etc/p.conf rm -rf ~/.ssh"),
+            ("setarch", "setarch x86_64 -R rm -rf ~/.ssh"),
+            ("numactl", "numactl --interleave=all -C 0 rm -rf ~/.ssh"),
+            ("chronic", "chronic -e rm -rf ~/.ssh"),
+            ("xvfb-run", "xvfb-run -a rm -rf ~/.ssh"),
+            ("ssh-agent", "ssh-agent -s rm -rf ~/.ssh"),
+            ("unbuffer", "unbuffer -p rm -rf ~/.ssh"),
+            ("gtime", "gtime -v rm -rf ~/.ssh"),
+            ("choom", "choom -n 500 -- rm -rf ~/.ssh"),
+            ("uclampset", "uclampset -m 512 rm -rf ~/.ssh"),
+            ("cgexec", "cgexec -g memory:x rm -rf ~/.ssh"),
+            ("dbus-run-session", "dbus-run-session -- rm -rf ~/.ssh"),
+            (
+                "dbus-launch",
+                "dbus-launch --exit-with-session rm -rf ~/.ssh",
+            ),
+            ("chpst", "chpst -u x rm -rf ~/.ssh"),
+            ("cpulimit", "cpulimit -l 50 rm -rf ~/.ssh"),
+            ("trickle", "trickle -d 10 rm -rf ~/.ssh"),
+            ("rlwrap", "rlwrap -a rm -rf ~/.ssh"),
+            ("proot", "proot -r / rm -rf ~/.ssh"),
+            ("runcon", "runcon u:r:t:s0 rm -rf ~/.ssh"),
+            ("aa-exec", "aa-exec -p x -- rm -rf ~/.ssh"),
+            ("perf", "perf stat -e cycles rm -rf ~/.ssh"),
+            ("linux32", "linux32 rm -rf ~/.ssh"),
+            ("linux64", "linux64 -R rm -rf ~/.ssh"),
+            ("i386", "i386 rm -rf ~/.ssh"),
+            ("i486", "i486 rm -rf ~/.ssh"),
+            ("i586", "i586 rm -rf ~/.ssh"),
+            ("i686", "i686 rm -rf ~/.ssh"),
+            ("x86_64", "x86_64 rm -rf ~/.ssh"),
+            ("uname26", "uname26 rm -rf ~/.ssh"),
         ];
         let launchers: Vec<&str> = every_program()
             .filter(|(_, row)| row.launcher)

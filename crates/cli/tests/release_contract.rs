@@ -181,6 +181,62 @@ fn the_system_packages_install_innerwarden_and_no_iw() {
     }
 }
 
+/// Every channel that hands out the binary hands out the notice of the MIT
+/// rules inside it (`rules/atr`), which that licence asks of every copy.
+///
+/// FAILS ON REVERT: take either file out of the Linux packages, the npm
+/// platform packages or the release assets and this names the channel.
+#[test]
+fn every_channel_ships_the_notice_of_the_rules_it_embeds() {
+    const NPM: &str = include_str!("../../../npm/scripts/build.mjs");
+    const PACKAGES: &str = include_str!("../../../packaging/build-linux-packages.sh");
+    const NOTICE: &str = include_str!("../../../NOTICE");
+    const ATR: &str = include_str!("../../../LICENSES/ATR-MIT.txt");
+    assert!(ATR.contains("Permission is hereby granted, free of charge"));
+    assert!(NOTICE.contains("Agent Threat Rules"));
+    for (channel, text, needed) in [
+        ("nfpm.yaml", NFPM, "dst: /usr/share/doc/innerwarden/NOTICE"),
+        (
+            "nfpm.yaml",
+            NFPM,
+            "dst: /usr/share/doc/innerwarden/ATR-MIT.txt",
+        ),
+        ("the packages script", PACKAGES, "$ROOT/NOTICE|g"),
+        (
+            "the packages script",
+            PACKAGES,
+            "$ROOT/LICENSES/ATR-MIT.txt|g",
+        ),
+        (
+            "npm",
+            NPM,
+            r#"files: ["bin", "LICENSE", "NOTICE", "ATR-MIT.txt"]"#,
+        ),
+        ("npm", NPM, r#"join(pkgDir, "NOTICE")"#),
+        ("npm", NPM, r#"join(pkgDir, "ATR-MIT.txt")"#),
+        (
+            "the release assets",
+            WORKFLOW,
+            "cp source/NOTICE dist/NOTICE",
+        ),
+        (
+            "the release assets",
+            WORKFLOW,
+            "cp source/LICENSES/ATR-MIT.txt dist/ATR-MIT.txt",
+        ),
+        (
+            "the asset check",
+            WORKFLOW,
+            "for name in NOTICE ATR-MIT.txt; do",
+        ),
+    ] {
+        assert!(text.contains(needed), "{channel} does not ship {needed}");
+    }
+    // The job that gathers the assets has no checkout of its own at the root.
+    let source = WORKFLOW.find("path: source").expect("the source checkout");
+    assert!(source < WORKFLOW.find("cp source/NOTICE").unwrap());
+}
+
 /// The installers are signed like the binaries, and after the pinned key is
 /// stamped into them.
 ///

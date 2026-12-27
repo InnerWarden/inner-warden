@@ -859,6 +859,8 @@ export type LocalInstance = {
   /** `false` is "ended"; absent is "not said", never "ended". */
   live?: boolean;
   sessions: InstanceSession[];
+  /** Set when its calls are only in the record its jail keeps in the project: counted nowhere on this page. */
+  projectRecord?: { refused: number; command?: string };
   technical: {
     jailPid?: number;
     jailStartTicks?: number;
@@ -928,6 +930,8 @@ function readInstance(value: unknown): LocalInstance | undefined {
       })
     : [];
   const technical = record(item.technical);
+  const kept = record(item.project_record);
+  const refused = count(kept?.refused);
   return defined({
     instanceId: id,
     trust: effectiveTrust(claimed, reason),
@@ -941,6 +945,7 @@ function readInstance(value: unknown): LocalInstance | undefined {
     lastActivityAt: time(item.last_activity_at),
     live: bool(item.live),
     sessions,
+    projectRecord: refused === undefined ? undefined : defined({ refused, command: plain(kept?.command) }),
     technical: defined({
       jailPid: count(technical?.jail_pid),
       jailStartTicks: count(technical?.jail_start_ticks),

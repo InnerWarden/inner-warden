@@ -82,6 +82,9 @@ const HOOK_FILES: [ShippedFile; 2] = [
             "d58c13d9d2f481f773d81c484474468e9233369efd4d49539cad7166ca6673d9",
             // Community 1.5.2 through 1.6.9.
             "a1954a47b1dbf17124a9262606f170d0869db55803d2312f9571bb6d0d6b2b1b",
+            // Community 1.6.11 through 1.6.20, which ran `IW_GUARD_BIN`
+            // before the pinned path.
+            "2b0cfadd0163db8d2dce1ff0faed201808e2e2df2cd2533ece11c8311d3796b5",
         ],
     },
     ShippedFile {
@@ -91,16 +94,20 @@ const HOOK_FILES: [ShippedFile; 2] = [
             "6e99a2648f690360b5c4bcebcb577b61445e0859f7e883003b76d772d45610dc",
             // Community 1.5.2 through 1.6.9.
             "c3dbfe77aa256befd7937fd4fd56c3a682b328780cb510e707aee160fe16d6ab",
+            // Community 1.6.11 through 1.6.20.
+            "c7902069fb350efa9326510d9caffbe7dd296b20f8523ab796435bbcd6cfd455",
         ],
     },
 ];
 
-/// The reply plugin's files, its entry first. No earlier release shipped it.
+/// The reply plugin's files, its entry first. Community 1.5.2 shipped it
+/// first; the entry's earlier digest is the one 1.5.2 through 1.6.20
+/// shipped, which ran `IW_GUARD_BIN` before the pinned path.
 const PLUGIN_FILES: [ShippedFile; 3] = [
     ShippedFile {
         name: "index.js",
         body: PLUGIN_ENTRY,
-        earlier: &[],
+        earlier: &["fd5049ef4a5dbf4a40cbf3ad43ea2d64482569e0ca48ff2f534abf60019bd7cf"],
     },
     ShippedFile {
         name: "openclaw.plugin.json",
@@ -926,6 +933,7 @@ pub(crate) fn openclaw_files_present() -> bool {
     [
         hook_dir(&home).join(HOOK_FILES[0].name),
         plugin_dir(&home).join(PLUGIN_FILES[0].name),
+        crate::openclaw_guard_io::entry_path(&home),
     ]
     .iter()
     .any(|path| std::fs::symlink_metadata(path).is_ok())
@@ -1074,7 +1082,7 @@ fn refresh_lines(hook: &Refreshed, plugin: &Refreshed, prog: &str) -> Vec<String
 }
 
 /// What `observe refresh` prints about the guard plugin. PURE.
-fn guard_refresh_lines(guard: &Refreshed, prog: &str) -> Vec<String> {
+pub(crate) fn guard_refresh_lines(guard: &Refreshed, prog: &str) -> Vec<String> {
     let what = "The plugin that screens OpenClaw's own tools";
     match guard {
         Refreshed::Updated => vec![format!(
@@ -1465,15 +1473,15 @@ mod tests {
         let pinned: [(&str, &str); 5] = [
             (
                 "handler.js",
-                "2b0cfadd0163db8d2dce1ff0faed201808e2e2df2cd2533ece11c8311d3796b5",
+                "40f4d9eaca2ed51cc7893d041293d9441f3d6aefdada7472ad72872d1e945027",
             ),
             (
                 "HOOK.md",
-                "c7902069fb350efa9326510d9caffbe7dd296b20f8523ab796435bbcd6cfd455",
+                "a5998790528de882f7f62ae2de39f37d89ec996051839fabd781c8d6bdbfe668",
             ),
             (
                 "index.js",
-                "fd5049ef4a5dbf4a40cbf3ad43ea2d64482569e0ca48ff2f534abf60019bd7cf",
+                "5d968abdb8da673db1721bd821a4f8158908ba852700c7894f34cb9826e3a7ed",
             ),
             (
                 "openclaw.plugin.json",
