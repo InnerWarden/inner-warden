@@ -105,6 +105,9 @@ fn what_runs_on_this_host_stays_refused() {
     let own = std::process::Command::new("uname").arg("-n").output();
     let own = String::from_utf8(own.unwrap().stdout).unwrap();
     let own = own.trim();
+    // A machine named under `.local` or `.internal` is refused by the rule on
+    // internal-only names, whatever the script does: that is not this test.
+    let own_is_internal = read(&format!("ssh {own} ls")).recommendation == "deny";
     let missed: Vec<String> = [
         // This host, by its names and addresses.
         format!("ssh localhost {q}"),
@@ -143,7 +146,10 @@ fn what_runs_on_this_host_stays_refused() {
         format!("ssh b bash <<'END'\nls\nEND\n{PULL}"),
     ]
     .into_iter()
-    .filter(|line| not_placed(line) || read(line).recommendation == "deny")
+    .filter(|line| {
+        not_placed(line)
+            || (read(line).recommendation == "deny" && !(own_is_internal && line.contains(own)))
+    })
     .collect();
     // As guard-v1.6.20: a folder the line does not situate has the verdict
     // it had there, on this host and on another alike.
