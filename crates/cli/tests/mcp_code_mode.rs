@@ -401,9 +401,15 @@ fn round_two_cases_through_the_hook_and_proxy() {
     let strict = host.hook_within("8000", &flags, TOOL, &named);
     assert_eq!(hook_verdict(&strict), "deny", "{strict:?}");
     assert!(!ran_out_of_time(&strict), "{strict:?}");
-    assert!(ran_out_of_time(
-        &host.hook_within("1", &flags, TOOL, &named)
-    ));
+    // What `ran_out_of_time` reads, seen once. A runner's timer can wake tens
+    // of milliseconds late, past the whole screening (macos-latest, 30 runs of
+    // 120): then the screening's own refusal is the answer. Refused each time.
+    let cut = (0..60).any(|_| {
+        let late = host.hook_within("1", &flags, TOOL, &named);
+        assert_eq!(hook_verdict(&late), "deny", "{late:?}");
+        ran_out_of_time(&late)
+    });
+    assert!(cut, "no run of 60 was cut at one millisecond");
     let proxied = host.proxy("strict", &named);
     assert_eq!(proxy_verdict(&proxied), "refused", "{proxied}");
     for code in [
