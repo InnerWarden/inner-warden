@@ -220,6 +220,56 @@ fn the_remote_line_is_not_charged_with_this_hosts_files() {
     );
 }
 
+/// The folders the remote line names are the other host's: one that is not
+/// here says nothing of a repository a step before put there. A line `ssh`
+/// brings back to this host is still read with the folders here. FAILS ON
+/// REVERT of `on_another_host` where the remote line is judged.
+#[test]
+fn a_git_command_there_is_not_placed_by_the_folders_here() {
+    let line = "rm -f /tmp/x.txt; cd /srv/not-here/app && git checkout main";
+    let not_placed = "a work tree the guard cannot place";
+    for client in [
+        "ssh lab@192.0.2.9",
+        "ssh -p 2222 -i ~/.ssh/k build.example.com",
+        "ssh -o BatchMode=yes -J jump.example.com h1.example.com",
+    ] {
+        let command = format!("{client} '{line}'");
+        assert_eq!(verdict(&command), "allow", "{command}");
+    }
+    // Run from a function, on a host only a variable names, or under a PATH
+    // of the line's: nothing written brings the line back here, so it is the
+    // other host's too, and the default posture lets it run.
+    for command in [
+        format!("f(){{ ssh 192.0.2.9 \"$1\"; }}; f '{line}'"),
+        format!("ssh $H '{line}'"),
+        format!("PATH=/tmp/x:$PATH; ssh 192.0.2.9 '{line}'"),
+    ] {
+        assert!(!refused_in_both_postures(&command), "{command}");
+        assert!(!explanation(&command).contains(not_placed), "{command}");
+    }
+    // One that is brought back, and one whose `ssh` is another program: a
+    // folder that is not here has the verdict of guard-v1.6.20.
+    for client in [
+        "ssh localhost",
+        "ssh me@127.0.0.1",
+        "H=localhost; ssh $H",
+        "f(){ ssh localhost \"$1\"; }; f",
+        "ssh(){ sh -c \"$2\"; }; ssh h1",
+        "/tmp/x/ssh 192.0.2.9",
+    ] {
+        let command = format!("{client} '{line}'");
+        assert!(!explanation(&command).contains(not_placed), "{command}");
+        assert!(!refused_in_both_postures(&command), "{command}");
+    }
+    // Settings of the client written on the line are refused by themselves.
+    let written = format!("cp c ~/.ssh/; ssh h1 '{line}'");
+    assert!(refused_in_both_postures(&written), "{written}");
+    // A line that comes back here from one that goes elsewhere is read as
+    // the other host reads it.
+    let nested = format!("ssh 192.0.2.9 \"ssh localhost '{line}'\"");
+    assert!(!explanation(&nested).contains(not_placed), "{nested}");
+}
+
 /// A key sent to the other host stays a read: on the input of `ssh`, as a
 /// source of `scp`, printed, or as the program `ProxyCommand` runs here.
 #[test]

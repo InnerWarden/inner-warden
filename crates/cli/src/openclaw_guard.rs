@@ -170,6 +170,11 @@ pub struct ToolCall {
     /// behind the key.
     #[serde(default)]
     pub session_id: String,
+    /// When the plugin stops waiting for this screening, in milliseconds
+    /// since 1970 on this host's clock. A plugin before 1.6.21 does not say,
+    /// and waits 10 s.
+    #[serde(default)]
+    pub until_ms: Option<u64>,
 }
 
 /// PURE. What Pro's reader of OpenClaw finds a session by, for `call`: the

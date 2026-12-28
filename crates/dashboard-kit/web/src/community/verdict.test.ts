@@ -159,7 +159,7 @@ describe("the verdict band, row by row (spec 6.1)", () => {
     expect(verdict.row).toBe(7);
     expect(verdict.headline).toBe("1 of 2 agents is set to refuse a deny. Claude Code only records.");
     expect(verdict.lines).toEqual([MONITOR_MEANS]);
-    expect(verdict.action?.steps.map(({ step }) => step.command)).toEqual(["innerwarden agents connect claude-code"]);
+    expect(verdict.action?.steps.map(({ step }) => step.command)).toEqual(["innerwarden agents connect claude-code --enforce"]);
     expect(verdict.action?.steps[0].restarts.map((restart) => restart.agent)).toEqual(["Claude Code"]);
   });
 
@@ -179,7 +179,7 @@ describe("the verdict band, row by row (spec 6.1)", () => {
    */
   it("7 falls back to the shared step when any recording agent has no switch of its own", () => {
     const enforcing = agent({ id: "cursor", name: "Cursor", mode: "enforce", mechanism: "mcp", lastObservedAt: "2026-09-29T12:05:00Z" });
-    const withSwitch = { ...CLAUDE_SEEN, modeSteps: { enforce: { label: "To refuse a deny for this agent only:", command: "innerwarden agents connect claude-code", line: "Switches this agent to Enforce." } } };
+    const withSwitch = { ...CLAUDE_SEEN, modeSteps: { enforce: { label: "To refuse a deny for this agent only:", command: "innerwarden agents connect claude-code --enforce", line: "Switches this agent to Enforce." } } };
     const verdict = overviewVerdict(input({ agents: [enforcing, withSwitch, CODEX_SEEN] }));
     expect(verdict.row).toBe(7);
     expect(verdict.mixed).toBe(true);

@@ -175,7 +175,7 @@ describe("the fields and routes v2 reads (A1 to E2): present, absent, malformed"
     expect(claude.judgesLine).toMatch(/^Shell commands/);
     expect(claude.configChangedAt).toBe("2026-09-29T11:05:00Z");
     expect(claude.restart).toEqual({ how: "In Claude Code, type /exit, then run claude.", why: "An agent reads its hook or MCP config only when it starts." });
-    expect(claude.modeSteps?.enforce?.command).toBe("innerwarden agents connect claude-code");
+    expect(claude.modeSteps?.enforce?.command).toBe("innerwarden agents connect claude-code --enforce");
     expect(claude.mcp).toBeUndefined();
     const codex = facts.agents.find((agent) => agent.id === "codex")!;
     expect(codex.mcp).toEqual({ stdio: 3, wrapped: 2, remote: 1 });

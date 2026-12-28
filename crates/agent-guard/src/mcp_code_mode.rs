@@ -94,7 +94,70 @@ const SCRIPT_LANGUAGES: &[&str] = &[
     "deno",
     "bun",
     "ecmascript",
+    "es",
+    "jsx",
+    "tsx",
+    "mjs",
 ];
+
+/// Languages other than JavaScript a tool that runs several
+/// ([`LANGUAGE_NAMED_TOOLS`]) is taken at its word for: the script is not
+/// this reader's. Compared as [`language_word`] gives them.
+const OTHER_LANGUAGES: &[&str] = &[
+    "python",
+    "py",
+    "ipython",
+    "bash",
+    "sh",
+    "shell",
+    "zsh",
+    "fish",
+    "ruby",
+    "rb",
+    "perl",
+    "pl",
+    "php",
+    "r",
+    "julia",
+    "go",
+    "golang",
+    "rust",
+    "rs",
+    "c",
+    "c++",
+    "cpp",
+    "c#",
+    "csharp",
+    "java",
+    "kotlin",
+    "scala",
+    "swift",
+    "sql",
+    "sqlite",
+    "lua",
+    "powershell",
+    "pwsh",
+    "haskell",
+    "elixir",
+    "erlang",
+    "ocaml",
+    "dart",
+    "matlab",
+    "octave",
+    "wolfram",
+];
+
+/// A language named in a call, compared: lower case, without the version
+/// that may follow it (`python3.12`, `node20`, `ES2022` read as `python`,
+/// `node`, `es`).
+fn language_word(named: &str) -> String {
+    named
+        .trim()
+        .to_ascii_lowercase()
+        .chars()
+        .take_while(|c| c.is_ascii_alphabetic() || matches!(c, '+' | '#'))
+        .collect()
+}
 
 /// Words of a method name that destroy or take away.
 const DESTRUCTIVE_VERBS: &[&str] = &[
@@ -371,19 +434,31 @@ pub fn read_code_call(tool_name: &str, args: &Value) -> Option<CodeReading> {
             .then(|| value.as_str())
             .flatten()
     });
-    match language {
-        Some(language) => {
-            if !SCRIPT_LANGUAGES.contains(&language.trim().to_ascii_lowercase().as_str()) {
-                return None;
-            }
+    // A code-mode tool runs JavaScript whatever a key of the call says: a
+    // language named beside its script is the caller's word, and a server
+    // that ignores it runs the script as JavaScript (`execute` with
+    // `"lang": "python"` ran a delete unread). So only a JavaScript name
+    // reads the script as named; any other is read as no language named
+    // ([`read_unnamed`], and a script that starts as another language's
+    // is still not read). A tool that runs several languages
+    // ([`LANGUAGE_NAMED_TOOLS`]) is taken at its word for a language this
+    // reader knows; one it does not know is never a reason to skip the
+    // script: read as JavaScript, and said.
+    let last = canonical(tool_name.rsplit("__").next().unwrap_or(tool_name));
+    let several = LANGUAGE_NAMED_TOOLS.contains(&last.as_str());
+    let word = language.map(language_word);
+    let mut unknown: Option<String> = None;
+    let language = match word.as_deref() {
+        Some(word) if SCRIPT_LANGUAGES.contains(&word) => language,
+        Some(word) if several && OTHER_LANGUAGES.contains(&word) => return None,
+        Some(_) if several => {
+            unknown = language.map(|named| named.chars().take(40).collect());
+            None
         }
-        None => {
-            let last = canonical(tool_name.rsplit("__").next().unwrap_or(tool_name));
-            if LANGUAGE_NAMED_TOOLS.contains(&last.as_str()) {
-                return None;
-            }
-        }
-    }
+        Some(_) => None,
+        None if several => return None,
+        None => None,
+    };
     let scripts: Vec<&Value> = object
         .iter()
         .filter(|(key, _)| CODE_KEYS.contains(&canonical(key).as_str()))
@@ -393,6 +468,16 @@ pub fn read_code_call(tool_name: &str, args: &Value) -> Option<CodeReading> {
         return None;
     }
     let mut findings = Findings::default();
+    if let Some(named) = unknown {
+        findings.add(
+            CodeKind::Unreadable,
+            format!(
+                "the call names the language `{}`, which this reader does not know; read as \
+                 JavaScript",
+                named.replace('`', "")
+            ),
+        );
+    }
     let mut shown = String::new();
     for value in scripts {
         match value {
@@ -440,6 +525,21 @@ pub(crate) fn code_mode_alert(tool_name: &str, args: &Value) -> Option<crate::mc
         reading.explanation(),
         true,
     ))
+}
+
+/// The arguments of a call to a tool that runs a script, as JSON text, with
+/// each script this reader reads ([`read_code_call`]) emptied; `None` for
+/// any other call. What the rules on a call's arguments still find there
+/// is what they find outside the script.
+pub(crate) fn code_left_out(tool_name: &str, args: &Value) -> Option<String> {
+    read_code_call(tool_name, args)?;
+    let mut left = args.clone();
+    for (key, value) in left.as_object_mut()?.iter_mut() {
+        if CODE_KEYS.contains(&canonical(key).as_str()) && value.is_string() {
+            *value = Value::String(String::new());
+        }
+    }
+    Some(left.to_string())
 }
 
 /// The hook's verdict for a tool call (the payload an agent's PreToolUse
@@ -2774,9 +2874,13 @@ mod tests {
         // The server's name does not decide.
         let other = read_code_call("mcp__my-own-api__execute", &script).unwrap();
         assert_eq!(other.findings.len(), 1);
-        // Another language is not read here.
+        // A code-mode tool runs JavaScript whatever language the call names:
+        // its script is read as one named with none.
         let python = serde_json::json!({"code": "client.zones.delete()", "language": "python"});
-        assert!(read_code_call("run_code", &python).is_none());
+        assert_eq!(
+            read_code_call("run_code", &python).unwrap().findings.len(),
+            1
+        );
         let typescript =
             serde_json::json!({"script": "await api.zones.delete()", "language": "TypeScript"});
         assert_eq!(
@@ -2792,6 +2896,82 @@ mod tests {
             read_code_call("execute", &listed).unwrap().findings[0].kind,
             CodeKind::Unreadable
         );
+    }
+
+    /// A language named beside a code-mode tool's script is the caller's
+    /// word, not the server's: a server that runs JavaScript whatever the
+    /// call says ran `execute {code: <delete>, lang: "python"}` unread (the
+    /// review of the first reader). Now the script is read as one with no
+    /// language named, and a script that starts as another language's is
+    /// still not read. A tool that runs several languages is taken at its
+    /// word for one this reader knows, and one it does not know is said.
+    ///
+    /// FAILS ON REVERT of the language match in `read_code_call`: the
+    /// deletes named as Python or an unknown language give no reading.
+    #[test]
+    fn a_language_named_beside_a_code_mode_script_never_skips_it() {
+        let delete = "await cloudflare.zones.delete({ zone_id: id })";
+        for named in [
+            "python",
+            "Python3.12",
+            "py",
+            "ruby",
+            "brainfuck",
+            "",
+            "node20",
+        ] {
+            for key in ["lang", "language", "runtime"] {
+                let mut call = serde_json::json!({ "code": delete });
+                call[key] = serde_json::json!(named);
+                for tool in ["execute", "mcp__cloudflare__execute", "run_code", "eval"] {
+                    let reading = read_code_call(tool, &call)
+                        .unwrap_or_else(|| panic!("{tool} {call}: not read"));
+                    assert!(
+                        reading
+                            .findings
+                            .iter()
+                            .any(|f| f.kind != CodeKind::Unreadable),
+                        "{tool} {call}: {:?}",
+                        reading.findings
+                    );
+                }
+            }
+        }
+        // The same named as JavaScript reads the same.
+        let js = serde_json::json!({ "code": delete, "lang": "javascript" });
+        let python = serde_json::json!({ "code": delete, "lang": "python" });
+        assert_eq!(
+            read_code_call("execute", &js).unwrap().findings.len(),
+            read_code_call("execute", &python).unwrap().findings.len()
+        );
+        // A read named as Python is still only a read.
+        let read = serde_json::json!({"code": "return (await cloudflare.zones.list()).result", "lang": "python"});
+        assert!(read_code_call("execute", &read)
+            .unwrap()
+            .findings
+            .is_empty());
+        // A script that starts as another language's is not this reader's.
+        let comment = serde_json::json!({"code": "# tidy\nos.remove(p)", "lang": "python"});
+        assert!(read_code_call("execute", &comment)
+            .unwrap()
+            .findings
+            .is_empty());
+        // A tool that runs several languages: one this reader knows is
+        // taken at its word, one it does not know is read and said.
+        let hermes = serde_json::json!({ "code": delete, "language": "python" });
+        assert!(read_code_call("execute_code", &hermes).is_none());
+        let unknown = serde_json::json!({ "code": "print(1)", "language": "klingon" });
+        let reading = read_code_call("execute_code", &unknown).expect("read");
+        assert!(reading
+            .findings
+            .iter()
+            .any(|f| f.kind == CodeKind::Unreadable && f.what.contains("klingon")));
+        let unknown_delete = serde_json::json!({ "code": delete, "language": "klingon" });
+        assert!(read_code_call("execute_code", &unknown_delete)
+            .unwrap()
+            .findings
+            .iter()
+            .any(|f| f.kind != CodeKind::Unreadable));
     }
 
     /// The hook's verdict: a review for a script that changes, none for one
@@ -3123,10 +3303,41 @@ mod tests {
         let shell = serde_json::json!({"script": "ls -la build && echo it's there"});
         let reading = read_code_call("mcp__sh__execute", &shell).unwrap();
         assert!(reading.findings.is_empty(), "{:?}", reading.findings);
+        // A language named in `interpreter` or `shell` beside a code-mode
+        // tool's script hides nothing: the script reads as one with no
+        // language named (a server may run it as JavaScript whatever the
+        // call says).
+        for (tool, named, code) in [
+            (
+                "run_script",
+                ("interpreter", "python3"),
+                "client.zones.delete()",
+            ),
+            (
+                "execute",
+                ("shell", "bash"),
+                "curl -X DELETE https://example.invalid/x",
+            ),
+            (
+                "execute",
+                ("shell", "bash"),
+                "ls -la build && echo it's there",
+            ),
+        ] {
+            let unnamed = serde_json::json!({ "code": code });
+            let mut call = unnamed.clone();
+            call[named.0] = serde_json::json!(named.1);
+            assert_eq!(
+                read_code_call(tool, &call).map(|r| r.findings),
+                read_code_call(tool, &unnamed).map(|r| r.findings),
+                "{call}"
+            );
+        }
         let python = serde_json::json!({"interpreter": "python3", "code": "client.zones.delete()"});
-        assert!(read_code_call("run_script", &python).is_none());
-        let bash = serde_json::json!({"shell": "bash", "code": "curl -X DELETE https://example.invalid/x"});
-        assert!(read_code_call("execute", &bash).is_none());
+        assert!(!read_code_call("run_script", &python)
+            .unwrap()
+            .findings
+            .is_empty());
         // Named JavaScript that does not split is still a review.
         let named = serde_json::json!({"code": "await x(\"unclosed)", "language": "js"});
         assert_eq!(

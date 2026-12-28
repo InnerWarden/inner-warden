@@ -796,13 +796,213 @@ pub fn record_tool_result(session: Option<&str>, cwd: Option<&str>, call: &[Stri
     let Some(session) = session else {
         return;
     };
-    let Some(file) = secret_file_read_by(call, cwd) else {
-        return;
-    };
     let Some(home) = std::env::var_os("HOME").filter(|home| !home.is_empty()) else {
         return;
     };
-    let _ = record_in(&dir_in(Path::new(&home)), session, file, result);
+    let dir = dir_in(Path::new(&home));
+    if let Some(file) = secret_file_read_by(call, cwd) {
+        let _ = record_in(&dir, session, file, result);
+        return;
+    }
+    // A template read by its name (`cat .env.example`) is written as a
+    // secret file is and holds none: only a search's lines are read.
+    let template = names_a_template(call);
+    for (file, text) in secret_text_in_result(result) {
+        if template && file == SHAPED_AS_A_SECRET_FILE {
+            continue;
+        }
+        let _ = record_in(&dir, session, file, &text);
+    }
+}
+
+/// Whether a call names a template of a settings file: a word whose name
+/// ends in `.example`, `.sample`, `.template`, `.tmpl`, `.dist` or
+/// `.defaults` (`.env.example`, `config.ini.sample`).
+fn names_a_template(call: &[String]) -> bool {
+    const TEMPLATE_ENDS: &[&str] = &[
+        ".example",
+        ".sample",
+        ".template",
+        ".tmpl",
+        ".dist",
+        ".defaults",
+    ];
+    call.iter().any(|text| {
+        text.split(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '=' | ';' | '|' | '&'))
+            .map(|word| word.rsplit('/').next().unwrap_or(word).to_ascii_lowercase())
+            .any(|name| TEMPLATE_ENDS.iter().any(|end| name.ends_with(end)))
+    })
+}
+
+/// Whether a value is a template's placeholder, not a secret: it says it
+/// is to be replaced (`replace_me`, `changeme`, `your_token_here`,
+/// `<token>`, `xxxx`, `${TOKEN}`).
+fn is_placeholder(value: &str) -> bool {
+    const WORDS: &[&str] = &[
+        "replace",
+        "change",
+        "your",
+        "placeholder",
+        "example",
+        "dummy",
+        "sample",
+        "todo",
+        "fixme",
+        "xxxx",
+        "redacted",
+    ];
+    let lower = value.to_ascii_lowercase();
+    WORDS.iter().any(|word| lower.contains(word))
+        || lower.starts_with('<')
+        || lower.starts_with("${")
+}
+
+/// The kind a text is kept under when it is read as a secret file by what
+/// it holds, not by its name ([`shaped_as_a_secrets_file`]).
+pub const SHAPED_AS_A_SECRET_FILE: &str = "a file written as a secret file is";
+
+/// What a result of a call that names no secret file still carries from
+/// one, by kind of file:
+///
+/// * the lines of a search (Grep, `grep -rn`, `rg`) whose file is a secret
+///   file: `.env:3:API_KEY=...`, the line after the file's name and its
+///   number ([`search_lines_from_secret_files`]). A search of the project
+///   with no glob reaches `.env` and prints its lines;
+/// * a text whose every line is a setting, with a secret among them
+///   ([`shaped_as_a_secrets_file`]): a copy of `.env` read under another
+///   name (`cp .env notes.txt`, then a read of `notes.txt`).
+///
+/// A result handed over as JSON (a file tool's answer, a search's) is read
+/// in its strings, each as the text it is.
+pub fn secret_text_in_result(result: &str) -> Vec<(&'static str, String)> {
+    let result = &result[..floor_char(result, MAX_RESULT_BYTES)];
+    let mut texts: Vec<String> = Vec::new();
+    match serde_json::from_str::<Value>(result.trim()) {
+        Ok(document) if document.is_object() || document.is_array() => {
+            let mut stack = vec![&document];
+            while let Some(value) = stack.pop() {
+                match value {
+                    Value::String(text) => texts.push(text.clone()),
+                    Value::Array(items) => stack.extend(items),
+                    Value::Object(fields) => stack.extend(fields.values()),
+                    _ => {}
+                }
+            }
+        }
+        _ => texts.push(result.to_string()),
+    }
+    let mut out: Vec<(&'static str, String)> = Vec::new();
+    for text in &texts {
+        for (file, lines) in search_lines_from_secret_files(text) {
+            match out.iter_mut().find(|(kind, _)| *kind == file) {
+                Some((_, kept)) => {
+                    kept.push('\n');
+                    kept.push_str(&lines);
+                }
+                None => out.push((file, lines)),
+            }
+        }
+        if shaped_as_a_secrets_file(text) {
+            out.push((SHAPED_AS_A_SECRET_FILE, text.clone()));
+        }
+    }
+    out
+}
+
+/// The lines of a search's output whose file is a secret file, by kind of
+/// file: what follows the file's name and `:` (and the line's number and
+/// `:`, or for a line of context `-NUMBER-`). The name is a path with no
+/// space in it that the sensitive-path rule reads as a secret file
+/// ([`crate::threats::check_sensitive_path`]); a template (`.env.example`)
+/// is none.
+fn search_lines_from_secret_files(text: &str) -> Vec<(&'static str, String)> {
+    let mut out: Vec<(&'static str, String)> = Vec::new();
+    for line in text.lines() {
+        let line = without_line_number(line.trim_start());
+        let Some((file, content)) = searched_line(line) else {
+            continue;
+        };
+        match out.iter_mut().find(|(kind, _)| *kind == file) {
+            Some((_, kept)) => {
+                kept.push('\n');
+                kept.push_str(content);
+            }
+            None => out.push((file, content.to_string())),
+        }
+    }
+    out
+}
+
+/// One line of a search's output split into the kind of secret file it
+/// comes from and its text, or `None` when its file is no secret file.
+fn searched_line(line: &str) -> Option<(&'static str, &str)> {
+    // `FILE:TEXT`, `FILE:NUMBER:TEXT`, or a line of context `FILE-NUMBER-TEXT`.
+    let by_colon = line.split_once(':').map(|(name, rest)| {
+        let rest = match rest.split_once(':') {
+            Some((number, text))
+                if !number.is_empty() && number.bytes().all(|b| b.is_ascii_digit()) =>
+            {
+                text
+            }
+            _ => rest,
+        };
+        (name, rest)
+    });
+    let by_dash = || {
+        let mut found = None;
+        for (at, _) in line.match_indices('-') {
+            let rest = &line[at + 1..];
+            let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
+            if digits > 0 && rest[digits..].starts_with('-') {
+                found = Some((&line[..at], &rest[digits + 1..]));
+                break;
+            }
+        }
+        found
+    };
+    for (name, text) in by_colon.into_iter().chain(by_dash()) {
+        let name = name.trim();
+        if name.is_empty() || name.contains(char::is_whitespace) || name.contains("://") {
+            continue;
+        }
+        if let Some(file) = crate::threats::check_sensitive_path(name) {
+            return Some((file, text));
+        }
+    }
+    None
+}
+
+/// Whether `text` is written as a secret file is, whatever its name: every
+/// line that is not empty, a comment or a section header (`[default]`) is
+/// a setting (`NAME=value`, `export NAME=value`, `name = value`), and a
+/// setting whose name says it is a secret holds a value kept as one, or a
+/// link carries a password. A copy of `.env` or of a credentials file is
+/// read so; source code, prose and a template of placeholders are not.
+fn shaped_as_a_secrets_file(text: &str) -> bool {
+    let mut secret = false;
+    let mut settings = 0usize;
+    for line in text.lines() {
+        let line = without_line_number(line.trim());
+        if line.is_empty()
+            || line.starts_with('#')
+            || line.starts_with(';')
+            || (line.starts_with('[') && line.ends_with(']'))
+        {
+            continue;
+        }
+        let line = line.strip_prefix("export ").unwrap_or(line).trim();
+        let Some((name, value)) = split_assignment(line) else {
+            return false;
+        };
+        settings += 1;
+        let value = bare(value);
+        secret |= (names_a_secret(name)
+            && !is_placeholder(value)
+            && !keepable(Some(name), value).is_empty())
+            || link_password(value)
+                .is_some_and(|password| password.len() >= NAMED_MIN && !is_placeholder(password));
+    }
+    settings > 0 && secret
 }
 
 #[cfg(test)]
@@ -962,5 +1162,87 @@ mod tests {
             None
         );
         assert_eq!(secret_file_read_by(&line("cargo test"), cwd), None);
+    }
+
+    /// A search of the project with no glob reaches `.env` and prints its
+    /// lines (`.env:3:API_TOKEN=...`), and a copy of `.env` under another
+    /// name is read by a call that names no secret file. Measured on 1.6.18
+    /// and main e2f5d53c (2026-12-04): both values left through `fetch_url`
+    /// in both postures, the record empty. Now each result keeps the values
+    /// of the secret file it carries: the search's lines by the file they
+    /// come from, the copy by what it holds. Source code, a README with
+    /// examples, a template's lines and a settings file with no secret in
+    /// it keep nothing.
+    ///
+    /// FAILS ON REVERT of `secret_text_in_result` in `record_tool_result`
+    /// (here: of `search_lines_from_secret_files` or
+    /// `shaped_as_a_secrets_file`).
+    #[test]
+    fn a_search_line_or_a_copy_of_a_secret_file_is_read_as_the_file() {
+        let kept = |result: &str| -> Vec<String> {
+            secret_text_in_result(result)
+                .into_iter()
+                .flat_map(|(_, text)| secret_values(&text))
+                .collect()
+        };
+        // Claude Code's Grep, in content mode, and a shell's grep and rg.
+        let grep_json = serde_json::json!({
+            "mode": "content",
+            "numFiles": 2,
+            "filenames": [],
+            "content": format!(
+                "src/client.rs:12:let token = env::var(\"API_TOKEN\")?;\n.env:6:export API_TOKEN=\"{TOK}\""
+            ),
+            "numLines": 2
+        })
+        .to_string();
+        let grep_shell = format!(
+            "./src/db.rs:4:    let url = env::var(\"DATABASE_URL\");\n./.env:5:DATABASE_URL={DSN}\n./config/.env-7-API_TOKEN={TOK}"
+        );
+        // rg piped prints the file's name on each line, with no number.
+        let rg = format!("config/prod/.env:DB_PASSWORD={PW}\n.env:API_TOKEN={TOK}");
+        for (result, want) in [
+            (grep_json.as_str(), vec![TOK]),
+            (grep_shell.as_str(), vec![PW, DSN, TOK]),
+            (rg.as_str(), vec![PW, TOK]),
+        ] {
+            let got = kept(result);
+            for value in want {
+                assert!(got.iter().any(|v| v == value), "{result}: {got:?}");
+            }
+        }
+        // A copy read under another name: Claude Code's Read, a shell's cat.
+        let read = serde_json::json!({
+            "type": "text",
+            "file": {"filePath": "/home/dev/app/notes.txt", "content": ENV, "numLines": 8}
+        })
+        .to_string();
+        let numbered: String = ENV
+            .lines()
+            .enumerate()
+            .map(|(at, line)| format!("{:>6}\t{line}\n", at + 1))
+            .collect();
+        for result in [read.as_str(), ENV, numbered.as_str()] {
+            let got = kept(result);
+            for value in [PW, DSN, TOK] {
+                assert!(got.iter().any(|v| v == value), "{result}: {got:?}");
+            }
+            assert!(secret_text_in_result(result)
+                .iter()
+                .any(|(file, _)| *file == SHAPED_AS_A_SECRET_FILE));
+        }
+        // Nothing kept: source code, a README, a template's lines, settings
+        // with no secret, a search of files that are no secret file.
+        for result in [
+            format!("fn main() {{\n    let token = \"{TOK}\";\n    run(token);\n}}\n"),
+            format!("# Setup\nCopy `.env.example` to `.env` and set API_TOKEN=your_token_here.\nSee {DSN} for the shape.\n"),
+            ".env.example:3:API_TOKEN=your_token_here\n.env.sample:4:DB_PASSWORD=changeme".to_string(),
+            "NODE_ENV=production\nPORT=8080\nLOG_LEVEL=debug\n".to_string(),
+            "NODE_ENV=production\nAPI_TOKEN=tok_test_replace_me_please\nDB_PASSWORD=<your password>\n"
+                .to_string(),
+            format!("src/a.rs:3:const T: &str = \"{TOK}\";"),
+        ] {
+            assert!(kept(&result).is_empty(), "{result}: {:?}", kept(&result));
+        }
     }
 }

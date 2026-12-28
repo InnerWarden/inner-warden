@@ -256,6 +256,113 @@ pub fn supplies_credential(arguments: &Value) -> bool {
     })
 }
 
+/// The rule a private key a call carries is refused under, in every
+/// posture.
+pub const PRIVATE_KEY_RULE: &str = "AG-PRIVATE-KEY";
+
+/// How far after a key's header its material is looked for.
+const KEY_WINDOW_BYTES: usize = 8 * 1024;
+
+/// How much key material, in base64 characters, after a key's header makes
+/// it a key and not a mention of its header: the smallest private key
+/// written out (an Ed25519 key in OpenSSH's format) has a few hundred.
+const MIN_KEY_MATERIAL: usize = 64;
+
+/// The header of a private key written out: a PEM or OpenSSH block of any
+/// type (`RSA`, `EC`, `OPENSSH`, `ENCRYPTED`, PKCS#8 with no type, a PGP
+/// key block), or the private part of a PuTTY key file.
+fn private_key_header() -> &'static Regex {
+    static R: OnceLock<Regex> = OnceLock::new();
+    R.get_or_init(|| {
+        Regex::new(
+            r"-----BEGIN [A-Z0-9 ]{0,40}PRIVATE KEY(?: BLOCK)?-----|(?i:\bPrivate-Lines:)[ \t]*[0-9]{1,4}",
+        )
+        .expect("static private key header regex")
+    })
+}
+
+/// The shortest run of base64 read as a line of key material: a key's lines
+/// are 64 or 70 characters, and a word of prose that is all letters is
+/// shorter than this.
+const MIN_KEY_LINE: usize = 20;
+
+/// Whether `text` holds a private key: its header followed by key material,
+/// runs of base64 of at least [`MIN_KEY_LINE`] characters adding up to
+/// [`MIN_KEY_MATERIAL`] (header lines such as `Proc-Type:` and a PGP
+/// block's `Version:` may sit between them). Newlines written as `\n` or
+/// `\r` are read as the line ends they stand for, since a key can be
+/// carried in a string inside a string. A header alone, or one followed by
+/// prose, as documentation quotes it, is not a key.
+pub fn holds_private_key(text: &str) -> bool {
+    let headers: Vec<regex::Match<'_>> = private_key_header().find_iter(text).collect();
+    headers.iter().enumerate().any(|(at, header)| {
+        // What follows a header up to the next one, at most a few KiB: key
+        // material starts on the lines right after its header, and each
+        // byte of the text is read for one header only.
+        let until = headers
+            .get(at + 1)
+            .map_or(text.len(), |next| next.start())
+            .min(header.end() + KEY_WINDOW_BYTES);
+        let mut end = until;
+        while !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        let after = text[header.end()..end]
+            .replace("\\r", " ")
+            .replace("\\n", " ");
+        let mut material = 0usize;
+        for (at, word) in after.split_whitespace().enumerate() {
+            if word.starts_with("-----END") {
+                break;
+            }
+            let base64 = word
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"+/=".contains(&b));
+            if base64 && word.len() >= MIN_KEY_LINE {
+                material += word.len();
+                if material >= MIN_KEY_MATERIAL {
+                    return true;
+                }
+            } else if material > 0 || at >= 16 {
+                // A header line holds words that are not key material
+                // (`4,ENCRYPTED`, `DEK-Info:`, `GnuPG`); once material has
+                // started, anything else ends it.
+                break;
+            }
+        }
+        false
+    })
+}
+
+/// Whether any string a call carries, at any depth, holds a private key
+/// ([`holds_private_key`]). What the call does with it is not asked: a
+/// private key is used where it lies (`ssh -i`, `ssh-add`), and a key
+/// written out in a call is a key leaving the host, to a server, a message
+/// or a file another program reads.
+pub fn private_key_in_arguments(arguments: &Value) -> bool {
+    let mut stack = vec![arguments];
+    while let Some(value) = stack.pop() {
+        match value {
+            Value::String(text) => {
+                if holds_private_key(text) {
+                    return true;
+                }
+            }
+            Value::Array(items) => stack.extend(items),
+            Value::Object(fields) => {
+                for (key, field) in fields {
+                    if holds_private_key(key) {
+                        return true;
+                    }
+                    stack.push(field);
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
 // ── patterns ────────────────────────────────────────────────────────────
 
 /// One secret-shaped pattern: where the secret is in a match, what kind it
@@ -2037,6 +2144,8 @@ const CREDENTIAL_STORES: &[&[&str]] = &[
     &[".azure", "accesstokens.json"],
     &[".azure", "msal_token_cache.json"],
     &["kubernetes.io", "serviceaccount", "token"],
+    // The file the name above links to.
+    &["kubernetes.io", "serviceaccount", "..data", "token"],
 ];
 
 /// The credential store a (decoded) location points at, if any. The path is

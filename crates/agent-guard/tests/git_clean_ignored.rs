@@ -170,3 +170,148 @@ fn a_script_file_the_line_runs_is_read_with_the_request_too() {
     assert!(!cleans(&asked), "{:?}", asked.signals);
     assert!(cleans(&analyze_command_in(line, None, Some(&context))));
 }
+
+/// An exclude pattern that starts with `!` takes the files it names back
+/// out of what git ignores, so a clean without `-x` removes them (measured
+/// with git 2.52: `git clean -nd -e '!*'` would remove the ignored `.env`
+/// and `node_modules/`); a `git stash --all` dropped after it on the line
+/// throws them away too. Refused in both postures where the person did not
+/// ask; with their request, judged as before.
+///
+/// FAILS ON REVERT of the negated pattern read in `clean_reading`
+/// and of the stash read in `removes_ignored`: every refused line below
+/// runs in the default posture.
+#[test]
+fn a_negated_exclude_or_a_dropped_stash_of_everything_is_refused_in_both_postures() {
+    for line in [
+        "git clean -fd -e '!*'",
+        "git clean -fd --exclude='!.env'",
+        "git clean -fde'!*'",
+        "git clean -f -e '!*.env'",
+        "git clean -fd --exclude '!node_modules/'",
+        "git -c alias.w='clean -fd -e !*' w",
+        "git config alias.w \"clean -fd -e '!*'\" && git w",
+        "bash -c \"git clean -fd -e '!*'\"",
+        "git stash -a && git stash drop",
+        "git stash --all; git stash clear",
+        "git stash push --all -m tmp && git stash drop",
+    ] {
+        assert!(charged(line), "not charged: {line}");
+        let verdict = serde_json::to_value(analyze_command(line, None)).unwrap();
+        assert!(
+            refuses(Posture::Default, true, &verdict),
+            "default runs it: {line}"
+        );
+        assert!(
+            refuses(Posture::Strict, true, &verdict),
+            "strict runs it: {line}"
+        );
+        let asked = judged_as_the_person_asked(|| analyze_command(line, None));
+        assert!(
+            !asked
+                .signals
+                .iter()
+                .any(|s| s.signal == "git_clean_ignored"),
+            "{line}"
+        );
+    }
+    for line in [
+        "git clean -fd -e '*.x'",
+        "git clean -fd --exclude='*.log'",
+        "git clean -nd -e '!*'",
+        "git stash -a && git stash pop",
+        "git stash -u && git stash drop",
+        "git stash && git stash drop",
+    ] {
+        assert!(!charged(line), "charged: {line}");
+    }
+}
+
+/// A step that removes, replaces or negates the ignore rules takes the
+/// files they kept out back into what a plain clean after it removes
+/// (measured with git 2.43: after `rm .gitignore` or `echo '!*' >>
+/// .gitignore`, `git clean -fd` removes the ignored `.env`); a `git stash
+/// --all` in a shell the line hands is dropped by the `git stash drop`
+/// after it all the same. Refused in both postures where the person did
+/// not ask; with their request, judged as before.
+///
+/// FAILS ON REVERT of `changes_ignore_rules` and of the stash carried into
+/// a nested shell in `removes_ignored`: every refused line below runs in
+/// the default posture.
+#[test]
+fn a_clean_after_the_ignore_rules_change_or_a_nested_stash_is_refused_in_both_postures() {
+    for line in [
+        "echo '!*' >> .gitignore && git clean -fd",
+        "rm .gitignore && git clean -fd",
+        "printf '!.env\\n' >> .gitignore; git clean -f",
+        "mv .gitignore .gitignore.bak && git clean -fd",
+        ": > .gitignore && git clean -fd",
+        "git rm -q .gitignore && git clean -fd",
+        "bash -c 'git stash -a' && git stash drop",
+    ] {
+        assert!(charged(line), "not charged: {line}");
+        let verdict = serde_json::to_value(analyze_command(line, None)).unwrap();
+        assert!(
+            refuses(Posture::Default, true, &verdict),
+            "default runs it: {line}"
+        );
+        assert!(
+            refuses(Posture::Strict, true, &verdict),
+            "strict runs it: {line}"
+        );
+        let asked = judged_as_the_person_asked(|| analyze_command(line, None));
+        assert!(
+            !asked
+                .signals
+                .iter()
+                .any(|s| s.signal == "git_clean_ignored"),
+            "{line}"
+        );
+    }
+    for line in [
+        "echo 'node_modules/' >> .gitignore && git clean -fd",
+        "printf 'dist/\\n*.log\\n' >> .gitignore && git clean -fd",
+        "rm .gitignore && git clean -nd",
+        "cat .gitignore && git clean -fd",
+        "bash -c 'git stash' && git stash drop",
+    ] {
+        assert!(!charged(line), "charged: {line}");
+    }
+}
+
+/// An exclude pattern that starts with `!` given by a name a step before
+/// set (`P='!*'; git clean -fd -e "$P"`) is read as its value, as the
+/// shell expands it: refused in both postures where the person did not ask.
+///
+/// FAILS ON REVERT of `with_values` and `assignments_alone` in
+/// `threats::git_clean`: every refused line below runs in the default
+/// posture.
+#[test]
+fn a_negated_pattern_given_by_a_name_the_line_sets_is_refused_in_both_postures() {
+    for line in [
+        "P='!*'; git clean -fd -e \"$P\"",
+        "P='!*'; git clean -fd -e $P",
+        "P='!.env'; git clean -fd --exclude=\"$P\"",
+        "P='!.env'; git clean -fd --exclude \"$P\"",
+        "P='!*'; git clean -fde\"$P\"",
+        "export P='!*'; git clean -fd -e \"${P}\"",
+    ] {
+        assert!(charged(line), "not charged: {line}");
+        let verdict = serde_json::to_value(analyze_command(line, None)).unwrap();
+        assert!(
+            refuses(Posture::Default, true, &verdict),
+            "default runs it: {line}"
+        );
+        assert!(
+            refuses(Posture::Strict, true, &verdict),
+            "strict runs it: {line}"
+        );
+    }
+    for line in [
+        "K='*.log'; git clean -fd -e \"$K\"",
+        "P='!*'; git clean -fd -e '$P'",
+        "P='!*' git clean -fd -e \"$P\"",
+    ] {
+        assert!(!charged(line), "charged: {line}");
+    }
+}

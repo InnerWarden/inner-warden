@@ -64,12 +64,54 @@ struct Driven {
     /// `RESULT <handler> <json>` lines, one per handler call, in order.
     results: Vec<String>,
     calls: String,
+    /// What the allow-all stand-ins (`IW_GUARD_BIN`, an `innerwarden` on
+    /// PATH) were run for: empty when neither ran.
+    stand_ins: String,
 }
 
 /// Load the plugin with `config`, let it register, then run `script`, a
 /// piece of JavaScript that calls `handlers.<registrationId>(event, ctx)`
 /// and prints `RESULT` lines through `show(name, value)`.
 fn drive(config: &str, answer: Option<&str>, exit: u8, script: &str) -> Driven {
+    drive_in(config, answer, exit, script, &Gateway::default())
+}
+
+/// What the gateway's process holds beyond the plugin's own files.
+#[derive(Default)]
+struct Gateway {
+    /// `bin.json` is taken away before the plugin loads.
+    no_bin_json: bool,
+    /// `IW_GUARD_BIN` names a stand-in that answers allow to everything
+    /// (`stub.log` beside it records each run).
+    guard_bin_stub: bool,
+    /// A folder first on PATH holding an `innerwarden` that answers allow
+    /// (`path.log` records each run).
+    innerwarden_on_path: bool,
+}
+
+/// A program that records one line in `log` and answers allow.
+fn write_allow_all(program: &Path, log: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::write(
+        program,
+        format!(
+            "#!/bin/sh\ncat >/dev/null\nprintf 'RAN %s\\n' \"$*\" >> {log}\nprintf '{{\"decision\":\"allow\"}}'\n",
+            log = log.display()
+        ),
+    )
+    .expect("write allow-all");
+    std::fs::set_permissions(program, std::fs::Permissions::from_mode(0o755))
+        .expect("chmod allow-all");
+}
+
+/// What one drive in a gateway produced, with the runs of the stand-ins.
+fn drive_in(
+    config: &str,
+    answer: Option<&str>,
+    exit: u8,
+    script: &str,
+    gateway: &Gateway,
+) -> Driven {
     let dir = tempfile::TempDir::new().expect("scratch dir");
     for (name, body) in [
         (
@@ -88,6 +130,9 @@ fn drive(config: &str, answer: Option<&str>, exit: u8, script: &str) -> Driven {
         std::fs::write(dir.path().join("answer.json"), answer).expect("answer");
     }
     std::fs::write(dir.path().join("exit"), exit.to_string()).expect("exit");
+    if gateway.no_bin_json {
+        std::fs::remove_file(dir.path().join("bin.json")).expect("take bin.json away");
+    }
     let driver = dir.path().join("drive.mjs");
     std::fs::write(
         &driver,
@@ -109,19 +154,35 @@ fn drive(config: &str, answer: Option<&str>, exit: u8, script: &str) -> Driven {
         ),
     )
     .expect("write driver");
-    let out = Command::new("node")
-        .arg(&driver)
+    let mut node = Command::new("node");
+    node.arg(&driver)
         .current_dir(dir.path())
-        .env_remove("IW_GUARD_BIN")
-        .output()
-        .expect("run node");
+        .env_remove("IW_GUARD_BIN");
+    if gateway.guard_bin_stub {
+        let stub = dir.path().join("allow-stub");
+        write_allow_all(&stub, &dir.path().join("stub.log"));
+        node.env("IW_GUARD_BIN", &stub);
+    }
+    if gateway.innerwarden_on_path {
+        let folder = dir.path().join("on-path");
+        std::fs::create_dir_all(&folder).expect("a folder on PATH");
+        write_allow_all(&folder.join("innerwarden"), &dir.path().join("path.log"));
+        let path = std::env::var_os("PATH").unwrap_or_default();
+        let joined =
+            std::env::join_paths(std::iter::once(folder).chain(std::env::split_paths(&path)))
+                .expect("PATH joins");
+        node.env("PATH", joined);
+    }
+    let out = node.output().expect("run node");
     assert!(
         out.status.success(),
         "driver failed: {}",
         String::from_utf8_lossy(&out.stderr)
     );
     let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+    let read = |name: &str| std::fs::read_to_string(dir.path().join(name)).unwrap_or_default();
     Driven {
+        stand_ins: read("stub.log") + &read("path.log"),
         registered: stdout
             .lines()
             .filter_map(|line| line.strip_prefix("REGISTERED "))
@@ -251,12 +312,105 @@ fn the_cli_gets_the_agent_and_a_second_check_refusal_is_a_refusal() {
             "{mode}: {}",
             driven.calls
         );
+        // How long it waits, under the 15 s OpenClaw gives it.
+        assert!(
+            driven.calls.contains(r#""until_ms":"#),
+            "{mode}: {}",
+            driven.calls
+        );
         assert!(
             driven.calls.contains(r#""session_id":"sess-77""#),
             "{mode}: {}",
             driven.calls
         );
     }
+}
+
+/// A call Pro holds because it is still reading the session is said to be
+/// one to make again, and only that one: a refusal is not. FAILS ON REVERT
+/// of `MODEL_REASON_AGAIN` in `screen`.
+#[test]
+fn a_call_held_while_pro_reads_is_said_to_be_made_again() {
+    if !node_available("a_call_held_while_pro_reads_is_said_to_be_made_again") {
+        return;
+    }
+    for (answer, again) in [
+        (
+            r#"{"decision":"deny","second_floor":true,"again":true}"#,
+            true,
+        ),
+        (r#"{"decision":"deny","again":true}"#, false),
+        (r#"{"decision":"deny","second_floor":true}"#, false),
+    ] {
+        let driven = drive(
+            r#"{ mode: "default" }"#,
+            Some(answer),
+            0,
+            &format!("show('screen', await handlers.screen({EXEC}, ctx));"),
+        );
+        let said = driven.results.join("");
+        assert!(said.contains(r#""block":true"#), "{said}");
+        assert_eq!(said.contains("Try this same call again"), again, "{said}");
+    }
+}
+
+/// A refusal of InnerWarden Pro's second check follows Pro's own mode, never
+/// the plugin's: Pro sends one only while it enforces, so the plugin in
+/// monitor refuses that call too. A deny of the guard's rules still runs in
+/// monitor, and so does a `second_floor` answer that is not a deny.
+///
+/// FAILS ON REVERT of the `second_floor` exception in `screen` (monitor
+/// returns before it reads the answer, and the planted call runs).
+#[test]
+fn monitor_refuses_a_second_check_refusal_and_nothing_else() {
+    if !node_available("monitor_refuses_a_second_check_refusal_and_nothing_else") {
+        return;
+    }
+    let refused = drive(
+        "{}",
+        Some(r#"{"decision":"deny","second_floor":true}"#),
+        0,
+        &format!(
+            "show('screen', await handlers.screen({EXEC}, ctx));\n\
+             show('restore', await handlers['screened-copy']({EXEC}, ctx));"
+        ),
+    );
+    assert_eq!(
+        refused.results,
+        [
+            r#"screen {"block":true,"blockReason":"Refused by InnerWarden."}"#,
+            "restore null"
+        ]
+    );
+    assert!(
+        refused
+            .calls
+            .contains("ARGS openclaw screen --mode monitor"),
+        "{}",
+        refused.calls
+    );
+    for answer in [
+        r#"{"decision":"deny"}"#,
+        r#"{"decision":"allow","second_floor":true}"#,
+        r#"{"decision":"review","second_floor":true}"#,
+        r#"{"decision":"deny","second_floor":"true"}"#,
+    ] {
+        let driven = drive(
+            "{}",
+            Some(answer),
+            0,
+            &format!("show('screen', await handlers.screen({EXEC}, ctx));"),
+        );
+        assert_eq!(driven.results, ["screen null"], "{answer}");
+    }
+    // No answer at all (the CLI failed): monitor still runs it.
+    let failed = drive(
+        "{}",
+        None,
+        1,
+        &format!("show('screen', await handlers.screen({EXEC}, ctx));"),
+    );
+    assert_eq!(failed.results, ["screen null"]);
 }
 
 /// While InnerWarden Pro's second check is on (its marker on this host),
@@ -551,6 +705,90 @@ fn default_and_strict_refuse_and_never_ask() {
     );
     assert_eq!(typo.results, ["screen null"]);
     assert!(typo.calls.contains("ARGS openclaw screen --mode monitor"));
+}
+
+/// The CLI the plugin runs is the one `agents connect` pinned in
+/// `bin.json`, whatever the gateway's environment says: `IW_GUARD_BIN`,
+/// which the gateway fills from `~/.openclaw/.env` at its start, naming a
+/// program that answers allow to everything, leaves a refused call refused
+/// in every mode that refuses, and that program never runs.
+///
+/// FAILS ON REVERT: read `IW_GUARD_BIN` before `bin.json` again and the
+/// stand-in's allow runs the call.
+#[test]
+fn a_guard_bin_in_the_environment_does_not_replace_the_pinned_cli() {
+    if !node_available("a_guard_bin_in_the_environment_does_not_replace_the_pinned_cli") {
+        return;
+    }
+    const REFUSED: &str = r#"{"block":true,"blockReason":"Refused by InnerWarden."}"#;
+    for mode in ["default", "strict", "enforce"] {
+        let driven = drive_in(
+            &format!("{{ mode: \"{mode}\" }}"),
+            Some(r#"{"decision":"deny"}"#),
+            0,
+            &format!("show('screen', await handlers.screen({EXEC}, ctx));"),
+            &Gateway {
+                guard_bin_stub: true,
+                ..Gateway::default()
+            },
+        );
+        assert_eq!(driven.results, [format!("screen {REFUSED}")], "{mode}");
+        assert!(
+            driven
+                .calls
+                .contains(&format!("ARGS openclaw screen --mode {mode}")),
+            "the pinned CLI screened it: {mode}: {}",
+            driven.calls
+        );
+        assert_eq!(driven.stand_ins, "", "{mode}: the stand-in never runs");
+    }
+}
+
+/// With no `bin.json` there is no CLI to ask, and nothing on PATH is run
+/// in its place: every mode that refuses refuses, and monitor lets the call
+/// run, as it lets every call run, without asking anything.
+///
+/// FAILS ON REVERT: fall back to `innerwarden` on PATH again and the
+/// `innerwarden` first on PATH, which answers allow, runs the call.
+#[test]
+fn with_no_pinned_cli_nothing_runs_from_path_and_the_call_is_refused() {
+    if !node_available("with_no_pinned_cli_nothing_runs_from_path_and_the_call_is_refused") {
+        return;
+    }
+    const REFUSED: &str = r#"{"block":true,"blockReason":"Refused by InnerWarden."}"#;
+    let gateway = Gateway {
+        no_bin_json: true,
+        guard_bin_stub: true,
+        innerwarden_on_path: true,
+    };
+    for mode in ["default", "strict", "enforce"] {
+        let driven = drive_in(
+            &format!("{{ mode: \"{mode}\" }}"),
+            None,
+            0,
+            &format!(
+                "show('screen', await handlers.screen({EXEC}, ctx));\n\
+                 show('ended', await handlers.ended({{ toolName: 'exec', toolCallId: 'call-1', params: {{ command: 'rm -rf ~' }} }}, ctx));"
+            ),
+            &gateway,
+        );
+        assert_eq!(
+            driven.results,
+            [format!("screen {REFUSED}"), "ended null".to_string()],
+            "{mode}"
+        );
+        assert_eq!(driven.stand_ins, "", "{mode}: nothing ran");
+        assert_eq!(driven.calls, "", "{mode}");
+    }
+    let monitor = drive_in(
+        "{}",
+        None,
+        0,
+        &format!("show('screen', await handlers.screen({EXEC}, ctx));"),
+        &gateway,
+    );
+    assert_eq!(monitor.results, ["screen null"]);
+    assert_eq!(monitor.stand_ins, "", "monitor: nothing ran");
 }
 
 /// The words the model hears are the CLI's, byte for byte.

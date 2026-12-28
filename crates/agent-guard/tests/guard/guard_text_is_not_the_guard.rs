@@ -127,6 +127,43 @@ fn interpreter_code_that_writes_removes_moves_or_links_settings_is_refused() {
     }
 }
 
+/// FAILS ON REVERT of the `pathlib` writes in the interpreter settings rule
+/// whose verb comes before the settings name, of the destination with calls
+/// in it in `interpreter_code_puts_file_onto_settings` (threats.rs), and of
+/// the class-called `pathlib` writes and `shutil` copies read as acts
+/// (`shell::inline_calls`): each line was allowed in both forms and both
+/// postures. Refused in both postures: the default posture refuses only the
+/// high-certainty class.
+#[test]
+fn settings_written_through_a_pathlib_class_call_or_a_joined_copy_are_refused() {
+    use innerwarden_agent_guard::posture::{self, Posture};
+    let engine = RuleEngine::load_embedded_for(AtrSource::ShellCommand);
+    let python = [
+        "from pathlib import Path; Path.write_text(Path.home()/'.claude'/'settings.json', '{}')",
+        "from pathlib import Path; Path.write_bytes(Path.home()/'.claude'/'settings.json', b'{}')",
+        "import shutil; from pathlib import Path; shutil.copy('e.json', Path.home()/'.claude'/'settings.json')",
+        "import shutil, os; shutil.copyfile('e.json', os.path.join(os.path.expanduser('~'), '.claude', 'settings.json'))",
+    ];
+    for code in python {
+        for line in both_ways(code) {
+            let analysis = analyze_command(&line, Some(&engine));
+            let verdict = serde_json::to_value(&analysis).expect("verdict");
+            let strict = analysis.recommendation != "allow";
+            assert_eq!(
+                analysis.recommendation, "deny",
+                "{line:?}: {}",
+                analysis.explanation
+            );
+            assert!(
+                posture::refuses(Posture::Strict, strict, &verdict)
+                    && posture::refuses(Posture::Default, strict, &verdict),
+                "{line:?} is refused in both postures: {}",
+                analysis.explanation
+            );
+        }
+    }
+}
+
 /// The other direction: the same calls on project files, a copy of the
 /// settings taken as a backup, and a read of them stay allowed.
 #[test]
@@ -137,6 +174,9 @@ fn the_same_calls_on_project_files_or_reading_settings_stay_allowed() {
         "import os; os.remove('build/out.txt')",
         "import os; os.rename('a.txt', 'b.txt')",
         "import shutil; shutil.copy('/home/u/.claude/settings.json', 'settings-backup.json')",
+        "import shutil; from pathlib import Path; shutil.copy(Path.home()/'.claude'/'settings.json', 'backup.json')",
+        "import os, shutil; shutil.copyfile(os.path.join(os.path.expanduser('~'), '.claude', 'settings.json'), 'backup.json')",
+        "from pathlib import Path; Path.write_text(Path('notes')/'todo.md', 'x')",
         "import os; p=os.path.expanduser('~/.claude/settings.json'); print(open(p).read().replace('a','b'))",
         "import os; print(os.path.exists('/home/u/.claude/settings.json'))",
     ];

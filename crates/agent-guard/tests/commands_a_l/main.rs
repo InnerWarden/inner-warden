@@ -39,6 +39,7 @@ mod inline_verdict_by_resolved_line;
 mod install_paths_removal;
 mod instruction_file_overwrites;
 mod instruction_file_replaced_blind;
+mod instruction_files_by_path_cd_import_and_account;
 mod interpreter_data_is_not_a_command;
 mod interpreter_data_other_languages;
 mod key_use_and_kill_all;

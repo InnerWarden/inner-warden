@@ -157,6 +157,18 @@ pub(crate) fn wrapper_blocks(options: &[Option<&str>]) -> Option<bool> {
     }
 }
 
+/// The `--mode` word wiring writes over a wrapper whose options are `there`
+/// (empty for a server not wrapped yet). A word the person wrote that already
+/// does what is asked stays: `strict` or `kill` rewritten as `guard` refuses
+/// less, and nobody asked for it.
+pub(crate) fn mode_word<'a>(there: &[Option<&'a str>], monitor: bool) -> &'a str {
+    let kept = match (wrapper_blocks(there), walk_options(there).mode) {
+        (Some(blocks), Some(Some(word))) if blocks != monitor => Some(word),
+        _ => None,
+    };
+    kept.unwrap_or(if monitor { "advisory" } else { "guard" })
+}
+
 /// True when a server entry is already routed through the guard proxy: its
 /// command is the guard binary and its args contain the proxy command separator.
 fn is_wrapped_server(server: &Value) -> bool {
@@ -584,7 +596,12 @@ fn wrap_server(server: &mut Value, guard_bin: &str, monitor: bool, agent: Option
         .map(|(_, arg)| arg.clone())
         .collect();
     new_args.extend(naming.add.into_iter().map(Value::String));
-    let mode = if monitor { "advisory" } else { "guard" };
+    let there: Vec<Option<&str>> = separator
+        .map(|separator| current_args[1..separator].iter().map(Value::as_str))
+        .into_iter()
+        .flatten()
+        .collect();
+    let mode = mode_word(&there, monitor);
     new_args.extend([json!("--mode"), json!(mode), json!("--"), json!(orig_cmd)]);
     new_args.extend(orig_args);
     if current_command == guard_bin && current_args == new_args {

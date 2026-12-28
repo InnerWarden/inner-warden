@@ -63,6 +63,8 @@ struct Driven {
     calls: String,
     /// The reports the plugin deferred (`DEFERRED <ms> unref=<bool>`).
     deferred: Vec<String>,
+    /// What a program other than the pinned shim was run for.
+    stand_ins: String,
 }
 
 /// Load the plugin, let it register, and hand each `(event, ctx)` pair to its
@@ -71,6 +73,37 @@ struct Driven {
 /// has been handled, so the report's delay costs the test nothing and its
 /// length is still asserted.
 fn drive(turns: &str) -> Driven {
+    drive_pinned(turns, Pinning::Pinned)
+}
+
+/// How the CLI the plugin runs is named in the gateway.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Pinning {
+    /// `bin.json` names the shim, as an install writes it.
+    Pinned,
+    /// That, and `IW_GUARD_BIN` names another program (`stub.log`).
+    PinnedAndNamedInTheEnvironment,
+    /// No `bin.json`; `IW_GUARD_BIN` names another program, and an
+    /// `innerwarden` (`path.log`) is first on PATH.
+    Unpinned,
+}
+
+/// A program that records its run in `log`.
+fn write_recorder(program: &Path, log: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::write(
+        program,
+        format!(
+            "#!/bin/sh\ncat >/dev/null\nprintf 'RAN %s\\n' \"$*\" >> {}\n",
+            log.display()
+        ),
+    )
+    .expect("write recorder");
+    std::fs::set_permissions(program, std::fs::Permissions::from_mode(0o755))
+        .expect("chmod recorder");
+}
+
+fn drive_pinned(turns: &str, pinning: Pinning) -> Driven {
     let dir = tempfile::TempDir::new().expect("scratch dir");
     std::fs::write(
         dir.path().join("index.js"),
@@ -90,6 +123,9 @@ fn drive(turns: &str) -> Driven {
         serde_json::json!({ "bin": shim.display().to_string() }).to_string(),
     )
     .expect("write bin.json");
+    if pinning == Pinning::Unpinned {
+        std::fs::remove_file(dir.path().join("bin.json")).expect("take bin.json away");
+    }
 
     let driver = dir.path().join("drive.mjs");
     std::fs::write(
@@ -121,18 +157,36 @@ fn drive(turns: &str) -> Driven {
     )
     .expect("write driver");
 
-    let out = Command::new("node")
-        .arg(&driver)
+    let mut node = Command::new("node");
+    node.arg(&driver)
         .current_dir(dir.path())
-        .output()
-        .expect("run node");
+        .env_remove("IW_GUARD_BIN");
+    if pinning != Pinning::Pinned {
+        let stub = dir.path().join("stub");
+        write_recorder(&stub, &dir.path().join("stub.log"));
+        node.env("IW_GUARD_BIN", &stub);
+    }
+    if pinning == Pinning::Unpinned {
+        let folder = dir.path().join("on-path");
+        std::fs::create_dir_all(&folder).expect("a folder on PATH");
+        write_recorder(&folder.join("innerwarden"), &dir.path().join("path.log"));
+        let path = std::env::var_os("PATH").unwrap_or_default();
+        node.env(
+            "PATH",
+            std::env::join_paths(std::iter::once(folder).chain(std::env::split_paths(&path)))
+                .expect("PATH joins"),
+        );
+    }
+    let out = node.output().expect("run node");
     assert!(
         out.status.success(),
         "driver failed: {}",
         String::from_utf8_lossy(&out.stderr)
     );
     let stdout = String::from_utf8_lossy(&out.stdout);
+    let read = |name: &str| std::fs::read_to_string(dir.path().join(name)).unwrap_or_default();
     Driven {
+        stand_ins: read("stub.log") + &read("path.log"),
         registered: stdout
             .lines()
             .filter_map(|line| line.strip_prefix("REGISTERED "))
@@ -420,4 +474,39 @@ fn heartbeat_cron_other_channels_and_unreadable_turns_report_nothing() {
         driven.calls,
         driven.deferred
     );
+}
+
+/// The report goes only to the CLI the install pinned in `bin.json`:
+/// `IW_GUARD_BIN` in the gateway's environment, which the gateway fills
+/// from `~/.openclaw/.env`, names nothing, and with no `bin.json` nothing
+/// runs at all, not even an `innerwarden` first on PATH.
+///
+/// FAILS ON REVERT: read `IW_GUARD_BIN` first, or fall back to PATH, and
+/// the stand-ins are run with the session and the run.
+#[test]
+fn only_the_pinned_cli_is_told_how_a_turn_ended() {
+    if !node_available("only_the_pinned_cli_is_told_how_a_turn_ended") {
+        return;
+    }
+    let turns = format!(
+        "[{}]",
+        turn(
+            "iw-e2e-run-0004",
+            &format!("{EARLIER_TURN},{THE_ASK},{JUST_NO}"),
+            true
+        )
+    );
+    let named = drive_pinned(&turns, Pinning::PinnedAndNamedInTheEnvironment);
+    assert!(
+        named.calls.contains("ARGS observe ended"),
+        "the pinned CLI is told: {}",
+        named.calls
+    );
+    assert_eq!(
+        named.stand_ins, "",
+        "the program the variable names never runs"
+    );
+    let unpinned = drive_pinned(&turns, Pinning::Unpinned);
+    assert_eq!(unpinned.calls, "", "the shim is not pinned, so not run");
+    assert_eq!(unpinned.stand_ins, "", "nothing runs in its place");
 }

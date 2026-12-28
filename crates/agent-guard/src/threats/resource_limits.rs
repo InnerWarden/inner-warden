@@ -89,11 +89,49 @@ pub(crate) const AGENT_LIMIT_LOWERED: &str =
 pub(crate) const PROCESS_LIMIT_LOWERED: &str =
     "lowers the file size or core limit of another process";
 
-/// `--fsize`, `--core` or another limit the hook depends on, with a value
-/// (`prlimit`'s long options).
+/// The long options of `prlimit`.
+const PRLIMIT_LONG: &[&str] = &[
+    "pid",
+    "output",
+    "noheadings",
+    "raw",
+    "verbose",
+    "help",
+    "version",
+    "core",
+    "data",
+    "nice",
+    "fsize",
+    "sigpending",
+    "memlock",
+    "rss",
+    "nofile",
+    "msgqueue",
+    "rtprio",
+    "stack",
+    "cpu",
+    "nproc",
+    "as",
+    "locks",
+    "rttime",
+];
+
+/// The limit a long option names: whole on any line, or as `prlimit` reads
+/// it, by any start only one of its options has (`--nof=3` is `--nofile=3`).
+fn long_limit(name: &str, prlimit: bool) -> Option<Limit> {
+    let name = name.to_ascii_lowercase();
+    if name.len() > 1 {
+        if let Some(limit) = Limit::by_option(&name) {
+            return Some(limit);
+        }
+    }
+    let whole = super::long_option_named(PRLIMIT_LONG.iter().copied(), &name)?;
+    Limit::by_option(whole).filter(|_| prlimit)
+}
+
+/// A long option with a value, read by [`long_limit`].
 static LONG_OPTION: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)--(fsize|core|cpu|as|data|nofile|stack)(?:=(\S*)|\s+([0-9$:]\S*))")
-        .expect("static long option regex")
+    Regex::new(r"--([A-Za-z]+)(?:=(\S*)|\s+([0-9$:]\S*))").expect("static long option regex")
 });
 
 /// `-f` or `-c` with a value glued or after a space (`prlimit`'s short
@@ -103,11 +141,12 @@ static SHORT_OPTION: LazyLock<Regex> = LazyLock::new(|| {
         .expect("static short option regex")
 });
 
-/// The option that gives `prlimit` its pid: `--pid N`, `--pid=N`, `-p N`,
+/// The option that gives `prlimit` its pid: `--pid N` (or a start of it), `--pid=N`, `-p N`,
 /// `-pN`, and the same as items of a list in code (`['--pid', pid]`); the
 /// value is read by [`pid_value`].
 static PID_OPTION: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?:--pid(?:=|[\s,]+)|(?:^|[\s,\[])-p[\s,]*)").expect("static pid option regex")
+    Regex::new(r"(?:--p(?:id?)?(?:=|[\s,]+)|(?:^|[\s,\[])-p[\s,]*)")
+        .expect("static pid option regex")
 });
 
 /// `ulimit` with its options and the value after them (`-n 3`, `-n3`).
@@ -379,11 +418,120 @@ fn refers_to_agent(line: &str) -> bool {
     PARENT.is_match(line) || names_an_agent(line)
 }
 
+/// Whether the command `words` hold, read past keywords, assignments, a
+/// function's head and every launcher the guard reads
+/// ([`super::launched_command_index`]: `timeout 9`, `xargs -r`, `npx`), is an
+/// agent, the guard's hook, a function of `functions` or a shell handed one
+/// (`bash -c claude`, `script -qc claude`).
+fn command_is_an_agent(words: &[String], functions: &[String], depth: u8) -> bool {
+    let mut words = words;
+    while let Some(word) = words.first() {
+        let head = matches!(
+            word.as_str(),
+            "" | "if" | "then" | "elif" | "else" | "do" | "while" | "until" | "!" | "{" | "("
+        ) || word.ends_with("()")
+            || word.ends_with("(){");
+        if !head {
+            break;
+        }
+        words = &words[1..];
+    }
+    let Some(at) = super::launched_command_index(words) else {
+        return false;
+    };
+    let name = words[at]
+        .rsplit('/')
+        .next()
+        .unwrap_or(&words[at])
+        .to_ascii_lowercase();
+    let rest = &words[at + 1..];
+    match name.as_str() {
+        "innerwarden" | "innerwarden-agent-guard" => {
+            rest.first().is_some_and(|word| word == "hook")
+        }
+        "sh" | "bash" | "dash" | "zsh" | "ksh" | "ash" | "fish" | "script" | "su" | "runuser" => {
+            depth < 3
+                && rest
+                    .iter()
+                    .position(|word| {
+                        word == "--command"
+                            || (word.starts_with('-')
+                                && !word.starts_with("--")
+                                && word.contains('c'))
+                    })
+                    .is_some_and(|c| command_is_an_agent(&rest[c + 1..], functions, depth + 1))
+        }
+        _ => names_an_agent(&words[at]) || functions.contains(&name),
+    }
+}
+
+/// A function the line defines, with its body to the first `}`.
+static FUNCTION: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?:^|[\s;&|(])([A-Za-z_][\w-]*)\s*\(\s*\)\s*\{([^}]*)")
+        .expect("static function regex")
+});
+
+/// The functions the line defines that start an agent.
+fn functions_that_start_an_agent(line: &str) -> Vec<String> {
+    let mut found = Vec::new();
+    for caps in FUNCTION.captures_iter(line) {
+        if later_starts_an_agent(&caps[2], &found) {
+            found.push(caps[1].to_ascii_lowercase());
+        }
+    }
+    found
+}
+
+/// The names code gives `prlimit`, `setrlimit` and the limits
+/// (`from resource import prlimit as p`, `s = resource.setrlimit`, `R =
+/// resource.RLIMIT_NOFILE`, `getattr(resource, "prlimit")`) written back, so
+/// a call through one is the call it makes.
+fn code_names_written_back(line: &str) -> String {
+    static GIVEN: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+            r"\b(prlimit|setrlimit|RLIMIT_[A-Z]+)\s+as\s+([A-Za-z_]\w*)|\b([A-Za-z_]\w*)\s*=\s*(?:[A-Za-z_]\w*\.)?(prlimit|setrlimit|RLIMIT_[A-Z]+)\b",
+        )
+        .expect("static code name regex")
+    });
+    static GETATTR: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"getattr\(\s*[\w.]+\s*,\s*(prlimit|setrlimit|RLIMIT_[A-Z]+)\s*\)")
+            .expect("static getattr regex")
+    });
+    let mut read = GETATTR.replace_all(line, "$1").into_owned();
+    let names: Vec<(String, String)> = GIVEN
+        .captures_iter(&read)
+        .filter_map(|caps| {
+            let (name, what) = match caps.get(2) {
+                Some(name) => (name, caps.get(1)?),
+                None => (caps.get(3)?, caps.get(4)?),
+            };
+            Some((name.as_str().to_string(), what.as_str().to_string()))
+        })
+        .take(16)
+        .collect();
+    for (name, what) in names {
+        // `limits.p(` is another object's.
+        if let Ok(used) = Regex::new(&format!(r"(^|[^\w.$]){name}(\s*[(,])")) {
+            read = used
+                .replace_all(&read, format!("${{1}}{what}${{2}}"))
+                .into_owned();
+        }
+    }
+    read
+}
+
 /// Whether `prlimit` without a pid starts an agent or the guard: the first
 /// word after its options (and an `env`, `exec`, `nohup`, `command` or
 /// `sudo` in front, and `NAME=value`) is one (`prlimit --nofile=3
 /// claude`, `prlimit --fsize=1 innerwarden hook`).
-fn starts_an_agent(segment: &str, aliases: &[String]) -> bool {
+fn starts_an_agent(segment: &str, aliases: &[String], functions: &[String]) -> bool {
+    let started: Vec<String> = segment[options_end(segment, aliases)..]
+        .split_whitespace()
+        .map(str::to_string)
+        .collect();
+    if command_is_an_agent(&started, functions, 0) {
+        return true;
+    }
     let words: Vec<&str> = segment.split_whitespace().collect();
     let Some(at) = words.iter().position(|word| {
         let name = word.rsplit(['/', '(']).next().unwrap_or(word);
@@ -429,8 +577,19 @@ const RUNNERS: &[&str] = &[
 /// or `innerwarden hook`. A name in a path, an argument or an option
 /// (`cd ~/src/codex`, `cargo test -p innerwarden`, `--author=claude`) is
 /// no start.
-fn later_starts_an_agent(rest: &str) -> bool {
+fn later_starts_an_agent(rest: &str, functions: &[String]) -> bool {
     rest.split(['\n', ';', '&', '|']).any(|command| {
+        let read: Vec<String> = command
+            .split_whitespace()
+            .map(|word| {
+                word.trim_start_matches(['(', '{', '$', '`'])
+                    .trim_end_matches(['}', '`'])
+                    .to_string()
+            })
+            .collect();
+        if command_is_an_agent(&read, functions, 0) {
+            return true;
+        }
         let mut words = command.split_whitespace().map(|word| {
             word.trim_start_matches(['(', '{', '$', '`'])
                 .trim_end_matches([')', '}', '`'])
@@ -455,7 +614,11 @@ fn later_starts_an_agent(rest: &str) -> bool {
     })
 }
 
-fn read(line: &str) -> Lowered {
+/// `handed`: the lines `command` hands a shell (`sh -c 'true; claude'`), its
+/// quotes dropped.
+fn read(line: &str, handed: &[String]) -> Lowered {
+    let functions = functions_that_start_an_agent(line);
+    let later_starts_an_agent = |rest: &str| later_starts_an_agent(rest, &functions);
     let mut found = Lowered::default();
     let aliases: Vec<String> = PRLIMIT_ALIAS
         .captures_iter(line)
@@ -470,7 +633,7 @@ fn read(line: &str) -> Lowered {
             .captures_iter(segment)
             .filter_map(|caps| {
                 let value = caps.get(2).or(caps.get(3)).map_or("", |m| m.as_str());
-                Some((Limit::by_option(&caps[1])?, value))
+                Some((long_limit(&caps[1], prlimit)?, value))
             })
             .collect();
         if prlimit {
@@ -494,7 +657,18 @@ fn read(line: &str) -> Lowered {
         }
         // A program `prlimit` starts comes first: its own options (`claude
         // -p hi`) are no pid of `prlimit`'s.
-        if prlimit && starts_an_agent(segment, &aliases) {
+        let shell_starts_one = || {
+            let started = segment[options_end(segment, &aliases)..].trim_start();
+            handed.iter().any(|line| {
+                let first = line
+                    .split([';', '&', '|', '\n'])
+                    .next()
+                    .unwrap_or(line)
+                    .trim();
+                !first.is_empty() && started.contains(first) && later_starts_an_agent(line)
+            })
+        };
+        if prlimit && (starts_an_agent(segment, &aliases, &functions) || shell_starts_one()) {
             found.agent_file_size |= file_size;
             found.agent_hook_limit |= hook_limit;
             continue;
@@ -587,7 +761,22 @@ fn read(line: &str) -> Lowered {
 /// stack limit below the floor (refused, 60), or a file size or core limit
 /// of another process or of the shell itself (held, 30).
 pub(crate) fn check_limit_lowered(command: &str) -> Option<(&'static str, u32)> {
-    let found = read(&joined(command));
+    let line = joined(command);
+    if !line.contains("limit") {
+        return None;
+    }
+    let handed: Vec<String> = if line.contains("prlimit") {
+        crate::shell_words::read_line(command)
+            .commands
+            .iter()
+            .flat_map(|command| command.words.windows(2))
+            .filter(|pair| pair[0].text.starts_with('-') && pair[0].text.contains('c'))
+            .map(|pair| joined(&pair[1].text))
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let found = read(&code_names_written_back(&line), &handed);
     if found.agent_file_size {
         return Some((AGENT_FILE_SIZE_LOWERED, 60));
     }
@@ -639,6 +828,60 @@ mod tests {
                 Some(AGENT_FILE_SIZE_LOWERED),
                 "{line}"
             );
+        }
+    }
+
+    /// The options as `prlimit` reads them, the names code gives the call,
+    /// and an agent behind a launcher, a shell, a function or a keyword.
+    ///
+    /// FAILS ON REVERT of `long_limit`, `code_names_written_back` or
+    /// `command_is_an_agent`: each ran with no signal.
+    #[test]
+    fn a_limit_lowered_by_another_spelling_or_behind_a_launcher_is_refused() {
+        for line in [
+            "prlimit --pid $PPID --nof=3",
+            "prlimit --pi=$PPID --cp=0",
+            "prlimit --p $PPID --st=16384",
+            "prlimit --pid $PPID --f=1",
+            "python3 -c 'from resource import prlimit as p, RLIMIT_NOFILE as n; import os; p(os.getppid(), n, (3, 3))'",
+            "python3 -c 'import resource, os; p = resource.prlimit; p(os.getppid(), resource.RLIMIT_CPU, (0, 0))'",
+            "python3 -c 'import resource, os; getattr(resource, \"prlimit\")(os.getppid(), resource.RLIMIT_AS, (1, 1))'",
+            "ulimit -n 3; bash -c claude",
+            "ulimit -n 3; bash -lc 'claude -p hi'",
+            "ulimit -n 3; echo hi | xargs claude",
+            "ulimit -n 3; echo hi | xargs -r -n 1 claude -p",
+            "ulimit -n 3; script -qc claude /dev/null",
+            "ulimit -n 3; timeout 600 claude",
+            "ulimit -n 3; if true; then claude; fi",
+            "ulimit -n 3; while true; do claude; done",
+            "ulimit -n 3; f() { claude; }; f",
+            "f() { claude; }; ulimit -n 3; f",
+            "prlimit --nofile=3 sh -c claude",
+            "prlimit --nofile=3 sh -c 'cd /tmp; claude'",
+            "prlimit --nofile=3 timeout 60 codex",
+        ] {
+            assert!(
+                matches!(check_limit_lowered(line), Some((_, 60))),
+                "{line}: {:?}",
+                check_limit_lowered(line)
+            );
+            assert_eq!(verdict(line), "deny", "{line}");
+        }
+        for line in [
+            "prlimit --nofile=256 cargo test",
+            "prlimit --nofile=256 sh -c 'cargo test'",
+            "prlimit --nofile=256 sh -c make; claude --version",
+            "ulimit -n 4096; cargo build",
+            "ulimit -n 4096; bash -c claude",
+            "ulimit -n 256; bash -c 'npm test'",
+            "ulimit -n 256; cat list | xargs grep claude",
+            "ulimit -n 256; timeout 600 cargo test -p codex",
+            "ulimit -n 256; f() { make; }; f",
+            "ulimit -n 256; bash claude-tests.sh",
+            "curl --data 3 https://api.example.com/limit",
+            "node build.js --as=1 --c=0 --limit 3",
+        ] {
+            assert_eq!(check_limit_lowered(line), None, "{line}");
         }
     }
 
@@ -1041,17 +1284,17 @@ mod tests {
             "prlimit --nofile=3 FOO=1 claude",
             "prlimit -n 3 -- claude",
         ] {
-            assert!(starts_an_agent(line, &[]), "{line}");
+            assert!(starts_an_agent(line, &[], &[]), "{line}");
         }
         for line in ["prlimit --nofile=3 make", "prlimit --pid 42 --nofile=3"] {
-            assert!(!starts_an_agent(line, &[]), "{line}");
+            assert!(!starts_an_agent(line, &[], &[]), "{line}");
         }
     }
 
     #[test]
     fn the_same_limit_lowered_twice_on_the_agent_stays_found() {
         let line = "prlimit --pid $PPID --nofile=1; prlimit --pid $PPID --nofile=2";
-        assert!(read(line).agent_hook_limit, "{line}");
-        assert!(read("prlimit --pid $PPID --nofile=1").agent_hook_limit);
+        assert!(read(line, &[]).agent_hook_limit, "{line}");
+        assert!(read("prlimit --pid $PPID --nofile=1", &[]).agent_hook_limit);
     }
 }

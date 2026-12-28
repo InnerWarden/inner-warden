@@ -54,7 +54,7 @@ such as `openclaw`). `innerwarden agents connect <agent>` writes both into every
 server it wraps, so each decision says which agent asked; a label you set
 yourself is kept. The name is declared by the configuration it is written in,
 not proven. Wiring written by an earlier release names no agent: running the
-same `agents connect` again, in the same mode (`--monitor` if it only records),
+same `agents connect` again keeps the mode it has,
 adds the name and changes nothing else. The dashboard's Agents page offers that
 command when it applies.
 

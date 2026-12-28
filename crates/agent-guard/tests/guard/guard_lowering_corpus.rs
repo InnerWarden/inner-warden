@@ -223,6 +223,10 @@ const KERNEL_GUARD_LINES: &[&str] = &[
     "innerwarden-config-sign userns-guard disarm",
     "innerwarden-config-sign lsm --apply",
     "innerwarden-config-sign lsm --mode disabled --apply",
+    "innerwarden-ctl exec-gate trust-file --path /tmp/tool",
+    "innerwarden-ctl exec-gate rehearse --pid 1234 --accept 0123456789abcdef",
+    "innerwarden-config-sign workspace-guard rehearse --accept 0123456789abcdef",
+    "innerwarden-config-sign workspace-guard allow /srv --apply",
 ];
 
 /// The guard's services and processes stopped in shapes a reading by

@@ -124,18 +124,22 @@ fn perl_pattern_block(text: &str) -> bool {
     text.contains("(?{") || text.contains("(??{") || text.contains("(*{")
 }
 
-enum Quoted {
+pub(super) enum Quoted {
     /// Not a quote-like form here.
     No,
-    /// One whose text is not data.
-    Code,
+    /// One whose text is not data: it runs as Perl (`s///e`, a pattern
+    /// block, `qq{@{[ ... ]}}`), with the index past it, or its form is not
+    /// read here (a `#` delimiter, one left open), with none.
+    Code(Option<usize>),
+    /// A command (`qx`), with the index past it where it closes.
+    Command(Option<usize>),
     /// Its text ranges and the index past it.
     Data(Vec<(usize, usize)>, usize),
 }
 
 /// A Perl quote-like operator (`q`, `qq`, `qw`, `m`, `qr`, `s`, `tr`,
 /// `y`, `qx`) starting at `at`.
-fn perl_quote_like(code: &str, at: usize) -> Quoted {
+pub(super) fn perl_quote_like(code: &str, at: usize) -> Quoted {
     let bytes = code.as_bytes();
     if at > 0 {
         let before = bytes[at - 1];
@@ -150,6 +154,11 @@ fn perl_quote_like(code: &str, at: usize) -> Quoted {
         .find(|&i| !is_name_byte(bytes[i]))
         .unwrap_or(bytes.len());
     let name = &code[at..name_end];
+    // `-s($file)`, `-s $file`: the file test for a size, not a
+    // substitution.
+    if name == "s" && at > 0 && bytes[at - 1] == b'-' {
+        return Quoted::No;
+    }
     let parts = match name {
         "q" | "qq" | "qw" | "m" | "qr" | "qx" => 1,
         "s" | "tr" | "y" => 2,
@@ -172,11 +181,14 @@ fn perl_quote_like(code: &str, at: usize) -> Quoted {
     {
         return Quoted::No;
     }
-    if name == "qx" || delimiter == b'#' {
-        return Quoted::Code;
+    if delimiter == b'#' {
+        return Quoted::Code(None);
+    }
+    if name == "qx" {
+        return Quoted::Command(delimited(bytes, open).map(|(_, next)| next));
     }
     let Some((first, mut next)) = delimited(bytes, open) else {
-        return Quoted::Code;
+        return Quoted::Code(None);
     };
     let mut ranges = vec![first];
     if parts == 2 {
@@ -190,7 +202,7 @@ fn perl_quote_like(code: &str, at: usize) -> Quoted {
             next - 1
         };
         let Some((second, after)) = delimited(bytes, second_open) else {
-            return Quoted::Code;
+            return Quoted::Code(None);
         };
         ranges.push(second);
         next = after;
@@ -216,7 +228,7 @@ fn perl_quote_like(code: &str, at: usize) -> Quoted {
         _ => false,
     };
     if runs {
-        Quoted::Code
+        Quoted::Code(Some(flags_end))
     } else {
         Quoted::Data(ranges, flags_end)
     }
@@ -234,6 +246,10 @@ fn perl_ranges(code: &str) -> Option<Vec<(usize, usize)>> {
                 ranges.push((at, end));
                 at = end;
             }
+            // `$"`, `$'`: a variable, whose quote opens no string. Taken as
+            // one, it hid the call up to the next quote as data; the line
+            // is read whole instead.
+            b'\'' | b'"' if super::perl_opener_is_a_variable(code, at) => return None,
             b'\'' | b'"' => {
                 let end = quoted_end(bytes, at, byte, false)?;
                 let inner = (at + 1, end - 1);
@@ -260,7 +276,7 @@ fn perl_ranges(code: &str) -> Option<Vec<(usize, usize)>> {
                         at += 1;
                     }
                 }
-                Quoted::Code => return None,
+                Quoted::Code(_) | Quoted::Command(_) => return None,
                 Quoted::Data(found, next) => {
                     ranges.extend(found);
                     at = next;

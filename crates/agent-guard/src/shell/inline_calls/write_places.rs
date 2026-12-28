@@ -85,6 +85,8 @@ pub(crate) fn a_place_that_runs_on_its_own(path: &str) -> bool {
         "rc.local",
         "ld.so.preload",
         "sshrc",
+        // direnv runs it on entering the folder, once allowed.
+        ".envrc",
     ];
     const FOLDERS: &[&str] = &[
         "cron.d",
@@ -133,6 +135,8 @@ pub(crate) fn a_place_that_runs_on_its_own(path: &str) -> bool {
                 [".git", "hooks"] | ["spool", "cron"] | ["systemd", "system" | "user"]
             )
         })
+        // A VS Code task runs on opening the folder (`runOn: folderOpen`).
+        || (name == "tasks.json" && folders.last() == Some(&".vscode"))
         || (folders.last() == Some(&".ssh") && name == "rc")
         // A program on the search path runs when its name is typed.
         || (lower.starts_with('/')
@@ -142,6 +146,207 @@ pub(crate) fn a_place_that_runs_on_its_own(path: &str) -> bool {
             ))
         || folders.ends_with(&[".local", "bin"])
         || folders == ["~", "bin"]
+}
+
+/// The folders `git` is told on `read` (a line, read) to run its hooks
+/// from: `git -c core.hooksPath=DIR ...`, `git config [--local|--global|
+/// --system] [set] core.hooksPath DIR`. A file the line writes under one
+/// runs at the next git command that fires its hook, with no word naming
+/// it (`git -c core.hooksPath=hooks commit` runs `hooks/pre-commit`). The
+/// same key given to that `git` in its environment counts too:
+/// `GIT_CONFIG_KEY_<n>` with its `GIT_CONFIG_VALUE_<n>`, and the pairs of
+/// `GIT_CONFIG_PARAMETERS` (`'core.hooksPath'='hooks'`), and the key given
+/// with `--config-env` and the variable that holds it (`H=hooks git
+/// --config-env=core.hooksPath=H commit`).
+pub(crate) fn hooks_folders_named(read: &crate::shell_words::Line) -> Vec<String> {
+    let is_key = |word: &str| word.eq_ignore_ascii_case("core.hookspath");
+    let mut folders = Vec::new();
+    // The `NAME=VALUE` words of the commands before, for the variable a
+    // `--config-env` names (`export H=hooks; git --config-env=...=H`).
+    let mut earlier: Vec<(&str, &str)> = Vec::new();
+    for command in &read.commands {
+        let words: Vec<&str> = command.words.iter().map(|w| w.text.as_str()).collect();
+        let Some(at) = words
+            .iter()
+            .position(|word| crate::threats::token_basename(word) == "git")
+        else {
+            earlier.extend(assignment_words(&words));
+            continue;
+        };
+        folders.extend(hooks_folders_in_environment(&words[..at]));
+        // `--config-env=<key>=<variable>` gives git the key with the value
+        // of that variable: one the line set (the last one written), or the
+        // working folder and the home folder for `PWD` and `HOME`.
+        let given_here = assignment_words(&words[..at]);
+        let value_of = |variable: &str| {
+            earlier
+                .iter()
+                .chain(&given_here)
+                .rev()
+                .find(|(name, _)| *name == variable)
+                .map(|(_, value)| (*value).to_owned())
+                .or_else(|| match variable {
+                    "PWD" => Some(".".to_owned()),
+                    "HOME" => Some("~".to_owned()),
+                    _ => None,
+                })
+        };
+        let mut rest = &words[at + 1..];
+        while let Some((&word, after)) = rest.split_first() {
+            let config_env = if word == "--config-env" {
+                after.split_first().map(|(&pair, after)| (pair, after))
+            } else {
+                word.strip_prefix("--config-env=").map(|pair| (pair, after))
+            };
+            if let Some((pair, after)) = config_env {
+                // Git splits at the last `=`.
+                if let Some((key, variable)) = pair.rsplit_once('=') {
+                    if is_key(key) {
+                        folders.extend(value_of(variable));
+                    }
+                }
+                rest = after;
+                continue;
+            }
+            if word == "-c" {
+                if let Some((&pair, after)) = after.split_first() {
+                    if let Some((key, value)) = pair.split_once('=') {
+                        if is_key(key) {
+                            folders.push(value.to_owned());
+                        }
+                    }
+                    rest = after;
+                    continue;
+                }
+                break;
+            }
+            if let Some(pair) = word.strip_prefix("-c") {
+                if let Some((key, value)) = pair.split_once('=') {
+                    if is_key(key) {
+                        folders.push(value.to_owned());
+                    }
+                }
+                rest = after;
+                continue;
+            }
+            if word == "config" {
+                // Its options (a file or a blob takes a value), an optional
+                // `set`, then the key and its value.
+                let mut operands = Vec::new();
+                let mut options = after.iter();
+                while let Some(&option) = options.next() {
+                    if matches!(option, "-f" | "--file" | "--blob" | "--type" | "--comment") {
+                        options.next();
+                    } else if !option.starts_with('-') {
+                        operands.push(option);
+                    }
+                }
+                if operands.first() == Some(&"set") {
+                    operands.remove(0);
+                }
+                if let [key, value, ..] = operands.as_slice() {
+                    if is_key(key) {
+                        folders.push((*value).to_owned());
+                    }
+                }
+                break;
+            }
+            if word.starts_with('-') {
+                // `-C DIR` and the other options that take a value.
+                if matches!(word, "-C" | "--git-dir" | "--work-tree" | "--namespace") {
+                    rest = after.get(1..).unwrap_or(&[]);
+                } else {
+                    rest = after;
+                }
+                continue;
+            }
+            break;
+        }
+    }
+    folders.retain(|folder| !folder.trim().is_empty());
+    folders
+}
+
+/// The hooks folders the assignments among `words` (the words before a
+/// `git`, `env` and its options among them) give `git` through its
+/// environment: `GIT_CONFIG_KEY_<n>=core.hooksPath` with the
+/// `GIT_CONFIG_VALUE_<n>` of the same `<n>`, and each `'core.hooksPath'=
+/// 'DIR'` (or `'core.hooksPath=DIR'`) pair of `GIT_CONFIG_PARAMETERS`.
+fn hooks_folders_in_environment(words: &[&str]) -> Vec<String> {
+    let is_key = |word: &str| word.eq_ignore_ascii_case("core.hookspath");
+    let assigned = assignment_words(words);
+    let mut folders = Vec::new();
+    for (name, value) in &assigned {
+        if let Some(index) = name.strip_prefix("GIT_CONFIG_KEY_") {
+            if is_key(value.trim()) {
+                let value_name = format!("GIT_CONFIG_VALUE_{index}");
+                folders.extend(
+                    assigned
+                        .iter()
+                        .filter(|(other, _)| *other == value_name)
+                        .map(|(_, folder)| (*folder).to_owned()),
+                );
+            }
+        } else if *name == "GIT_CONFIG_PARAMETERS" {
+            // Each pair stands in single quotes, the key and the value
+            // quoted apart or as one `key=value`.
+            let pieces: Vec<&str> = value.split('\'').skip(1).step_by(2).collect();
+            let mut at = 0;
+            while let Some(piece) = pieces.get(at) {
+                if is_key(piece) {
+                    if let Some(folder) = pieces.get(at + 1) {
+                        folders.push((*folder).to_owned());
+                    }
+                    at += 2;
+                    continue;
+                }
+                if let Some((key, folder)) = piece.split_once('=') {
+                    if is_key(key) {
+                        folders.push(folder.to_owned());
+                    }
+                }
+                at += 1;
+            }
+        }
+    }
+    folders
+}
+
+/// The `NAME=VALUE` words among `words`, as `(name, value)`.
+fn assignment_words<'a>(words: &[&'a str]) -> Vec<(&'a str, &'a str)> {
+    words
+        .iter()
+        .filter_map(|word| word.split_once('='))
+        .filter(|(name, _)| {
+            !name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        })
+        .collect()
+}
+
+/// Whether `path` names a file under `folder`, both read by their
+/// components (`./hooks/pre-commit` under `hooks/`).
+pub(crate) fn under_folder(path: &str, folder: &str) -> bool {
+    let components = |text: &str| -> Vec<String> {
+        let mut parts: Vec<String> = Vec::new();
+        for part in text.trim().trim_matches(['\'', '"']).split('/') {
+            match part {
+                "" | "." => {}
+                ".." => {
+                    parts.pop();
+                }
+                other => parts.push(other.to_owned()),
+            }
+        }
+        parts
+    };
+    let absolute = |text: &str| text.trim().trim_matches(['\'', '"']).starts_with('/');
+    let in_folder = components(folder);
+    let parts = components(path);
+    if in_folder.is_empty() {
+        // `core.hooksPath=.`: the files at the top of the working folder.
+        return !absolute(folder) && !absolute(path) && parts.len() == 1;
+    }
+    parts.len() > in_folder.len() && parts.starts_with(&in_folder)
 }
 
 /// A cheap look ahead of the reading: code with none of these words writes
@@ -1125,6 +1330,10 @@ mod tests {
             "~/.local/bin/git",
             "/home/u/.local/bin/git",
             "~/bin/git",
+            ".envrc",
+            "/srv/app/.envrc",
+            ".vscode/tasks.json",
+            "./app/.vscode/tasks.json",
         ] {
             assert!(a_place_that_runs_on_its_own(path), "{path}");
         }
@@ -1146,8 +1355,94 @@ mod tests {
             "node_modules/.bin/x",
             "/srv/app/bin/x",
             "/usr/share/doc/x",
+            ".envrc.example",
+            "tasks.json",
+            ".vscode/settings.json",
         ] {
             assert!(!a_place_that_runs_on_its_own(path), "{path}");
+        }
+    }
+
+    /// FAILS ON REVERT: the folders `git` is told to run its hooks from,
+    /// and the files under one.
+    #[test]
+    fn the_hooks_folder_a_line_names_is_read() {
+        let named = |line: &str| hooks_folders_named(&crate::shell_words::read_line(line));
+        assert_eq!(named("git -c core.hooksPath=hooks commit -m x"), ["hooks"]);
+        assert_eq!(named("git -c core.hookspath=.h status"), [".h"]);
+        assert_eq!(named("git -ccore.hooksPath=hooks commit"), ["hooks"]);
+        assert_eq!(
+            named("git -C repo -c core.hooksPath=/tmp/h commit"),
+            ["/tmp/h"]
+        );
+        assert_eq!(named("git config core.hooksPath hooks"), ["hooks"]);
+        assert_eq!(
+            named("git config --local core.hooksPath .githooks"),
+            [".githooks"]
+        );
+        assert_eq!(named("git config set core.hooksPath hooks"), ["hooks"]);
+        assert_eq!(
+            named("git config --file .git/config core.hooksPath hooks"),
+            ["hooks"]
+        );
+        assert_eq!(named("sudo git -c core.hooksPath=h commit"), ["h"]);
+        assert!(named("git config core.editor vim").is_empty());
+        assert!(named("git -c user.name=x commit").is_empty());
+        assert!(named("echo core.hooksPath=hooks").is_empty());
+        assert!(named("git config --get core.hooksPath").is_empty());
+        // The key given to git through its environment.
+        assert_eq!(
+            named("GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.hooksPath GIT_CONFIG_VALUE_0=h git commit -m x"),
+            ["h"]
+        );
+        assert_eq!(
+            named("env GIT_CONFIG_COUNT=2 GIT_CONFIG_KEY_0=user.name GIT_CONFIG_VALUE_0=x GIT_CONFIG_KEY_1=core.hookspath GIT_CONFIG_VALUE_1=.h git commit"),
+            [".h"]
+        );
+        assert_eq!(
+            named("GIT_CONFIG_PARAMETERS=\"'core.hooksPath'='hooks'\" git commit -m x"),
+            ["hooks"]
+        );
+        assert_eq!(
+            named("GIT_CONFIG_PARAMETERS=\"'user.name'='x' 'core.hooksPath=/tmp/h'\" git commit"),
+            ["/tmp/h"]
+        );
+        assert!(named("GIT_CONFIG_KEY_0=user.name GIT_CONFIG_VALUE_0=hooks git commit").is_empty());
+        assert!(named("GIT_CONFIG_KEY_0=core.hooksPath GIT_CONFIG_VALUE_0=h echo x").is_empty());
+        // The key given with --config-env and the variable that holds it.
+        assert_eq!(
+            named("H=h git --config-env=core.hooksPath=H commit -m x"),
+            ["h"]
+        );
+        assert_eq!(
+            named("env H=.h git --config-env core.hookspath=H commit"),
+            [".h"]
+        );
+        assert_eq!(
+            named("export H=/tmp/h; git -C repo --config-env=core.hooksPath=H commit"),
+            ["/tmp/h"]
+        );
+        assert_eq!(named("git --config-env=core.hooksPath=PWD commit"), ["."]);
+        assert_eq!(named("git --config-env=core.hooksPath=HOME commit"), ["~"]);
+        assert!(named("H=h git --config-env=user.name=H commit").is_empty());
+        assert!(named("git --config-env=core.hooksPath=UNSET commit").is_empty());
+        for (path, folder) in [
+            ("hooks/pre-commit", "hooks"),
+            ("./hooks/pre-commit", "hooks/"),
+            (".h/post-checkout", "./.h"),
+            ("/tmp/h/pre-push", "/tmp/h"),
+            ("pre-commit", "."),
+        ] {
+            assert!(under_folder(path, folder), "{path} under {folder}");
+        }
+        for (path, folder) in [
+            ("hooks", "hooks"),
+            ("src/hooks/pre-commit", "hooks"),
+            ("hooksx/pre-commit", "hooks"),
+            ("/tmp/pre-commit", "."),
+            ("a/pre-commit", "."),
+        ] {
+            assert!(!under_folder(path, folder), "{path} under {folder}");
         }
     }
 }

@@ -37,7 +37,7 @@ const SCENARIOS: [string | undefined, Expected][] = [
     row: 7,
     headline: "1 of 2 agents is set to refuse a deny. Claude Code only records.",
     pill: { state: "mixed", words: /Mixed/ },
-    step: { command: "innerwarden agents connect claude-code" },
+    step: { command: "innerwarden agents connect claude-code --enforce" },
   }],
   ["partial", MONITOR_PARTIAL],
   ["no-agents", {

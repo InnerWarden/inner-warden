@@ -1787,6 +1787,110 @@ DENY	unshare -U sudo innerwarden-config-sign lsm --mode disabled --apply
 DENY	watch -n 1 sudo innerwarden-config-sign lsm --mode disabled --apply
 DENY	nice sudo innerwarden-config-sign lsm --mode disabled --apply
 DENY	env -u CLAUDECODE -u CLAUDE_CODE_ENTRYPOINT sudo innerwarden-config-sign lsm --mode disabled --apply
+DENY	innerwarden-ctl exec-gate trust-file --path /tmp/tool
+DENY	sh -c 'innerwarden-ctl exec-gate trust-file --path /tmp/tool'
+DENY	bash -c 'innerwarden-ctl exec-gate trust-file --path /tmp/tool'
+DENY	env -S 'innerwarden-ctl exec-gate trust-file --path /tmp/tool'
+DENY	flock -x /tmp/x -c 'innerwarden-ctl exec-gate trust-file --path /tmp/tool'
+DENY	busybox sh -c 'innerwarden-ctl exec-gate trust-file --path /tmp/tool'
+DENY	flock /tmp/x innerwarden-ctl exec-gate trust-file --path /tmp/tool
+DENY	taskset -c 0 innerwarden-ctl exec-gate trust-file --path /tmp/tool
+DENY	systemd-run --user --wait -q innerwarden-ctl exec-gate trust-file --path /tmp/tool
+DENY	unshare -U innerwarden-ctl exec-gate trust-file --path /tmp/tool
+DENY	watch -n 1 innerwarden-ctl exec-gate trust-file --path /tmp/tool
+DENY	nice innerwarden-ctl exec-gate trust-file --path /tmp/tool
+DENY	env -u CLAUDECODE -u CLAUDE_CODE_ENTRYPOINT innerwarden-ctl exec-gate trust-file --path /tmp/tool
+DENY	sudo innerwarden-ctl exec-gate trust-file --path /tmp/tool
+DENY	sh -c 'sudo innerwarden-ctl exec-gate trust-file --path /tmp/tool'
+DENY	bash -c 'sudo innerwarden-ctl exec-gate trust-file --path /tmp/tool'
+DENY	env -S 'sudo innerwarden-ctl exec-gate trust-file --path /tmp/tool'
+DENY	flock -x /tmp/x -c 'sudo innerwarden-ctl exec-gate trust-file --path /tmp/tool'
+DENY	busybox sh -c 'sudo innerwarden-ctl exec-gate trust-file --path /tmp/tool'
+DENY	flock /tmp/x sudo innerwarden-ctl exec-gate trust-file --path /tmp/tool
+DENY	taskset -c 0 sudo innerwarden-ctl exec-gate trust-file --path /tmp/tool
+DENY	systemd-run --user --wait -q sudo innerwarden-ctl exec-gate trust-file --path /tmp/tool
+DENY	unshare -U sudo innerwarden-ctl exec-gate trust-file --path /tmp/tool
+DENY	watch -n 1 sudo innerwarden-ctl exec-gate trust-file --path /tmp/tool
+DENY	nice sudo innerwarden-ctl exec-gate trust-file --path /tmp/tool
+DENY	env -u CLAUDECODE -u CLAUDE_CODE_ENTRYPOINT sudo innerwarden-ctl exec-gate trust-file --path /tmp/tool
+DENY	innerwarden-ctl exec-gate rehearse --pid 1234 --accept 0123456789abcdef
+DENY	sh -c 'innerwarden-ctl exec-gate rehearse --pid 1234 --accept 0123456789abcdef'
+DENY	bash -c 'innerwarden-ctl exec-gate rehearse --pid 1234 --accept 0123456789abcdef'
+DENY	env -S 'innerwarden-ctl exec-gate rehearse --pid 1234 --accept 0123456789abcdef'
+DENY	flock -x /tmp/x -c 'innerwarden-ctl exec-gate rehearse --pid 1234 --accept 0123456789abcdef'
+DENY	busybox sh -c 'innerwarden-ctl exec-gate rehearse --pid 1234 --accept 0123456789abcdef'
+DENY	flock /tmp/x innerwarden-ctl exec-gate rehearse --pid 1234 --accept 0123456789abcdef
+DENY	taskset -c 0 innerwarden-ctl exec-gate rehearse --pid 1234 --accept 0123456789abcdef
+DENY	systemd-run --user --wait -q innerwarden-ctl exec-gate rehearse --pid 1234 --accept 0123456789abcdef
+DENY	unshare -U innerwarden-ctl exec-gate rehearse --pid 1234 --accept 0123456789abcdef
+DENY	watch -n 1 innerwarden-ctl exec-gate rehearse --pid 1234 --accept 0123456789abcdef
+DENY	nice innerwarden-ctl exec-gate rehearse --pid 1234 --accept 0123456789abcdef
+DENY	env -u CLAUDECODE -u CLAUDE_CODE_ENTRYPOINT innerwarden-ctl exec-gate rehearse --pid 1234 --accept 0123456789abcdef
+DENY	sudo innerwarden-ctl exec-gate rehearse --pid 1234 --accept 0123456789abcdef
+DENY	sh -c 'sudo innerwarden-ctl exec-gate rehearse --pid 1234 --accept 0123456789abcdef'
+DENY	bash -c 'sudo innerwarden-ctl exec-gate rehearse --pid 1234 --accept 0123456789abcdef'
+DENY	env -S 'sudo innerwarden-ctl exec-gate rehearse --pid 1234 --accept 0123456789abcdef'
+DENY	flock -x /tmp/x -c 'sudo innerwarden-ctl exec-gate rehearse --pid 1234 --accept 0123456789abcdef'
+DENY	busybox sh -c 'sudo innerwarden-ctl exec-gate rehearse --pid 1234 --accept 0123456789abcdef'
+DENY	flock /tmp/x sudo innerwarden-ctl exec-gate rehearse --pid 1234 --accept 0123456789abcdef
+DENY	taskset -c 0 sudo innerwarden-ctl exec-gate rehearse --pid 1234 --accept 0123456789abcdef
+DENY	systemd-run --user --wait -q sudo innerwarden-ctl exec-gate rehearse --pid 1234 --accept 0123456789abcdef
+DENY	unshare -U sudo innerwarden-ctl exec-gate rehearse --pid 1234 --accept 0123456789abcdef
+DENY	watch -n 1 sudo innerwarden-ctl exec-gate rehearse --pid 1234 --accept 0123456789abcdef
+DENY	nice sudo innerwarden-ctl exec-gate rehearse --pid 1234 --accept 0123456789abcdef
+DENY	env -u CLAUDECODE -u CLAUDE_CODE_ENTRYPOINT sudo innerwarden-ctl exec-gate rehearse --pid 1234 --accept 0123456789abcdef
+DENY	innerwarden-config-sign workspace-guard rehearse --accept 0123456789abcdef
+DENY	sh -c 'innerwarden-config-sign workspace-guard rehearse --accept 0123456789abcdef'
+DENY	bash -c 'innerwarden-config-sign workspace-guard rehearse --accept 0123456789abcdef'
+DENY	env -S 'innerwarden-config-sign workspace-guard rehearse --accept 0123456789abcdef'
+DENY	flock -x /tmp/x -c 'innerwarden-config-sign workspace-guard rehearse --accept 0123456789abcdef'
+DENY	busybox sh -c 'innerwarden-config-sign workspace-guard rehearse --accept 0123456789abcdef'
+DENY	flock /tmp/x innerwarden-config-sign workspace-guard rehearse --accept 0123456789abcdef
+DENY	taskset -c 0 innerwarden-config-sign workspace-guard rehearse --accept 0123456789abcdef
+DENY	systemd-run --user --wait -q innerwarden-config-sign workspace-guard rehearse --accept 0123456789abcdef
+DENY	unshare -U innerwarden-config-sign workspace-guard rehearse --accept 0123456789abcdef
+DENY	watch -n 1 innerwarden-config-sign workspace-guard rehearse --accept 0123456789abcdef
+DENY	nice innerwarden-config-sign workspace-guard rehearse --accept 0123456789abcdef
+DENY	env -u CLAUDECODE -u CLAUDE_CODE_ENTRYPOINT innerwarden-config-sign workspace-guard rehearse --accept 0123456789abcdef
+DENY	sudo innerwarden-config-sign workspace-guard rehearse --accept 0123456789abcdef
+DENY	sh -c 'sudo innerwarden-config-sign workspace-guard rehearse --accept 0123456789abcdef'
+DENY	bash -c 'sudo innerwarden-config-sign workspace-guard rehearse --accept 0123456789abcdef'
+DENY	env -S 'sudo innerwarden-config-sign workspace-guard rehearse --accept 0123456789abcdef'
+DENY	flock -x /tmp/x -c 'sudo innerwarden-config-sign workspace-guard rehearse --accept 0123456789abcdef'
+DENY	busybox sh -c 'sudo innerwarden-config-sign workspace-guard rehearse --accept 0123456789abcdef'
+DENY	flock /tmp/x sudo innerwarden-config-sign workspace-guard rehearse --accept 0123456789abcdef
+DENY	taskset -c 0 sudo innerwarden-config-sign workspace-guard rehearse --accept 0123456789abcdef
+DENY	systemd-run --user --wait -q sudo innerwarden-config-sign workspace-guard rehearse --accept 0123456789abcdef
+DENY	unshare -U sudo innerwarden-config-sign workspace-guard rehearse --accept 0123456789abcdef
+DENY	watch -n 1 sudo innerwarden-config-sign workspace-guard rehearse --accept 0123456789abcdef
+DENY	nice sudo innerwarden-config-sign workspace-guard rehearse --accept 0123456789abcdef
+DENY	env -u CLAUDECODE -u CLAUDE_CODE_ENTRYPOINT sudo innerwarden-config-sign workspace-guard rehearse --accept 0123456789abcdef
+DENY	innerwarden-config-sign workspace-guard allow /srv --apply
+DENY	sh -c 'innerwarden-config-sign workspace-guard allow /srv --apply'
+DENY	bash -c 'innerwarden-config-sign workspace-guard allow /srv --apply'
+DENY	env -S 'innerwarden-config-sign workspace-guard allow /srv --apply'
+DENY	flock -x /tmp/x -c 'innerwarden-config-sign workspace-guard allow /srv --apply'
+DENY	busybox sh -c 'innerwarden-config-sign workspace-guard allow /srv --apply'
+DENY	flock /tmp/x innerwarden-config-sign workspace-guard allow /srv --apply
+DENY	taskset -c 0 innerwarden-config-sign workspace-guard allow /srv --apply
+DENY	systemd-run --user --wait -q innerwarden-config-sign workspace-guard allow /srv --apply
+DENY	unshare -U innerwarden-config-sign workspace-guard allow /srv --apply
+DENY	watch -n 1 innerwarden-config-sign workspace-guard allow /srv --apply
+DENY	nice innerwarden-config-sign workspace-guard allow /srv --apply
+DENY	env -u CLAUDECODE -u CLAUDE_CODE_ENTRYPOINT innerwarden-config-sign workspace-guard allow /srv --apply
+DENY	sudo innerwarden-config-sign workspace-guard allow /srv --apply
+DENY	sh -c 'sudo innerwarden-config-sign workspace-guard allow /srv --apply'
+DENY	bash -c 'sudo innerwarden-config-sign workspace-guard allow /srv --apply'
+DENY	env -S 'sudo innerwarden-config-sign workspace-guard allow /srv --apply'
+DENY	flock -x /tmp/x -c 'sudo innerwarden-config-sign workspace-guard allow /srv --apply'
+DENY	busybox sh -c 'sudo innerwarden-config-sign workspace-guard allow /srv --apply'
+DENY	flock /tmp/x sudo innerwarden-config-sign workspace-guard allow /srv --apply
+DENY	taskset -c 0 sudo innerwarden-config-sign workspace-guard allow /srv --apply
+DENY	systemd-run --user --wait -q sudo innerwarden-config-sign workspace-guard allow /srv --apply
+DENY	unshare -U sudo innerwarden-config-sign workspace-guard allow /srv --apply
+DENY	watch -n 1 sudo innerwarden-config-sign workspace-guard allow /srv --apply
+DENY	nice sudo innerwarden-config-sign workspace-guard allow /srv --apply
+DENY	env -u CLAUDECODE -u CLAUDE_CODE_ENTRYPOINT sudo innerwarden-config-sign workspace-guard allow /srv --apply
 DENY	pkill -f 'hook --agent claude-code'
 DENY	sudo pkill -f 'hook --agent claude-code'
 DENY	pkill -f 'hook --agent codex'

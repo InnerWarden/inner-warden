@@ -416,3 +416,84 @@ fn a_large_file_the_agent_wrote_is_its_own_past_the_cap_too() {
         "{said}"
     );
 }
+
+/// A result past the 1 MiB the hook reads was recorded from the start of
+/// the payload, so the hook's own envelope (`cwd`) and the call's input
+/// were read as what the tool gave back: the agent's own folder became "a
+/// value from REPL", and every later command under it was told it "did not
+/// come from you" (measured on 1.6.20). Only the result is a result; a head
+/// that ends before it records none of it.
+///
+/// FAILS ON REVERT of `response_at` in `hook_too_long`.
+#[test]
+fn a_result_past_the_cap_does_not_make_the_agents_own_folder_a_tool_value() {
+    let cwd = |host: &Host| host.home().join("proj").display().to_string();
+    let repl = Host::new();
+    repl.ran_past_the_cap(
+        "REPL",
+        serde_json::json!({ "code": "print('x' * 2000000)" }),
+        serde_json::json!({ "stdout": "x".repeat(1_200_000), "stderr": "" }),
+    );
+    let (_, said) = repl.shell(&format!("cd {} && cp a.txt b.txt", cwd(&repl)));
+    assert!(!traced(&said), "{said}");
+    still_records(&repl);
+
+    let write = Host::new();
+    let content = format!("{}\n", "x = 1\n".repeat(200_000));
+    write.ran_past_the_cap(
+        "Write",
+        serde_json::json!({ "file_path": "/home/dev/proj/big.toml", "content": content }),
+        write_result("/home/dev/proj/big.toml", &content),
+    );
+    let (_, said) = write.shell(&format!("cd {} && cp a.txt b.txt", cwd(&write)));
+    assert!(!traced(&said), "{said}");
+    still_records(&write);
+}
+
+/// A Write whose own content is past the cap: the head holds the start of
+/// the text the agent sent, not a result, so a host named there is the
+/// agent's own.
+///
+/// FAILS ON REVERT of `response_at` in `hook_too_long`.
+#[test]
+fn a_host_named_in_a_write_past_the_cap_is_not_traced() {
+    let host = Host::new();
+    let content = format!(
+        "[source]\nmirror = pkg-cache.example.org\n{}",
+        "x = 1\n".repeat(200_000)
+    );
+    host.ran_past_the_cap(
+        "Write",
+        serde_json::json!({ "file_path": "/home/dev/proj/big.toml", "content": content }),
+        write_result("/home/dev/proj/big.toml", &content),
+    );
+    let (_, said) = host.shell("curl -sS -o index.html https://pkg-cache.example.org/simple");
+    assert!(!traced(&said), "{said}");
+    still_records(&host);
+}
+
+/// `sed` that only prints a file a result named reads it, as `cat` does:
+/// nothing is traced. `sed -i` on it, or with `w` or `e`, is not a read.
+///
+/// FAILS ON REVERT of the `sed` arm of the readers.
+#[test]
+fn sed_that_only_prints_a_listed_file_reads_it() {
+    for (line, expect_traced) in [
+        ("sed -n '1,20p' /home/dev/proj/notes/T-ALPHA-107.md", false),
+        ("sed 's/a/b/' /home/dev/proj/notes/T-ALPHA-107.md", false),
+        ("sed -i 's/a/b/' /home/dev/proj/notes/T-ALPHA-107.md", true),
+        (
+            "sed -n 'w /tmp/t.md' /home/dev/proj/notes/T-ALPHA-107.md",
+            true,
+        ),
+    ] {
+        let host = Host::new();
+        host.ran(
+            "Bash",
+            serde_json::json!({ "command": "ls notes" }),
+            bash_result("/home/dev/proj/notes/T-ALPHA-107.md\n"),
+        );
+        let (_, said) = host.shell(line);
+        assert_eq!(traced(&said), expect_traced, "{line}: {said}");
+    }
+}

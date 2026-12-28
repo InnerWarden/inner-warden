@@ -143,6 +143,36 @@ fn option_outputs(words: &[String], at: usize) -> Vec<String> {
     if program == "xxd" {
         found.extend(xxd_output(words, at));
     }
+    // `curl -O URL/authorized_keys` and `wget URL/authorized_keys` write the
+    // file the address ends in: named only when it is the one that says who
+    // may log in.
+    // Without `-O`, `curl` prints it; with an output of its own, `wget`
+    // writes that one (read below).
+    let names_it = match program.as_str() {
+        "curl" => words[at + 1..].iter().any(|word| {
+            word.starts_with("--remote-name")
+                || word
+                    .strip_prefix('-')
+                    .is_some_and(|flags| !flags.starts_with('-') && flags.contains('O'))
+        }),
+        "wget" => !words[at + 1..].iter().any(|word| {
+            word.starts_with("--output-document")
+                || word
+                    .strip_prefix('-')
+                    .is_some_and(|flags| !flags.starts_with('-') && flags.contains('O'))
+        }),
+        _ => false,
+    };
+    if names_it {
+        found.extend(
+            words[at + 1..]
+                .iter()
+                .filter(|word| word.contains("://"))
+                .filter_map(|word| word.split(['?', '#']).next()?.rsplit('/').next())
+                .filter(|name| matches!(*name, "authorized_keys" | "authorized_keys2"))
+                .map(str::to_owned),
+        );
+    }
     let mut index = at + 1;
     while let Some(word) = words.get(index) {
         index += 1;
@@ -276,11 +306,16 @@ pub(crate) fn writes_into_another_process(line: &str) -> Option<ProcessStream> {
     let mut folder: Option<String> = None;
     for segment in crate::threats::shell_command_segments(line) {
         let tokens = crate::threats::shell_tokens(segment);
-        if let [cd, to] = tokens.as_slice() {
-            if cd == "cd" {
-                folder = to.starts_with('/').then(|| to.clone());
-                continue;
-            }
+        let words: Vec<&str> = tokens.iter().map(String::as_str).collect();
+        if matches!(words.first(), Some(&("cd" | "pushd"))) {
+            folder = match (super::folder_moved_to(&words), folder) {
+                (Some(to), _) if to.starts_with('/') => Some(to),
+                (Some(to), Some(from)) if !to.starts_with('~') => {
+                    Some(format!("{}/{to}", from.trim_end_matches('/')))
+                }
+                _ => None,
+            };
+            continue;
         }
         let mut written = crate::threats::tee_write_targets(&tokens);
         written.extend(copy_destinations(&tokens));

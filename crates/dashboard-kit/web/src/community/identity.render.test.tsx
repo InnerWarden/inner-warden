@@ -90,7 +90,7 @@ function withIdentity(): AgentsResponse {
         trust_reason: "confined_by_namespace",
         confine_step: CONFINE,
         decision_steps: [{ label: "To approve it:", command: "innerwarden agents approve claude-code", line: "You choose an owner and a profile." }],
-        instances: [instance(ID_A, "host_verified", "confined_by_namespace"), instance(ID_B, "observed", "launcher_not_trusted", { live: true })],
+        instances: [instance(ID_A, "host_verified", "confined_by_namespace"), instance(ID_B, "observed", "launcher_not_trusted", { live: true, project_record: { refused: 3, command: "IW_GRAPH_FILE='/home/dev/pay/.innerwarden/graph.json' innerwarden graph" } })],
       };
     }
     if (agent.id === "codex") {
@@ -215,6 +215,10 @@ describe("the Agents page with identity data", () => {
     expect(text).toContain("Refuses");
     expect(text).toContain("The launcher is installed in your home folder, so any program you run could replace it: install it system-wide.");
     expect(text).toContain("a1b2c3d4 (open decision)");
+    // Only the instance whose calls are in its project's record says so.
+    expect(row.match(/data-project-record/g)).toHaveLength(1);
+    expect(text).toContain("3 refused in this jail, not counted in Decisions");
+    expect(text).toContain("IW_GRAPH_FILE='/home/dev/pay/.innerwarden/graph.json' innerwarden graph");
     // The session opens its decision as a real link, so a middle click works.
     expect(row).toContain('href="?view=activity&amp;decision=cmd%3Aabc%3A0"');
     expect(text).toContain("Start it in a jail");

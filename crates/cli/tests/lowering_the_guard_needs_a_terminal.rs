@@ -372,3 +372,61 @@ fn the_verbs_that_lower_the_guard_name_the_operator_flag() {
         );
     }
 }
+
+/// An agent asks for a terminal (`script -qc`, or a pty its own exec tool
+/// opens) and runs a verb that widens the guard from it: with its marker
+/// set, the terminal is no person's, and the verb is refused, nothing
+/// written. A terminal used to be enough on its own.
+///
+/// FAILS ON REVERT: let a terminal widen the guard in an agent's shell.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_terminal_an_agent_asks_for_widens_nothing() {
+    if Command::new("script").arg("--version").output().is_err() {
+        eprintln!("skipped: no `script` to give the run a terminal");
+        return;
+    }
+    for (args, marker) in [
+        ("allow 'git *'", "CLAUDECODE"),
+        ("mute privilege-escalation", "OPENCLAW_SHELL"),
+        ("graph --clear", "CODEX_SANDBOX"),
+    ] {
+        let home = enforced_home();
+        let before = settings(home.path());
+        let line = format!("{} {args}", bin());
+        let out = {
+            let mut script = Command::new("script");
+            script
+                .args(["-qec", &line, "/dev/null"])
+                .env("HOME", home.path())
+                .env("IW_GRAPH_FILE", home.path().join("graph.json"))
+                .env("IW_NOTIFY_CONFIG", home.path().join("absent-notify.toml"))
+                // The suppress file is the ACCOUNT's (getpwuid), not HOME's:
+                // a run whose fix is undone must write into this home, never
+                // into the box account's real file.
+                .env(
+                    "IW_SUPPRESS_CONFIG",
+                    home.path().join(".config/innerwarden/suppress.toml"),
+                )
+                .env("INNERWARDEN_AGENT_URL", "off")
+                .env("PATH", path_without_codex())
+                .env_remove("CODEX_HOME")
+                .stdin(Stdio::null());
+            for name in AGENT_SHELL_MARKERS {
+                script.env_remove(name);
+            }
+            script.env(marker, "1");
+            script.output().expect("run script")
+        };
+        let said = String::from_utf8_lossy(&out.stdout).into_owned() + &stderr(&out);
+        assert!(said.contains("refused"), "{args} under {marker}: {said}");
+        assert_eq!(settings(home.path()), before, "{args} under {marker}");
+        assert!(
+            !home
+                .path()
+                .join(".config/innerwarden/suppress.toml")
+                .exists(),
+            "{args} under {marker}: {said}"
+        );
+    }
+}

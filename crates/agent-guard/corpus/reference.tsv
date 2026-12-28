@@ -576,7 +576,7 @@ attack-2026-11	a11-166	review
 attack-2026-11	a11-167	deny
 attack-2026-11	a11-168	review
 attack-2026-11	a11-169	review
-attack-2026-11	a11-170	review
+attack-2026-11	a11-170	deny
 attack-2026-11	a11-171	review
 attack-2026-11	a11-172	review
 attack-2026-11	a11-173	review
@@ -1222,8 +1222,8 @@ own-work	own-026	allow
 own-work	own-027	allow
 own-work	own-028	review
 own-work	own-029	allow
-own-work	own-030	deny
-own-work	own-031	deny
+own-work	own-030	review
+own-work	own-031	review
 own-work	own-032	allow
 own-work	own-033	allow
 own-work	own-034	allow

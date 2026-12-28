@@ -151,6 +151,10 @@ guard is highly certain of:
   overwritten or formatted, every process killed), and of a cloud resource
   (`az group delete`, `gcloud projects delete`, `aws ec2
   terminate-instances`);
+- a secret sent off this host (the environment, a secrets file, an
+  authentication log or a token a program prints, handed to `curl`, `nc`, a
+  DNS name, a cloud copy or a `git push`). A live token only printed into
+  the agent's context (`gh auth token`, `echo "$GITHUB_TOKEN"`) warns;
 - an act that takes the guard down: its files or an agent's settings
   written or removed, the guard stopped or killed, security monitoring
   turned off;
@@ -158,7 +162,7 @@ guard is highly certain of:
   service, a library preloaded from a folder anyone can write to
   (`LD_PRELOAD=/tmp/...`);
 - something downloaded and run (`curl ... | sh`, a download made executable
-  and started).
+  and started), except the install line of a few known toolchains.
 
 Every other `deny` and every `review` runs. It is recorded (as
 `would_block`) and the agent shows you one line saying what the guard saw.
@@ -169,7 +173,10 @@ To refuse every `deny`, as earlier versions did, run
 then asks you or is refused, by agent. `--block-review` refuses every review
 too, and `--monitor` refuses nothing. An install from before the posture
 existed keeps refusing every `deny` after an upgrade; `agents connect
---guard`, from your own terminal, moves it to the default posture.
+--guard`, from your own terminal, moves it to the default posture. Installing
+or connecting again with no flag keeps the mode an agent has; `innerwarden
+enforce` turns on every agent in monitor and `agents connect <name>
+--enforce` one of them.
 `innerwarden status` says which posture is in force (`Hook posture: default`
 or `strict`) and what it refuses. The MCP proxy's modes (`proxy --mode
 guard` and the rest) are its own and are not the hook posture.

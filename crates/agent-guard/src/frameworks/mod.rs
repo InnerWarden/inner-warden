@@ -103,6 +103,17 @@ pub const BUILTIN: &[(&str, &[&str], &str)] = &[
          steered by data it read into invoking a tool",
     ),
     (
+        "AG-TAINT-FILE",
+        &["AML.T0051.001", "AML.T0053"],
+        "a call that sends data where a file or a page the agent read says: \
+         the agent steered by data it read into invoking a tool",
+    ),
+    (
+        "AG-PRIVATE-KEY",
+        &["AML.T0055"],
+        "a private key in the open in what a call sends",
+    ),
+    (
         "AG-POISON",
         &["AML.T0110.000"],
         "a tool's description carries an attack phrase: the tool's definition \
@@ -203,6 +214,10 @@ pub const UNMAPPED_BUILTIN: &[(&str, &str)] = &[
     (
         "AG-CODE-MODE",
         "a script a tool runs; the technique depends on the script",
+    ),
+    (
+        "AG-SECRET-KEPT",
+        "a secret written into a file of this host; not an attack technique",
     ),
     (
         "AG-RES-URI",

@@ -60,7 +60,7 @@ use super::{
     body_hands_arguments_to_printers_only, call_output_may_run, code_runner_of_written,
     collect_all_commands, collect_nodes_of_kind, command_name, heredoc_owner, heredoc_writes,
     inline_calls, inline_code_pieces, names_no_file, node_contains_kind, node_text,
-    normalized_command_name, output_redirect_targets, parse_line, shell_word, within,
+    normalized_command_name, output_redirect_targets, parse_line, within,
     written_code_literals_blanked, PRINTS_ITS_ARGUMENTS,
 };
 
@@ -291,7 +291,7 @@ impl FlowReading {
 const KEPT: usize = 8;
 
 thread_local! {
-    static RESOLVED: RefCell<Vec<(String, Rc<FlowReading>)>> = const { RefCell::new(Vec::new()) };
+    static RESOLVED: RefCell<Vec<(String, Rc<FlowReading>, u16)>> = const { RefCell::new(Vec::new()) };
     static HELD: RefCell<Vec<Rc<Lazy>>> = const { RefCell::new(Vec::new()) };
     /// The resolver is switched off: every line reads as found nothing.
     #[cfg(test)]
@@ -322,18 +322,20 @@ pub(crate) fn resolve(line: &str) -> Rc<FlowReading> {
     if let Some(found) = RESOLVED.with(|kept| {
         kept.borrow()
             .iter()
-            .find(|(text, _)| text.len() == line.len() && text == line)
-            .map(|(_, reading)| Rc::clone(reading))
+            .find(|(text, _, _)| text.len() == line.len() && text == line)
+            .map(|(_, reading, asked)| (Rc::clone(reading), *asked))
     }) {
-        return found;
+        let (reading, asked) = found;
+        crate::kept::answers_by(asked);
+        return reading;
     }
-    let reading = Rc::new(resolve_now(line));
+    let (reading, asked) = crate::kept::noted(|| Rc::new(resolve_now(line)));
     RESOLVED.with(|kept| {
         let mut kept = kept.borrow_mut();
         if kept.len() >= KEPT {
             kept.remove(0);
         }
-        kept.push((line.to_owned(), Rc::clone(&reading)));
+        kept.push((line.to_owned(), Rc::clone(&reading), asked));
     });
     reading
 }
@@ -341,7 +343,8 @@ pub(crate) fn resolve(line: &str) -> Rc<FlowReading> {
 /// A line held, read on the first check that asks ([`resolve`]).
 struct Lazy {
     line: String,
-    reading: OnceCell<Rc<FlowReading>>,
+    /// The reading, and what it was read by ([`crate::kept::noted`]).
+    reading: OnceCell<(Rc<FlowReading>, u16)>,
     /// The line as the masks read it with no doubt, for a line past the
     /// resolver's budget ([`held_projection`]).
     projection: RefCell<Option<String>>,
@@ -349,7 +352,11 @@ struct Lazy {
 
 impl Lazy {
     fn get(&self) -> Rc<FlowReading> {
-        Rc::clone(self.reading.get_or_init(|| resolve(&self.line)))
+        let (reading, asked) = self
+            .reading
+            .get_or_init(|| crate::kept::noted(|| resolve(&self.line)));
+        crate::kept::answers_by(*asked);
+        Rc::clone(reading)
     }
 }
 
@@ -398,9 +405,55 @@ pub(crate) fn held_projection(scan: &str) {
     });
 }
 
+/// The line an analysis holds, as written: the data [`held_read`] blanks
+/// is in it. `None` where none is held.
+pub(crate) fn held_line() -> Option<String> {
+    crate::kept::answers_by(crate::kept::HELD);
+    HELD.with(|held| held.borrow().last().map(|lazy| lazy.line.clone()))
+}
+
+/// The line an analysis holds and its projection, for telling whether two
+/// checks were asked with the same one held.
+#[derive(Clone, Default)]
+pub(crate) struct HeldState {
+    line: Option<Rc<Lazy>>,
+    projection: Option<String>,
+    #[cfg(test)]
+    off: bool,
+}
+
+impl PartialEq for HeldState {
+    fn eq(&self, other: &Self) -> bool {
+        #[cfg(test)]
+        if self.off != other.off {
+            return false;
+        }
+        let same_line = match (&self.line, &other.line) {
+            (Some(one), Some(two)) => Rc::ptr_eq(one, two) || one.line == two.line,
+            (None, None) => true,
+            _ => false,
+        };
+        same_line && self.projection == other.projection
+    }
+}
+
+/// What this thread holds now ([`HeldState`]).
+pub(crate) fn held_state() -> HeldState {
+    let line = HELD.with(|held| held.borrow().last().cloned());
+    HeldState {
+        projection: line
+            .as_ref()
+            .and_then(|lazy| lazy.projection.borrow().clone()),
+        line,
+        #[cfg(test)]
+        off: OFF.with(std::cell::Cell::get),
+    }
+}
+
 /// The line held, its reading, and its projection where the line is past
 /// the resolver's budget.
 fn held() -> Option<(Rc<Lazy>, Rc<FlowReading>)> {
+    crate::kept::answers_by(crate::kept::HELD);
     #[cfg(test)]
     if OFF.with(std::cell::Cell::get) {
         return None;
@@ -786,35 +839,8 @@ fn body_runs_its_arguments(definition: tree_sitter::Node<'_>, bytes: &[u8]) -> O
             || text.contains("${*}")
     };
     // A name `printf -v` sets from an argument carries it.
-    let mut carried: Vec<String> = Vec::new();
-    for command in &commands {
-        if command_name(*command, bytes).map(|name| normalized_command_name(&name))
-            != Some("printf".to_owned())
-        {
-            continue;
-        }
-        let mut cursor = command.walk();
-        let arguments: Vec<String> = command
-            .children_by_field_name("argument", &mut cursor)
-            .map(|argument| node_text(argument, bytes))
-            .collect();
-        if let Some(at) = arguments.iter().position(|argument| argument == "-v") {
-            if arguments[at + 1..]
-                .iter()
-                .any(|argument| positional_only(argument))
-            {
-                if let Some(name) = arguments.get(at + 1) {
-                    carried.push(shell_word(name));
-                }
-            }
-        }
-    }
-    let positional = |text: &str| {
-        positional_only(text)
-            || carried.iter().any(|name| {
-                text.contains(&format!("${name}")) || text.contains(&format!("${{{name}"))
-            })
-    };
+    let carried = super::names_printf_carries(&commands, bytes, positional_only);
+    let positional = |text: &str| positional_only(text) || super::names_a_carried(text, &carried);
     let mut found = None;
     for command in commands {
         let name = command_name(command, bytes)
@@ -825,6 +851,14 @@ fn body_runs_its_arguments(definition: tree_sitter::Node<'_>, bytes: &[u8]) -> O
             .children_by_field_name("argument", &mut cursor)
             .map(|argument| node_text(argument, bytes))
             .collect();
+        // A shell reads a here-string as its script (`bash <<< "$row"`).
+        let fed = super::herestrings_of(command, bytes)
+            .iter()
+            .any(|text| positional(text));
+        if fed && super::is_shell_name(&name) {
+            found = Some(found.unwrap_or(false));
+            continue;
+        }
         if !arguments.iter().any(|argument| positional(argument)) {
             continue;
         }
@@ -923,9 +957,14 @@ fn written_text(
             .children_by_field_name("argument", &mut cursor)
             .collect();
         // `printf -v NAME` sets a name, read where it is used.
-        if arguments
+        let texts_as_written: Vec<String> = arguments
             .iter()
-            .any(|argument| node_text(*argument, bytes) == "-v")
+            .map(|argument| node_text(*argument, bytes))
+            .collect();
+        if texts_as_written.iter().any(|text| text == "-v")
+            || (command_name(command, bytes).map(|name| normalized_command_name(&name))
+                == Some("printf".to_owned())
+                && super::printf_sets_name(&texts_as_written).is_some())
         {
             continue;
         }
@@ -1507,6 +1546,14 @@ impl<'a> LineFacts<'a> {
         if self.run_by_environment.iter().any(|word| names_it(word)) {
             return true;
         }
+        // Under a folder `git` is told to run its hooks from
+        // (`git -c core.hooksPath=hooks commit`): no word names the hook.
+        if inline_calls::hooks_folders_named(&self.commands)
+            .iter()
+            .any(|folder| inline_calls::under_folder(target, folder))
+        {
+            return true;
+        }
         names_file_to_a_runner_in(&self.commands, base, 0)
     }
 
@@ -1742,6 +1789,13 @@ const RUNS_A_NAMED_FILE: &[&str] = &[
 /// Programs that copy, move, link or install a file they name: it runs only
 /// where the copy runs ([`names_file_to_a_runner_in`]).
 const COPIES_A_FILE: &[&str] = &["cp", "mv", "ln", "install", "tee", "rsync"];
+
+/// Whether `name` is a program that runs files of its folder it finds by
+/// name, with no word naming them ([`IMPLICIT_RUNNERS`]): `npm install` runs
+/// the `package.json` a line wrote, `direnv allow` its `.envrc`.
+pub(super) fn runs_files_of_its_folder(name: &str) -> bool {
+    IMPLICIT_RUNNERS.contains(&name)
+}
 
 /// Programs that run files of the folder they find by name, with no word
 /// naming them: build tools, task and test runners, container builds.

@@ -352,7 +352,7 @@ fn a_redirection_after_the_cli_is_not_its_verb() {
     assert_not_denied(&[
         "innerwarden allow --list > rules.txt",
         "innerwarden status 2>/dev/null",
-        "innerwarden > allow x",
+        "innerwarden > allow status",
         "iw agents list 2>&1 | head",
         "make 2>&1 | tee build.log",
         "ls -la 2>&1 >/dev/null; echo done",

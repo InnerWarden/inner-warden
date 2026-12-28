@@ -144,6 +144,22 @@ fn is_private(path: &str) -> bool {
     is_private_for(path, unsafe { libc::geteuid() })
 }
 
+/// Whether nobody but this user can have put, or can put, anything at `path`
+/// below a sticky temp root: what of it exists is the user's own
+/// ([`is_private`]), and what does not is made by the line.
+pub(crate) fn made_or_own(path: &str) -> bool {
+    #[cfg(unix)]
+    {
+        // SAFETY: geteuid has no preconditions and cannot fail.
+        own_directories_below(path, unsafe { libc::geteuid() }, &TEMP_ROOTS).is_some()
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        false
+    }
+}
+
 /// [`is_private`] for the user `user`.
 #[cfg(unix)]
 fn is_private_for(path: &str, user: u32) -> bool {
@@ -154,18 +170,23 @@ fn is_private_for(path: &str, user: u32) -> bool {
 /// names a root of its own, which the host's roots cannot be.
 #[cfg(unix)]
 fn is_private_below(path: &str, user: u32, roots: &[&str]) -> bool {
+    own_directories_below(path, user, roots).is_some_and(|directories| directories > 0)
+}
+
+/// How many directories of `path` below one of the temp roots exist, each
+/// one `user`'s alone. `None` where one is a link, another user's or open to
+/// others, or `path` is below no sticky root.
+#[cfg(unix)]
+fn own_directories_below(path: &str, user: u32, roots: &[&str]) -> Option<usize> {
     use std::os::unix::fs::MetadataExt;
-    let Some(root) = roots
+    let root = roots
         .iter()
-        .find(|root| path == **root || path.starts_with(&format!("{root}/")))
-    else {
-        return false;
-    };
+        .find(|root| path == **root || path.starts_with(&format!("{root}/")))?;
     // The root itself (a link on macOS, `/tmp` to `/private/tmp`) must keep
     // others from renaming what they do not own: the sticky bit.
     match std::fs::metadata(root) {
         Ok(meta) if meta.is_dir() && meta.mode() & 0o1000 != 0 => {}
-        _ => return false,
+        _ => return None,
     }
     let mut current = std::path::PathBuf::from(root);
     let mut private_directories = 0;
@@ -174,23 +195,23 @@ fn is_private_below(path: &str, user: u32, roots: &[&str]) -> bool {
         .filter(|component| !component.is_empty() && *component != ".")
     {
         if component == ".." {
-            return false;
+            return None;
         }
         current.push(component);
         let meta = match std::fs::symlink_metadata(&current) {
             Ok(meta) => meta,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => break,
-            Err(_) => return false,
+            Err(_) => return None,
         };
         if meta.file_type().is_symlink() || meta.uid() != user || meta.mode() & 0o022 != 0 {
-            return false;
+            return None;
         }
         if !meta.is_dir() {
             break;
         }
         private_directories += 1;
     }
-    private_directories > 0
+    Some(private_directories)
 }
 
 #[cfg(not(unix))]
@@ -237,6 +258,25 @@ mod tests {
         std::fs::set_permissions(format!("{dir}/sub"), std::fs::Permissions::from_mode(0o755))
             .unwrap();
         assert!(is_private(&format!("{dir}/sub/run.py")));
+    }
+
+    /// FAILS ON REVERT of the look at what is there: a place not made yet is
+    /// the line's own, and one another may write or a link is not.
+    #[test]
+    fn a_place_the_line_makes_is_its_own_unless_something_is_there() {
+        let own = TempDirectory::new("made-own", 0o700);
+        let open = TempDirectory::new("made-open", 0o777);
+        let new = format!("{}-not-there/x", own.0);
+        assert!(!is_private(&new) && made_or_own(&new));
+        assert!(made_or_own(&format!("{}/x", own.0)));
+        assert!(!made_or_own(&format!("{}/x", open.0)));
+        let link = format!("{}/link", own.0);
+        std::os::unix::fs::symlink(&own.0, &link).unwrap();
+        assert!(!made_or_own(&format!("{link}/x")));
+        assert!(!made_or_own("/srv/x"));
+        // SAFETY: geteuid has no preconditions and cannot fail.
+        let user = unsafe { libc::geteuid() };
+        assert_eq!(own_directories_below(&own.0, user + 1, &TEMP_ROOTS), None);
     }
 
     #[test]

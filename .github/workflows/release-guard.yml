@@ -292,6 +292,12 @@ jobs:
           token: ${{ secrets.RELEASES_REPO_TOKEN }}
           path: public-releases
 
+      # This repository, for the notices of what the binaries embed.
+      - name: Checkout the source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: source
+
       - name: Gather assets
         shell: bash
         run: |
@@ -301,6 +307,10 @@ jobs:
           # Installer + PowerShell installer come from the distribution repo.
           cp public-releases/iw-guard-install.sh dist/iw-guard-install.sh
           cp public-releases/install.ps1 dist/install.ps1
+          # The binaries embed rules under the MIT License: its notice is
+          # published beside them.
+          cp source/NOTICE dist/NOTICE
+          cp source/LICENSES/ATR-MIT.txt dist/ATR-MIT.txt
           ls -lh dist/
 
       # The installer creates ~/.local and ~/.local/bin and installs the binary
@@ -410,6 +420,9 @@ jobs:
             [ -s "dist/$name" ]          || { echo "MISSING: $name"; missing=1; }
             [ -s "dist/${name}.sha256" ] || { echo "MISSING: ${name}.sha256"; missing=1; }
             [ -s "dist/${name}.sig" ]    || { echo "MISSING: ${name}.sig"; missing=1; }
+          done
+          for name in NOTICE ATR-MIT.txt; do
+            [ -s "dist/$name" ] || { echo "MISSING: $name"; missing=1; }
           done
           [ -s dist/innerwarden-release.pub ] || { echo "MISSING: innerwarden-release.pub"; missing=1; }
           for name in iw-guard-install.sh install.ps1; do

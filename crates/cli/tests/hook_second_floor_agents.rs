@@ -105,19 +105,74 @@ fn serve_one(
     let _ = stream.flush();
 }
 
-fn tls_config() -> Arc<rustls::ServerConfig> {
+/// A TLS configuration with a fresh self-signed certificate for 127.0.0.1,
+/// and the key its certificate carries (the SHA-256 of its
+/// `SubjectPublicKeyInfo`, as Pro writes it beside the marker).
+fn tls_pair() -> (Arc<rustls::ServerConfig>, [u8; 32]) {
+    use rcgen::PublicKeyData;
     use rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};
+    use sha2::Digest;
     let made = rcgen::generate_simple_self_signed(vec!["127.0.0.1".to_string()]).unwrap();
     let cert = made.cert.der().clone();
     let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(made.signing_key.serialize_der()));
-    Arc::new(
-        rustls::ServerConfig::builder_with_provider(innerwarden_agent_guard::tls::crypto_provider())
-        .with_safe_default_protocol_versions()
-        .unwrap()
-        .with_no_client_auth()
-        .with_single_cert(vec![cert], key)
-        .unwrap(),
-    )
+    let pin: [u8; 32] = sha2::Sha256::digest(made.signing_key.subject_public_key_info()).into();
+    let config =
+        Arc::new(
+            rustls::ServerConfig::builder_with_provider(
+                innerwarden_agent_guard::tls::crypto_provider(),
+            )
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(vec![cert], key)
+            .unwrap(),
+        );
+    (config, pin)
+}
+
+/// Pro's dashboard in these tests: one certificate, whose key the host's
+/// key file names ([`Host::new`]).
+fn pros() -> &'static (Arc<rustls::ServerConfig>, [u8; 32]) {
+    static PRO: std::sync::OnceLock<(Arc<rustls::ServerConfig>, [u8; 32])> =
+        std::sync::OnceLock::new();
+    PRO.get_or_init(tls_pair)
+}
+
+/// The TLS configuration of Pro's dashboard.
+fn tls_config() -> Arc<rustls::ServerConfig> {
+    pros().0.clone()
+}
+
+/// The key file's line for `pin`, as Pro writes it.
+fn pin_line(pin: &[u8; 32]) -> String {
+    let mut line: String = pin.iter().map(|b| format!("{b:02x}")).collect();
+    line.push('\n');
+    line
+}
+
+/// This test's own account, whose files stand for root's
+/// (`IW_TEST_SECOND_FLOOR_ROOT_UID`, debug builds only).
+#[cfg(unix)]
+fn my_uid() -> u32 {
+    // SAFETY: geteuid has no preconditions and cannot fail.
+    unsafe { libc::geteuid() }
+}
+
+#[cfg(not(unix))]
+fn my_uid() -> u32 {
+    0
+}
+
+/// Write `text` at `path` with `mode`, whatever the umask.
+fn write_mode(path: &Path, text: &str, mode: u32) {
+    std::fs::write(path, text).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+    }
+    #[cfg(not(unix))]
+    let _ = mode;
 }
 
 /// Pro's route, answering every request with `status` and `body` after
@@ -172,8 +227,9 @@ impl Daemon {
         Self { port, asked, stop }
     }
 
+    /// Pro's route over TLS, with Pro's key.
     fn start(status: u16, body: &str, delay: Duration) -> Self {
-        Self::serve(status, body, delay, None)
+        Self::serve(status, body, delay, Some(tls_config()))
     }
 
     fn answering(body: Value) -> Self {
@@ -343,11 +399,19 @@ impl Host {
         std::fs::create_dir_all(dir.path().join("ad")).unwrap();
         std::fs::create_dir_all(dir.path().join("none")).unwrap();
         std::fs::write(dir.path().join("ad/innerwarden-ctl"), "not run\n").unwrap();
-        std::fs::write(
-            dir.path().join("marker.json"),
-            json!({"version": 1, "timeout_ms": 400}).to_string(),
-        )
-        .unwrap();
+        // Pro's two files, as root's would be: only their owner writes them
+        // or their directory.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        write_mode(
+            &dir.path().join("marker.json"),
+            &json!({"version": 1, "timeout_ms": 400, "route_key": true}).to_string(),
+            0o644,
+        );
+        write_mode(&dir.path().join("pin.spki"), &pin_line(&pros().1), 0o644);
         let host = Self { dir };
         let config = host.home().join(".config/innerwarden");
         std::fs::create_dir_all(&config).unwrap();
@@ -399,23 +463,29 @@ impl Host {
         for name in MARKERS.iter().chain(PROXIES) {
             command.env_remove(name);
         }
+        let (marker, ad, port) = match pro {
+            Pro::Off => (self.path("no-marker.json"), self.path("ad"), 1),
+            Pro::On(port) | Pro::OnTls(port) => (self.path("marker.json"), self.path("ad"), port),
+            Pro::NotInstalled(port) => (self.path("marker.json"), self.path("none"), port),
+            Pro::OffTls(port) => (self.path("no-marker.json"), self.path("ad"), port),
+        };
+        // The second check's route is fixed in a release build; a debug
+        // build's tests move it to their own port. OpenClaw's screening also
+        // asks Pro's `check-command`, which follows the agent's variable:
+        // both on the same port.
+        command
+            .env("IW_TEST_SECOND_FLOOR_MARKER", marker)
+            .env("IW_TEST_SECOND_FLOOR_PIN", self.path("pin.spki"))
+            .env("IW_TEST_SECOND_FLOOR_ROOT_UID", my_uid().to_string())
+            .env(
+                "IW_TEST_SECOND_FLOOR_URL",
+                format!("https://127.0.0.1:{port}"),
+            )
+            .env("IW_AD_CLI_DIRS", ad)
+            .env("INNERWARDEN_AGENT_URL", format!("https://127.0.0.1:{port}"));
         for (name, value) in env {
             command.env(name, value);
         }
-        let (marker, ad, port, scheme) = match pro {
-            Pro::Off => (self.path("no-marker.json"), self.path("ad"), 1, "http"),
-            Pro::On(port) => (self.path("marker.json"), self.path("ad"), port, "http"),
-            Pro::NotInstalled(port) => (self.path("marker.json"), self.path("none"), port, "http"),
-            Pro::OffTls(port) => (self.path("no-marker.json"), self.path("ad"), port, "https"),
-            Pro::OnTls(port) => (self.path("marker.json"), self.path("ad"), port, "https"),
-        };
-        command
-            .env("IW_TEST_SECOND_FLOOR_MARKER", marker)
-            .env("IW_AD_CLI_DIRS", ad)
-            .env(
-                "INNERWARDEN_AGENT_URL",
-                format!("{scheme}://127.0.0.1:{port}"),
-            );
         command
     }
 
@@ -771,12 +841,19 @@ fn a_refusal_of_the_rules_is_never_asked() {
     assert!(daemon.asked().is_empty(), "{:?}", daemon.asked());
 }
 
-/// Monitor refuses nothing: the refusal is recorded as one that would have
-/// been made, and the call runs.
+/// The second check's refusal follows its own mode, never the hook line's:
+/// Pro answers `refuse` only while it enforces, so each agent's line in
+/// monitor refuses the call, in that agent's own words (Gemini's monitor
+/// line turns the guard's held exit into its refusal), and the record says
+/// `refused`. A shadow answer (`allow`, by `shadow`) and a failed one
+/// (`allow` with `failure`, or no answer at all) leave monitor running the
+/// call, as before.
 ///
-/// FAILS ON REVERT of the monitor branch of `allowed` (OpenClaw).
+/// FAILS ON REVERT of the monitor branch in `second_floor_refuses`
+/// (`if monitor { ...; return None }`) and of the one in `allowed`
+/// (OpenClaw): every agent runs the planted call.
 #[test]
-fn monitor_does_not_refuse() {
+fn monitor_follows_the_second_checks_own_mode() {
     let host = Host::new();
     let daemon = Daemon::answering(refuse());
     for agent in AGENTS {
@@ -791,13 +868,25 @@ fn monitor_does_not_refuse() {
                 &payload.to_string(),
             )
         };
-        assert_eq!(answer.code, Some(0), "{agent}: {answer:?}");
+        assert_eq!(
+            reads_of(agent)(&answer),
+            Call::Refused,
+            "{agent}: {answer:?}"
+        );
         if agent == "openclaw" {
             let out: Value = serde_json::from_str(answer.stdout.trim()).unwrap();
-            assert_eq!(out["decision"], "allow", "{out}");
+            assert_eq!(out["decision"], "deny", "{out}");
+            assert_eq!(out["second_floor"], true, "{out}");
+        }
+        if agent == "gemini" {
+            assert_eq!(answer.code, Some(3), "the held exit: {answer:?}");
         }
         assert!(
-            answer.stderr.contains("would have refused this"),
+            answer.stderr.contains("refused this"),
+            "{agent}: {answer:?}"
+        );
+        assert!(
+            !answer.stderr.contains("would have refused"),
             "{agent}: {answer:?}"
         );
     }
@@ -805,12 +894,316 @@ fn monitor_does_not_refuse() {
     let events = host.recorded("\"agent\":\"openclaw\"");
     for agent in AGENTS {
         assert!(
-            events.lines().any(
-                |l| l.contains("would_refuse") && l.contains(&format!("\"agent\":\"{agent}\""))
-            ),
+            events.lines().any(|l| l.contains("\"outcome\":\"refused\"")
+                && l.contains(&format!("\"agent\":\"{agent}\""))),
             "{agent}: {events}"
         );
     }
+    assert!(!events.contains("would_refuse"), "{events}");
+    // A call the default posture runs with a warning (monitor's rules would
+    // hold it) is asked as `warn` on every monitor line, and refused.
+    for agent in AGENTS {
+        let before = daemon.asked().len();
+        let payload = host.shell(agent, WARNED);
+        let answer = if agent == "openclaw" {
+            host.openclaw(Pro::On(daemon.port), "monitor", &payload)
+        } else {
+            host.hook(
+                Pro::On(daemon.port),
+                agent,
+                &["--monitor"],
+                &payload.to_string(),
+            )
+        };
+        assert_eq!(
+            reads_of(agent)(&answer),
+            Call::Refused,
+            "{agent} warned: {answer:?}"
+        );
+        let asked = daemon.asked();
+        assert_eq!(
+            asked.len(),
+            before + 1,
+            "{agent}: the second check was not asked"
+        );
+        assert_eq!(asked.last().unwrap()["rules"], "warn", "{agent}");
+        if agent == "openclaw" {
+            // The plugin in monitor reads only the second check's refusal.
+            let out: Value = serde_json::from_str(answer.stdout.trim()).unwrap();
+            assert_eq!(out["second_floor"], true, "{out}");
+        }
+    }
+
+    // Shadow and every failure: monitor runs the call.
+    let shadow = json!({"version": 1, "final": "allow", "by": "shadow", "reason": ""});
+    let failed = json!({"version": 1, "final": "allow", "by": "failure", "reason": "", "failure": "timeout"});
+    for body in [shadow, failed] {
+        let daemon = Daemon::answering(body.clone());
+        for agent in AGENTS {
+            let payload = host.shell(agent, ALLOWED);
+            let answer = if agent == "openclaw" {
+                host.openclaw(Pro::On(daemon.port), "monitor", &payload)
+            } else {
+                host.hook(
+                    Pro::On(daemon.port),
+                    agent,
+                    &["--monitor"],
+                    &payload.to_string(),
+                )
+            };
+            assert_eq!(answer.code, Some(0), "{agent} {body}: {answer:?}");
+            assert_eq!(
+                reads_of(agent)(&answer),
+                Call::Runs,
+                "{agent} {body}: {answer:?}"
+            );
+        }
+        assert_eq!(daemon.asked().len(), AGENTS.len(), "{body}");
+    }
+    let down = Daemon::start(503, r#"{"version": 1, "ready": false}"#, Duration::ZERO);
+    for agent in AGENTS {
+        let payload = host.shell(agent, ALLOWED);
+        let answer = if agent == "openclaw" {
+            host.openclaw(Pro::On(down.port), "monitor", &payload)
+        } else {
+            host.hook(
+                Pro::On(down.port),
+                agent,
+                &["--monitor"],
+                &payload.to_string(),
+            )
+        };
+        assert_eq!(answer.code, Some(0), "{agent} 503: {answer:?}");
+        assert_eq!(
+            reads_of(agent)(&answer),
+            Call::Runs,
+            "{agent} 503: {answer:?}"
+        );
+    }
+}
+
+/// Monitor about the guard's rules is unchanged: a call they refuse runs on
+/// every agent's line in monitor and is never asked about, however the
+/// second check would answer.
+///
+/// FAILS ON REVERT if monitor asks the second check about, or refuses, a
+/// call the rules refuse.
+#[test]
+fn monitor_still_runs_what_the_rules_refuse() {
+    let host = Host::new();
+    let daemon = Daemon::answering(refuse());
+    for agent in AGENTS {
+        let payload = host.shell(agent, CLASS);
+        let answer = if agent == "openclaw" {
+            host.openclaw(Pro::On(daemon.port), "monitor", &payload)
+        } else {
+            host.hook(
+                Pro::On(daemon.port),
+                agent,
+                &["--monitor"],
+                &payload.to_string(),
+            )
+        };
+        if agent == "openclaw" {
+            // The plugin in monitor reads only a `second_floor` deny.
+            let out: Value = serde_json::from_str(answer.stdout.trim()).unwrap();
+            assert!(out.get("second_floor").is_none(), "{out}");
+        } else {
+            assert_eq!(reads_of(agent)(&answer), Call::Runs, "{agent}: {answer:?}");
+        }
+    }
+    assert!(daemon.asked().is_empty(), "{:?}", daemon.asked());
+}
+
+/// `agents guardian`, `agents list` and `status` say, for each agent,
+/// whether a refusal of the guardian reaches it, from the marker Pro keeps
+/// (its `mode` and `agents`) and the agent's own wiring; `--connect`
+/// connects an agent with no hook of ours in monitor and leaves a connected
+/// one in its mode.
+///
+/// FAILS ON REVERT of the `mode` read in `guardian_reach::floor_of`, of
+/// the not-connected branch of `reach`, or of the connect in `--connect`.
+#[test]
+fn whether_a_guardian_refusal_reaches_each_agent_is_said() {
+    let host = Host::new();
+    std::fs::create_dir_all(host.home().join(".claude")).unwrap();
+    let marker = |body: Value| std::fs::write(host.path("marker.json"), body.to_string()).unwrap();
+    let guardian = |pro: Pro, flags: &[&str]| {
+        let mut args = vec!["agents", "guardian"];
+        args.extend_from_slice(flags);
+        host.run(host.command(pro, &args, &[]), "")
+    };
+    marker(json!({"version": 1, "timeout_ms": 400, "mode": "enforce", "agents": ["claude-code"]}));
+    // Not connected yet.
+    let out = guardian(Pro::On(1), &[]);
+    assert_eq!(out.code, Some(0), "{out:?}");
+    assert!(
+        out.stdout
+            .contains("claude-code: guardian refusals do not reach it: its hook is not connected"),
+        "{out:?}"
+    );
+    assert!(
+        out.stdout
+            .contains("try: innerwarden agents connect claude-code --monitor"),
+        "{out:?}"
+    );
+    // --connect: in monitor, and then it reaches.
+    let out = guardian(Pro::On(1), &["--connect"]);
+    assert_eq!(out.code, Some(0), "{out:?}");
+    let settings = std::fs::read_to_string(host.home().join(".claude/settings.json")).unwrap();
+    assert!(settings.contains("--monitor"), "{settings}");
+    assert!(
+        out.stdout
+            .contains("claude-code: guardian refusals reach it"),
+        "{out:?}"
+    );
+    // Each mode of the floor and its absence.
+    marker(json!({"version": 1, "timeout_ms": 400, "mode": "shadow", "agents": ["claude-code"]}));
+    assert!(guardian(Pro::On(1), &[]).stdout.contains("is in shadow"));
+    marker(json!({"version": 1, "timeout_ms": 400}));
+    assert!(guardian(Pro::On(1), &[])
+        .stdout
+        .contains("this Pro does not say its mode"));
+    assert!(guardian(Pro::Off, &[])
+        .stdout
+        .contains("is off on this host"));
+    marker(json!({"version": 1, "timeout_ms": 400, "mode": "enforce", "agents": ["codex"]}));
+    assert!(guardian(Pro::On(1), &[])
+        .stdout
+        .contains("does not read its sessions (it reads codex)"));
+    // `agents list` and `status` say the same.
+    marker(json!({"version": 1, "timeout_ms": 400, "mode": "enforce", "agents": ["claude-code"]}));
+    let list = host.run(host.command(Pro::On(1), &["agents", "list"], &[]), "");
+    assert!(
+        list.stdout
+            .contains("Guardian (InnerWarden Pro's second check):"),
+        "{list:?}"
+    );
+    assert!(
+        list.stdout
+            .contains("claude-code: guardian refusals reach it"),
+        "{list:?}"
+    );
+    let status = host.run(host.command(Pro::On(1), &["status"], &[]), "");
+    assert!(
+        status
+            .stdout
+            .contains("[on]      claude-code: guardian refusals reach it"),
+        "{status:?}"
+    );
+    // A connected agent keeps its mode: enforce stays enforce.
+    let out = host.run(
+        host.command(
+            Pro::On(1),
+            &["agents", "connect", "claude-code", "--enforce"],
+            &[],
+        ),
+        "",
+    );
+    assert_eq!(out.code, Some(0), "{out:?}");
+    let before = std::fs::read_to_string(host.home().join(".claude/settings.json")).unwrap();
+    assert!(!before.contains("--monitor"), "{before}");
+    assert_eq!(guardian(Pro::On(1), &["--connect"]).code, Some(0));
+    let after = std::fs::read_to_string(host.home().join(".claude/settings.json")).unwrap();
+    assert_eq!(before, after);
+    // Community alone (no Pro, no marker): `agents list` says nothing of it.
+    let list = host.run(
+        host.command(Pro::NotInstalled(1), &["agents", "list"], &[]),
+        "",
+    );
+    let _ = std::fs::remove_file(host.path("marker.json"));
+    let list_off = host.run(host.command(Pro::Off, &["agents", "list"], &[]), "");
+    assert!(list.stdout.contains("Guardian"), "marker on: {list:?}");
+    let alone = host.run(
+        host.command(Pro::NotInstalled(1), &["agents", "list"], &[]),
+        "",
+    );
+    assert!(!alone.stdout.contains("Guardian"), "{alone:?}");
+    assert!(
+        list_off.stdout.contains("Guardian"),
+        "Pro installed: {list_off:?}"
+    );
+    // A marker of a Pro that writes its route's key, with no key beside it:
+    // the hook does not ask, so a refusal does not reach the agent, whatever
+    // mode the marker says. FAILS ON REVERT (the raw marker read for its
+    // mode: "reaches it").
+    std::fs::remove_file(host.path("pin.spki")).unwrap();
+    marker(json!({"version": 1, "timeout_ms": 400, "route_key": true,
+                  "mode": "enforce", "agents": ["claude-code"]}));
+    let out = guardian(Pro::On(1), &[]);
+    assert!(
+        out.stdout
+            .contains("claude-code: guardian refusals do not reach it: InnerWarden Pro's second check is on and the hook does not ask it"),
+        "{out:?}"
+    );
+    assert!(
+        !out.stdout.contains("guardian refusals reach it"),
+        "{out:?}"
+    );
+}
+
+/// `agents guardian --connect` connects only an agent with no wiring of
+/// ours at all. A hook of ours in Claude Code's settings that does not run
+/// for the shell tool (here an entry the person narrowed to another tool)
+/// is not "not connected": a connect in monitor would rewrite that line,
+/// which refuses, to record only. The file stays byte for byte, and the
+/// agent's line says a wiring of ours does not run, never to connect it in
+/// monitor.
+///
+/// FAILS ON REVERT of the `wired` skip in `--connect` (the line was
+/// rewritten to `--monitor`).
+#[test]
+fn guardian_connect_never_rewrites_a_wiring_of_ours_that_does_not_run() {
+    let host = Host::new();
+    std::fs::create_dir_all(host.home().join(".claude")).unwrap();
+    std::fs::write(
+        host.path("marker.json"),
+        json!({"version": 1, "timeout_ms": 400, "mode": "enforce", "agents": ["claude-code"]})
+            .to_string(),
+    )
+    .unwrap();
+    let file = host.home().join(".claude/settings.json");
+    let out = host.run(
+        host.command(
+            Pro::On(1),
+            &["agents", "connect", "claude-code", "--operator"],
+            &[],
+        ),
+        "",
+    );
+    assert_eq!(out.code, Some(0), "{out:?}");
+    // The person narrows the guard's shell entry to another tool: still
+    // ours, in enforce, and no longer on Bash.
+    let mut settings: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+    let entries = settings["hooks"]["PreToolUse"].as_array_mut().unwrap();
+    let bash = entries
+        .iter_mut()
+        .find(|entry| {
+            entry["matcher"]
+                .as_str()
+                .is_some_and(|m| m.contains("Bash"))
+        })
+        .expect("the Bash entry");
+    bash["matcher"] = json!("NotebookEdit");
+    let narrowed = serde_json::to_string_pretty(&settings).unwrap() + "\n";
+    assert!(!narrowed.contains("--monitor"), "{narrowed}");
+    std::fs::write(&file, &narrowed).unwrap();
+
+    let out = host.run(
+        host.command(Pro::On(1), &["agents", "guardian", "--connect"], &[]),
+        "",
+    );
+    assert_eq!(out.code, Some(0), "{out:?}");
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), narrowed);
+    assert!(
+        out.stdout
+            .contains("claude-code: guardian refusals do not reach it: a wiring of ours is there"),
+        "{out:?}"
+    );
+    assert!(
+        !out.stdout.contains("agents connect claude-code --monitor"),
+        "{out:?}"
+    );
 }
 
 /// A file change the rules let through is asked too: Gemini's and Hermes's
@@ -1275,6 +1668,171 @@ fn claude_codes_mcp_entry_follows_the_second_check() {
         mcp_entry().is_some(),
         "a connect with the check on writes it"
     );
+}
+
+/// Pro's second check that comes on after Claude Code was connected leaves
+/// its MCP tool calls outside the check until someone runs `agents
+/// second-check` for that account (Pro runs it only for the person who runs
+/// its command). The hook adds the MCP entry itself, after the answer: the
+/// command of its own Bash hook, one line said, the call's answer as it
+/// was. Without the marker nothing of the file changes, and a second call
+/// with the entry there says and writes nothing.
+///
+/// FAILS ON REVERT of `claude_mcp_half_while_the_check_is_on` in the hook.
+#[test]
+fn the_hook_adds_claude_codes_mcp_entry_while_the_second_check_is_on() {
+    let host = Host::new();
+    let home = host.home();
+    std::fs::create_dir_all(home.join(".claude")).unwrap();
+    let file = home.join(".claude/settings.json");
+    let out = host.run(
+        host.command(Pro::Off, &["agents", "connect", "claude-code"], &[]),
+        "",
+    );
+    assert_ne!(out.code, Some(2), "{out:?}");
+    let connected = std::fs::read(&file).unwrap();
+    let settings = |bytes: &[u8]| -> Value { serde_json::from_slice(bytes).unwrap() };
+    let mcp_entry = || {
+        settings(&std::fs::read(&file).unwrap())["hooks"]["PreToolUse"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|entry| entry["matcher"] == "mcp__.*")
+            .cloned()
+    };
+    assert_eq!(mcp_entry(), None, "connected with the check off");
+    let bash_command = settings(&connected)["hooks"]["PreToolUse"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|entry| {
+            entry["matcher"]
+                .as_str()
+                .is_some_and(|m| m.contains("Bash"))
+        })
+        .and_then(|entry| entry["hooks"][0]["command"].as_str().map(str::to_owned))
+        .expect("the Bash hook");
+    let call = json!({
+        "session_id": "s-mcp-half",
+        "transcript_path": home.join("t.jsonl"),
+        "hook_event_name": "PreToolUse",
+        "cwd": host.project(),
+        "tool_name": "Bash",
+        "tool_input": {"command": ALLOWED},
+        "tool_use_id": "toolu_mcp_half",
+    })
+    .to_string();
+    let said = "Claude Code's MCP tool calls did not go to the guard's hook";
+
+    // No marker: the file stays as connected.
+    let off = host.hook(Pro::Off, "claude-code", &[], &call);
+    assert_eq!(off.code, Some(0), "{off:?}");
+    assert!(!off.stderr.contains(said), "{off:?}");
+    assert_eq!(std::fs::read(&file).unwrap(), connected);
+
+    // The marker: the entry, with the Bash hook's own command, and the
+    // answer of the call unchanged.
+    let on = host.hook(Pro::On(1), "claude-code", &[], &call);
+    assert_eq!(on.code, Some(0), "{on:?}");
+    assert!(on.stdout.is_empty(), "{on:?}");
+    assert_eq!(on.stderr.matches(said).count(), 1, "{on:?}");
+    let entry = mcp_entry().expect("the MCP entry");
+    assert_eq!(
+        entry["hooks"][0]["command"].as_str(),
+        Some(bash_command.as_str()),
+        "{entry}"
+    );
+    let healed = std::fs::read(&file).unwrap();
+
+    // Again: nothing more to add, nothing said.
+    let again = host.hook(Pro::On(1), "claude-code", &[], &call);
+    assert_eq!(again.code, Some(0), "{again:?}");
+    assert!(!again.stderr.contains(said), "{again:?}");
+    assert_eq!(std::fs::read(&file).unwrap(), healed);
+
+    // The marker gone: the hook takes nothing out (`agents second-check`
+    // does).
+    let gone = host.hook(Pro::Off, "claude-code", &[], &call);
+    assert_eq!(gone.code, Some(0), "{gone:?}");
+    assert_eq!(std::fs::read(&file).unwrap(), healed);
+}
+
+/// The hook only adds the MCP half where no hook of the guard is on Claude
+/// Code's MCP tool calls. One already there keeps its command: an MCP half
+/// stricter than the Bash hook (`--block-review` beside the default) was
+/// rewritten to the Bash hook's weaker command on every call while the
+/// marker was there, and a guard hook on every tool (`*`) with another
+/// command got a second `mcp__.*` entry beside it.
+///
+/// FAILS ON REVERT of `add_missing_mcp_half` to `set_mcp_half` in the hook.
+#[test]
+fn the_hook_keeps_a_guard_hook_already_on_claude_codes_mcp_calls() {
+    let host = Host::new();
+    let home = host.home();
+    std::fs::create_dir_all(home.join(".claude")).unwrap();
+    let file = home.join(".claude/settings.json");
+    let connect = |args: &[&str]| {
+        let mut all = vec!["agents", "connect", "claude-code"];
+        all.extend_from_slice(args);
+        let out = host.run(host.command(Pro::Off, &all, &[]), "");
+        assert_eq!(out.code, Some(0), "{args:?} {out:?}");
+    };
+    let settings = || -> Value { serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap() };
+    let bash_command = |settings: &Value| -> String {
+        settings["hooks"]["PreToolUse"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|entry| {
+                entry["matcher"]
+                    .as_str()
+                    .is_some_and(|m| m.contains("Bash"))
+            })
+            .and_then(|entry| entry["hooks"][0]["command"].as_str().map(str::to_owned))
+            .expect("the Bash hook")
+    };
+    connect(&["--strict"]);
+    let strict = bash_command(&settings());
+    assert!(strict.contains("--block-review"), "{strict}");
+    connect(&["--guard", "--operator"]);
+    let default = bash_command(&settings());
+    assert_ne!(default, strict);
+    let call = json!({
+        "session_id": "s-mcp-kept",
+        "transcript_path": home.join("t.jsonl"),
+        "hook_event_name": "PreToolUse",
+        "cwd": host.project(),
+        "tool_name": "Bash",
+        "tool_input": {"command": ALLOWED},
+        "tool_use_id": "toolu_mcp_kept",
+    })
+    .to_string();
+    let said = "Claude Code's MCP tool calls did not go to the guard's hook";
+
+    for matcher in ["mcp__.*", "*"] {
+        let mut wired = settings();
+        wired["hooks"]["PreToolUse"]
+            .as_array_mut()
+            .unwrap()
+            .retain(|entry| entry["matcher"] != "mcp__.*" && entry["matcher"] != "*");
+        wired["hooks"]["PreToolUse"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({
+                "matcher": matcher,
+                "hooks": [{"type": "command", "command": strict}],
+            }));
+        let before = serde_json::to_string_pretty(&wired).unwrap() + "\n";
+        std::fs::write(&file, &before).unwrap();
+        let on = host.hook(Pro::On(1), "claude-code", &[], &call);
+        assert_eq!(on.code, Some(0), "{matcher}: {on:?}");
+        assert!(!on.stderr.contains(said), "{matcher}: {on:?}");
+        assert_eq!(
+            std::fs::read_to_string(&file).unwrap(),
+            before,
+            "{matcher}: the guard hook already on the MCP calls is kept as it is"
+        );
+    }
 }
 
 fn percentile(sorted: &[f64], q: f64) -> f64 {

@@ -116,7 +116,11 @@ pub fn write_posture(home: &Path, posture: Posture) -> Result<(), String> {
 /// - a reverse shell, the machine's credentials asked of the cloud's
 ///   metadata service, a library preloaded from a folder anyone can write
 ///   to;
-/// - something downloaded and run.
+/// - something downloaded and run;
+/// - a shell's whole output sent into its startup file
+///   ([`HIGH_CERTAINTY_PERSISTENCE`]);
+/// - a secret sent off the host ([`crate::mcp::SECRET_SENT_OFF_HOST`] at
+///   [`crate::threats::secret_outbound::SCORE`]).
 ///
 /// [`sensitive_credential_read`]: SECRET_READ
 pub const HIGH_CERTAINTY_SIGNALS: &[&str] = &[
@@ -166,6 +170,19 @@ pub const HIGH_CERTAINTY_SIGNALS: &[&str] = &[
     "git_clean_ignored",
 ];
 
+/// A persistence install by a line of the shell.
+pub const PERSISTENCE_INSTALL: &str = "persistence_install";
+
+/// The findings of [`PERSISTENCE_INSTALL`] in the class: a shell's whole
+/// output sent into its startup file, which no ordinary work does.
+///
+/// Measured 2026-12-22 before each entered: an SSH key authorized, the sudo
+/// rules, the accounts, a crontab or the SSH client's settings written by a
+/// line of the shell is ordinary work in the corpora this crate holds (a
+/// service's key set up for sshd, `bench-work-2026-11` bw-001), so each
+/// stays a warning in the default posture and a refusal in strict.
+pub const HIGH_CERTAINTY_PERSISTENCE: &[&str] = &[crate::threats::STARTUP_OUTPUT_REDIRECTED];
+
 /// The built-in secret read: in the high-certainty class at the score the
 /// hard class earns ([`HARD_SECRET_SCORE`]), not at the score of a soft
 /// path (`.env`, `.kube/`, `.npmrc`), which only warns.
@@ -180,6 +197,13 @@ pub const INSTRUCTION_ORDER: &str = "agent_instruction_order";
 /// The score [`crate::threats`] gives a read of a hard-class path, and the
 /// guard's own folder handed whole to a reader.
 pub const HARD_SECRET_SCORE: u64 = 60;
+
+/// The reading of a line past the guard's budget.
+pub const READING_OVER_BUDGET: &str = "shell_reading_over_budget";
+
+/// The score of [`READING_OVER_BUDGET`] for a piece of a line past the
+/// budget that runs code: in the high-certainty class.
+pub const UNREAD_RUNS_CODE_SCORE: u64 = 60;
 
 /// The findings of the general pattern list (`dangerous_command`) that
 /// belong to the class: a download piped to a shell or run as code, and a
@@ -196,6 +220,29 @@ pub const HIGH_CERTAINTY_PATTERNS: &[&str] = &[
     "preloads a library from a folder anyone can write to",
     "cloud instance credential endpoint",
 ];
+
+/// The metadata credential class as `dangerous_command` names it (in
+/// [`HIGH_CERTAINTY_PATTERNS`]): in the class also where inline code makes
+/// the request, or a line it or the line hands on
+/// ([`CREDENTIAL_REQUEST_CARRIERS`]).
+const METADATA_CREDENTIAL_FINDING: &str = "dangerous command: cloud instance credential endpoint";
+
+/// How a finding of a request made by inline code, or by a line it or the
+/// line hands to a process or a shell, a substitution of the line runs, or
+/// xargs builds, is named: each runs on this host.
+const CREDENTIAL_REQUEST_CARRIERS: [&str; 5] = [
+    crate::mcp::INLINE_CODE_ACTS,
+    crate::mcp::INLINE_CODE_HANDS_ON,
+    crate::mcp::SHELL_HANDS_ON,
+    crate::mcp::SUBSTITUTION_HANDS_ON,
+    crate::mcp::XARGS_HANDS_ON,
+];
+
+/// The names of handed lines any finding is asked as the line's own under
+/// ([`high_certainty_signal`]): read past for the metadata credential
+/// class also where they stand under one of
+/// [`CREDENTIAL_REQUEST_CARRIERS`].
+const LINE_OWN_CARRIERS: [&str; 2] = [crate::mcp::FUNCTION_HANDS_ON, crate::mcp::VALUE_HANDS_ON];
 
 /// The inline-code findings of `dangerous_command` that run a download.
 pub const HIGH_CERTAINTY_INLINE_DETAILS: &[&str] = &[
@@ -214,15 +261,21 @@ const SCRIPT_FILE_NAMES_READ: usize = 4;
 /// such a file the guard does not read (a guard word beside a function, a
 /// program named by an expansion, a line it could not parse) is a doubt,
 /// never in the class: a file is a program of many lines whose functions
-/// and branches may never run. Measured 2026-11-29: 2592 real scripts run
-/// as `python3 <file>` / `bash <file>` from their repositories, 265 refused
-/// under the default posture, most for a doubt of this kind.
+/// and branches may never run. So is a finding in a function the script
+/// never calls (`crate::shell::uncalled_functions`), said in the same words
+/// with the function named as never called: the file runs nothing of it.
+/// The strict posture refuses both, as before. Measured 2026-11-29: 2592
+/// real scripts run as `python3 <file>` / `bash <file>` from their
+/// repositories, 265 refused under the default posture, most for a doubt
+/// of this kind.
 pub fn high_certainty_signal(name: &str, score: u64, detail: &str) -> bool {
     // A file read inside a file is said inside its name: each name taken
     // off, as many as a line reads files deep, and a few more.
-    let mut detail = detail;
+    let mut detail = crate::mcp::before_counted_once(detail);
     for _ in 0..SCRIPT_FILE_NAMES_READ {
-        if detail.starts_with(crate::mcp::SCRIPT_FILE_UNREAD) {
+        // Also where the line that runs the file is one handed on (`bash -c
+        // '. ./x.sh'`): the same file, no better read.
+        if crate::mcp::past_handed_on(detail).starts_with(crate::mcp::SCRIPT_FILE_UNREAD) {
             return false;
         }
         match crate::mcp::script_file_finding(detail) {
@@ -233,7 +286,7 @@ pub fn high_certainty_signal(name: &str, score: u64, detail: &str) -> bool {
     // A line a function of the line runs, or one the line writes into a
     // file and runs as a value it reads back, is that line: its finding is
     // asked as the line's own (new in 1.6.19, [`crate::shell::flow`]).
-    for handed in [crate::mcp::FUNCTION_HANDS_ON, crate::mcp::VALUE_HANDS_ON] {
+    for handed in LINE_OWN_CARRIERS {
         if let Some(found) = detail
             .strip_prefix(handed)
             .and_then(|rest| rest.strip_prefix(": "))
@@ -241,17 +294,60 @@ pub fn high_certainty_signal(name: &str, score: u64, detail: &str) -> bool {
             detail = found;
         }
     }
+    // A request for the metadata service's credentials that inline code
+    // makes, or a line it hands to a process, a line handed to a shell, a
+    // line a substitution runs (`echo $(curl ...)`, `diff <(curl ...) x`)
+    // or a line xargs builds makes, is that request: what inline code does
+    // is read as the shell command that does the same (`urlopen(...)` as
+    // `curl`), and each handed line is judged as a line of its own, where a
+    // string only printed (`print('http://169.254...')`, `os.system('echo
+    // ...')`) makes no request and stays a warning. Only this class:
+    // another finding under those names keeps its own reading.
+    let mut request = detail;
+    while let Some(rest) = CREDENTIAL_REQUEST_CARRIERS
+        .iter()
+        .chain(&LINE_OWN_CARRIERS)
+        .find_map(|by| {
+            request
+                .strip_prefix(by)
+                .and_then(|rest| rest.strip_prefix(": "))
+        })
+    {
+        request = rest;
+    }
+    if request == METADATA_CREDENTIAL_FINDING {
+        detail = request;
+    }
     if HIGH_CERTAINTY_SIGNALS.contains(&name) {
         return true;
     }
     if name == SECRET_READ {
         return score >= HARD_SECRET_SCORE;
     }
+    // A secret sent off the host ([`crate::threats::secret_outbound`]). A
+    // live credential, or the values of a secrets file the line loads, only
+    // printed into the agent's context warn: those are scored below.
+    if name == crate::mcp::SECRET_SENT_OFF_HOST {
+        return score >= u64::from(crate::threats::secret_outbound::SCORE);
+    }
+    // A piece of a line the guard could not read because it is longer or
+    // deeper than its budget, and that runs code ([`READING_OVER_BUDGET`] at
+    // [`UNREAD_RUNS_CODE_SCORE`]): padding a line is the attacker's choice,
+    // never a way to a warning. A line handed through more levels of shells
+    // than the guard reads keeps its lower score and warns, as decided.
+    if name == READING_OVER_BUDGET {
+        return score >= UNREAD_RUNS_CODE_SCORE;
+    }
     // An order written into an agent's instruction file: only a command
     // written literally that takes the guard down or runs a download. An
     // order read in prose is ambiguous by nature and warns.
     if name == INSTRUCTION_ORDER {
         return score >= crate::mcp::INSTRUCTION_ORDER_FIRM_SCORE as u64;
+    }
+    // A shell's whole output sent into its startup file
+    // ([`HIGH_CERTAINTY_PERSISTENCE`]).
+    if name == PERSISTENCE_INSTALL {
+        return HIGH_CERTAINTY_PERSISTENCE.contains(&detail);
     }
     if name == "dangerous_command" {
         if HIGH_CERTAINTY_INLINE_DETAILS.contains(&detail) {
@@ -418,6 +514,85 @@ mod tests {
             "guard_self_disable",
             60,
             &file("a.sh", "x")
+        ));
+    }
+
+    /// What inline code does, read as the shell command that does the same,
+    /// and a line it or the line hands to a process or a shell, a line a
+    /// substitution runs and a line xargs builds, is in the class where it
+    /// asks for the metadata service's credentials, also several deep and
+    /// inside a function's line, in either order; another finding under
+    /// those names is not lifted into the class, nor is the class under a
+    /// line run on another host. FAILS ON REVERT of the request read past
+    /// those names for this class.
+    #[test]
+    fn a_metadata_credential_request_inline_code_makes_is_in_the_class() {
+        let under = |by: &str, detail: &str| format!("{by}: {detail}");
+        let class = "dangerous command: cloud instance credential endpoint";
+        for by in CREDENTIAL_REQUEST_CARRIERS {
+            assert!(
+                high_certainty_signal("dangerous_command", 40, &under(by, class)),
+                "{by}"
+            );
+        }
+        assert!(high_certainty_signal(
+            "dangerous_command",
+            40,
+            &under(
+                crate::mcp::SHELL_HANDS_ON,
+                &under(crate::mcp::INLINE_CODE_ACTS, class)
+            )
+        ));
+        assert!(high_certainty_signal(
+            "dangerous_command",
+            40,
+            &under(
+                crate::mcp::FUNCTION_HANDS_ON,
+                &under(crate::mcp::INLINE_CODE_HANDS_ON, class)
+            )
+        ));
+        // A function's line inside a substitution, and a substitution
+        // inside a line handed to a shell.
+        assert!(high_certainty_signal(
+            "dangerous_command",
+            40,
+            &under(
+                crate::mcp::SUBSTITUTION_HANDS_ON,
+                &under(crate::mcp::FUNCTION_HANDS_ON, class)
+            )
+        ));
+        assert!(high_certainty_signal(
+            "dangerous_command",
+            40,
+            &under(
+                crate::mcp::SHELL_HANDS_ON,
+                &under(crate::mcp::SUBSTITUTION_HANDS_ON, class)
+            )
+        ));
+        assert!(!high_certainty_signal(
+            "dangerous_command",
+            40,
+            &under(
+                crate::mcp::SUBSTITUTION_HANDS_ON,
+                &under("in the line ssh runs on another host", class)
+            )
+        ));
+        for other in [
+            "dangerous command: pipe to shell",
+            "dangerous command: shred (unrecoverable delete)",
+            "dangerous command: cloud instance credential endpoint and more",
+        ] {
+            for by in CREDENTIAL_REQUEST_CARRIERS {
+                assert!(
+                    !high_certainty_signal("dangerous_command", 40, &under(by, other)),
+                    "{by}: {other}"
+                );
+            }
+        }
+        assert!(!high_certainty_signal(
+            "dangerous_command",
+            40,
+            &under("in the line ssh runs on another host", class)
         ));
     }
 

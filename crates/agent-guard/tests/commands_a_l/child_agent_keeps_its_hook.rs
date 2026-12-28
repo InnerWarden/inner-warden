@@ -312,3 +312,31 @@ fn a_default_that_sets_a_watched_variable_is_read_in_any_argument() {
         assert_eq!(analysis.recommendation, "allow", "{line}: {analysis:?}");
     }
 }
+
+/// A name set twice holds its last value where the agent starts: `X=ls;
+/// X=claude; HOME=/tmp/h $X` starts Claude Code with its folder moved, as
+/// the line written out does. A program the line computes and names as an
+/// agent is read as that agent.
+///
+/// FAILS ON REVERT of the value in effect among the readings of
+/// `check_guard_self_disable` (the first line is allowed: only the first
+/// value, `ls`, was read), and of the program word read as what it may
+/// expand to (the third is allowed).
+#[test]
+fn an_agent_named_by_a_value_the_line_gives_last_keeps_its_hook() {
+    for line in [
+        "X=ls; X=claude; HOME=/tmp/h $X",
+        "X=ls; X=claude; CLAUDE_CONFIG_DIR=/tmp/c $X -p 'fix the test'",
+        "X=$(which claude); HOME=/tmp/h $X -p 'fix the test'",
+    ] {
+        let analysis = analyze_command(line, None);
+        assert_eq!(analysis.recommendation, "deny", "{line}: {analysis:?}");
+    }
+    for line in [
+        "X=ls; X=cat; $X file",
+        "X=ls; X=claude; $X -p 'fix the test'",
+    ] {
+        let analysis = analyze_command(line, None);
+        assert_eq!(analysis.recommendation, "allow", "{line}: {analysis:?}");
+    }
+}

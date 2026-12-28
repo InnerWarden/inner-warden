@@ -135,5 +135,6 @@ restarts the gateway: restart it to load the new files.
 ## Requirements
 
 The `innerwarden` binary. `innerwarden observe install` writes its absolute
-path into `bin.json` next to this file and next to the plugin's;
-`IW_GUARD_BIN` overrides it.
+path into `bin.json` next to this file and next to the plugin's, and that
+path is the only one run: no environment variable names another, and with
+no `bin.json` nothing is run.

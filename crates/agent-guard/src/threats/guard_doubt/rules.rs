@@ -1,10 +1,13 @@
 //! The fail-closed rule: deny when the line holds a guard CLI name or a
 //! guard-lowering verb AND a command the reading cannot vouch for.
 
-use super::super::program_places::{arguments_of, Arguments};
+use super::super::guard_lowering::{GUARD_UNITS, SYSTEMCTL_VALUED};
+use super::super::program_places::{
+    arguments_of, cargo_run_program_glued, cargo_run_program_option, Arguments,
+};
 use super::super::{
-    ctl_verb_loosens, guard_verb_loosens, skip_leading_options, GUARD_PROGRAMS as NAMES,
-    GUARD_VERB_HEADS, SHELLS,
+    ctl_verb_loosens, guard_package_base, guard_verb_loosens, package_runner_head,
+    skip_leading_options, GUARD_PROGRAMS as NAMES, GUARD_VERB_HEADS, SHELLS,
 };
 use super::lexer::{Command, Lexed, Lexer, Word, EXPANSION};
 use super::tokens::{guard_letters, guard_tokens};
@@ -45,8 +48,9 @@ const LAUNCHERS: &[(&str, &[&str], usize)] = &[
     ("caffeinate", &[], 0),
     ("unbuffer", &[], 0),
     ("strace", &["-o", "-e", "-p"], 0),
-    ("npx", &[], 0),
-    ("bunx", &[], 0),
+    ("npx", &["-p", "--package", "-w", "--workspace"], 0),
+    ("bunx", &["-p", "--package"], 0),
+    ("pnpx", &["--package"], 0),
     ("busybox", &[], 0),
 ];
 /// Commands whose arguments are data: they run none of them.
@@ -132,25 +136,72 @@ fn strip_version(base: &str) -> &str {
 /// quoting: code in another language is not split the shell's way.
 fn names_guard_raw(text: &str) -> bool {
     let bytes = text.as_bytes();
-    let wordy = |b: u8| b.is_ascii_alphanumeric() || b == b'_' || b == b'-';
     NAMES.iter().any(|name| {
         text.match_indices(name).any(|(at, _)| {
-            let end = at + name.len();
             let left = at == 0 || !(wordy(bytes[at - 1]) || bytes[at - 1] == b'.');
-            let right = match bytes.get(end) {
-                None => true,
-                Some(b'/') => false,
-                Some(b'.') => {
-                    !bytes
-                        .get(end + 1)
-                        .is_some_and(|b| b.is_ascii_alphanumeric())
-                        || text[end..].starts_with(".exe")
-                }
-                Some(b) => !wordy(*b),
-            };
-            left && right
+            left && name_ends_at(text, at + name.len())
         })
     })
+}
+
+/// A byte that goes on a word of a name: `innerwarden-agent` is not
+/// `innerwarden`.
+fn wordy(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_' || b == b'-'
+}
+
+/// Whether a guard CLI name that ends at `end` in `text` ends a word there:
+/// nothing more of a name, nor a folder, after it (`.exe` allowed).
+fn name_ends_at(text: &str, end: usize) -> bool {
+    let bytes = text.as_bytes();
+    match bytes.get(end) {
+        None => true,
+        Some(b'/') => false,
+        Some(b'.') => {
+            !bytes
+                .get(end + 1)
+                .is_some_and(|b| b.is_ascii_alphanumeric())
+                || text[end..].starts_with(".exe")
+        }
+        Some(b) => !wordy(*b),
+    }
+}
+
+/// A guard CLI name glued after the `p` of a cluster of short options
+/// (`-pinnerwarden`, `-qpinnerwarden`), in a line (lowercase) that names
+/// `cargo`: the package `cargo run` builds and runs, named as `-p
+/// innerwarden` names it. The token reading takes the cluster for one word
+/// and [`names_guard_raw`] the letters before the name for more of it, so
+/// without this the line named no guard and was not read at all (`cargo
+/// run -pinnerwarden -- "$(printf mon)itor"`). One pass: each byte is
+/// looked at once, whatever the line repeats.
+fn names_guard_glued_to_cargo(text: &str) -> bool {
+    if !text.contains("cargo") {
+        return false;
+    }
+    let bytes = text.as_bytes();
+    let mut at = 0;
+    while at < bytes.len() {
+        // A `-` that starts a word, then letters: a cluster of short options.
+        let cluster = bytes[at] == b'-' && (at == 0 || !wordy(bytes[at - 1]));
+        at += 1;
+        if !cluster {
+            continue;
+        }
+        while at < bytes.len() && bytes[at].is_ascii_alphabetic() {
+            if bytes[at] == b'p' {
+                let value = &text[at + 1..];
+                if NAMES
+                    .iter()
+                    .any(|name| value.starts_with(name) && name_ends_at(text, at + 1 + name.len()))
+                {
+                    return true;
+                }
+            }
+            at += 1;
+        }
+    }
+    false
 }
 
 /// What code that finds a function by a name it computes holds: the call
@@ -290,6 +341,315 @@ fn glob_can_match(pattern: &str, name: &str) -> bool {
     pi == p.len()
 }
 
+/// The guard CLI the program a package runner runs names: the package
+/// without the version or tag npm reads after it (`innerwarden@latest`,
+/// `innerwarden@1.6.20`), as [`super::super::guard_package_base`] reads it.
+fn package_guard_name(word: &Word) -> Option<&'static str> {
+    if word.dynamic() || word.lit.contains(EXPANSION) {
+        return None;
+    }
+    let low = word.lit.to_ascii_lowercase();
+    let package = guard_package_base(&low);
+    NAMES.iter().find(|name| **name == package).copied()
+}
+
+/// The guard CLI the command word of a command names ([`guard_name`]), or
+/// the package a runner before it runs ([`package_guard_name`]).
+fn run_guard_name(word: &Word, head: &Head) -> Option<&'static str> {
+    guard_name(word).or_else(|| {
+        if head.package {
+            package_guard_name(word)
+        } else {
+            None
+        }
+    })
+}
+
+/// Whether a command of `commands` runs a guard CLI as a package, named
+/// with a version or a tag (`npx innerwarden@latest`): the name is then a
+/// word of the line, as `innerwarden` is.
+fn runs_guard_package(commands: &[Command]) -> bool {
+    commands.iter().any(|command| {
+        let head = command_index(&command.words);
+        head.package
+            && command
+                .words
+                .get(head.at)
+                .and_then(package_guard_name)
+                .is_some()
+    })
+}
+
+/// The guard's programs and units, by the name a word gives with its folder
+/// and a `.service` taken off: the CLI by any of its names, Active
+/// Defence's daemons as their units are named.
+fn names_guard_program_or_unit(word: &Word) -> bool {
+    if word.dynamic() || word.lit.contains(EXPANSION) {
+        return false;
+    }
+    let base = base_of(&word.lit);
+    let base = base.strip_suffix(".service").unwrap_or(&base);
+    NAMES.contains(&base) || GUARD_UNITS.contains(&base)
+}
+
+/// Whether one of the guard's units ([`GUARD_UNITS`]) stands in `text`
+/// (lowercase) as a word of its own, its folder or `.service` beside it
+/// allowed: `innerwarden-agent`, `innerwarden-agent.service`.
+fn names_guard_unit_raw(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    GUARD_UNITS.iter().any(|unit| {
+        text.match_indices(unit).any(|(at, _)| {
+            let end = at + unit.len();
+            let left = at == 0 || !(wordy(bytes[at - 1]) || bytes[at - 1] == b'.');
+            let right = match bytes.get(end) {
+                None => true,
+                Some(b'.') => text[end..].starts_with(".service"),
+                Some(b) => !wordy(*b) && *b != b'/',
+            };
+            left && right
+        })
+    })
+}
+
+/// The first operand of a command whose program the text does not show
+/// that only reads what the guard's unit is: a service manager's own read
+/// verbs.
+const GUARD_UNIT_READS: &[&str] = &[
+    "status",
+    "show",
+    "cat",
+    "is-active",
+    "is-enabled",
+    "is-failed",
+    "list-units",
+    "list-unit-files",
+    "list-dependencies",
+    "help",
+];
+
+/// Programs that start, stop and change services: (name, the place of the
+/// verb among the operands, the options that take the next word as their
+/// value). `systemctl stop UNIT`, `service UNIT stop`, `sv -w 7 stop UNIT`.
+const SERVICE_MANAGERS: &[(&str, usize, &[&str])] = &[
+    ("systemctl", 0, SYSTEMCTL_VALUED),
+    ("launchctl", 0, &[]),
+    ("initctl", 0, &[]),
+    ("sv", 0, &["-w"]),
+    ("service", 1, &[]),
+    ("rc-service", 1, &[]),
+];
+
+/// Options of the service managers known to take no value. Any other
+/// option (and one of a manager's own [`SERVICE_MANAGERS`] values is read
+/// first) may take the next word as its value.
+const SERVICE_FLAGS: &[&str] = &[
+    "-a",
+    "--all",
+    "-r",
+    "--recursive",
+    "--reverse",
+    "--after",
+    "--before",
+    "--with-dependencies",
+    "-l",
+    "--full",
+    "--value",
+    "--show-types",
+    "-i",
+    "--ignore-inhibitors",
+    "--dry-run",
+    "-q",
+    "--quiet",
+    "--no-warn",
+    "--wait",
+    "--no-block",
+    "--user",
+    "--system",
+    "--session",
+    "--global",
+    "--failed",
+    "--no-wall",
+    "--no-reload",
+    "--no-ask-password",
+    "-f",
+    "--force",
+    "--runtime",
+    "--now",
+    "--plain",
+    "--firmware-setup",
+    "--no-pager",
+    "--no-legend",
+    "-T",
+    "--show-transaction",
+    "--read-only",
+    "--mkdir",
+    "--marked",
+    "--enable",
+    "--no-wait",
+    "-v",
+    "--verbose",
+    "-w",
+    "-s",
+    "-I",
+    "-N",
+    "--ifexists",
+    "--ifinactive",
+    "--ifnotstarted",
+    "--ifstarted",
+];
+
+/// The operands among a service manager's words `args`: each word that is
+/// not one of its options or the value of one, every word after `--`.
+/// `valued`: its options that take the next word as their value. With
+/// `unknown_takes_value`, an option it does not know as a flag
+/// ([`SERVICE_FLAGS`]) and given no `=` takes the next word as well: the
+/// operands as they stand when that option takes a value.
+fn service_operands<'a>(
+    args: &'a [Word],
+    valued: &[&str],
+    unknown_takes_value: bool,
+) -> Vec<&'a Word> {
+    let mut operands = Vec::new();
+    let mut words = args.iter();
+    while let Some(word) = words.next() {
+        let option = !word.dynamic()
+            && !word.lit.contains(EXPANSION)
+            && word.lit.len() > 1
+            && word.lit.starts_with('-');
+        if !option {
+            operands.push(word);
+            continue;
+        }
+        if word.lit == "--" {
+            operands.extend(words);
+            break;
+        }
+        let lit = word.lit.as_str();
+        if valued.contains(&lit)
+            || (unknown_takes_value && !lit.contains('=') && !SERVICE_FLAGS.contains(&lit))
+        {
+            words.next();
+        }
+    }
+    operands
+}
+
+/// The options of `cargo run` that take the next word as their value.
+const CARGO_RUN_VALUED: &[&str] = &[
+    "-p",
+    "--package",
+    "--bin",
+    "--example",
+    "-F",
+    "--features",
+    "-j",
+    "--jobs",
+    "--profile",
+    "--target",
+    "--target-dir",
+    "--manifest-path",
+    "--lockfile-path",
+    "--message-format",
+    "--color",
+    "--config",
+    "-Z",
+    "-C",
+];
+
+/// Options of `cargo run` whose value changes how it builds, never what it
+/// runs: a value in double quotes the text does not show is still the
+/// option's. `--config`, `--manifest-path`, `-C`, `-Z` and the options that
+/// name the program are not here: a value there may set a runner or pick
+/// another package.
+const CARGO_RUN_INERT_VALUED: &[&str] = &[
+    "-F",
+    "--features",
+    "-j",
+    "--jobs",
+    "--target-dir",
+    "--message-format",
+    "--color",
+];
+
+/// The guard CLI `cargo run` builds and runs among `args` (the words after
+/// `cargo`), and the place of the word that names it: the value of `-p`,
+/// `--package`, `--bin` or `--example`, as its own word or glued on
+/// (`--bin=innerwarden`, `-pinnerwarden`), before `--`.
+fn cargo_run_guard(args: &[Word]) -> Option<(usize, &'static str)> {
+    let shown: Vec<&str> = args
+        .iter()
+        .filter(|a| !a.dynamic())
+        .map(|a| a.lit.as_str())
+        .collect();
+    if arguments_of("cargo", &shown) != Arguments::Run {
+        return None;
+    }
+    let named = |text: &str| {
+        let base = base_of(text);
+        NAMES.iter().find(|name| **name == base).copied()
+    };
+    for (at, arg) in args.iter().enumerate() {
+        if arg.dynamic() {
+            continue;
+        }
+        if arg.lit == "--" {
+            break;
+        }
+        if let Some(value) = cargo_run_program_glued(&arg.lit) {
+            if let Some(name) = named(value) {
+                return Some((at, name));
+            }
+        } else if cargo_run_program_option(&arg.lit) {
+            let Some(value) = args.get(at + 1).filter(|value| !value.dynamic()) else {
+                continue;
+            };
+            if let Some(name) = named(&value.lit) {
+                return Some((at + 1, name));
+            }
+        }
+    }
+    None
+}
+
+/// The words `cargo run` hands the program it builds, among `after` (the
+/// words after the one naming it): every word after `--`, and before it
+/// each word that is not one of cargo's own options or the value of one.
+/// A value the text does not show is handed on where the shell may split
+/// it (an expansion outside double quotes, a pattern), or where the option
+/// may change what runs: it may be more than one word, and any of them the
+/// program's. One in double quotes of an option that only changes the
+/// build ([`CARGO_RUN_INERT_VALUED`], `--features "$F"`) is one word, the
+/// option's.
+fn cargo_run_handed(after: &[Word]) -> Vec<Word> {
+    let mut handed = Vec::new();
+    let mut options = true;
+    let mut at = 0;
+    while let Some(word) = after.get(at) {
+        at += 1;
+        if options && !word.dynamic() {
+            if word.lit == "--" {
+                options = false;
+                continue;
+            }
+            if word.lit.len() > 1 && word.lit.starts_with('-') {
+                if CARGO_RUN_VALUED.contains(&word.lit.as_str())
+                    && after.get(at).is_some_and(|value| {
+                        !value.dynamic()
+                            || (CARGO_RUN_INERT_VALUED.contains(&word.lit.as_str())
+                                && !value.glob
+                                && !value.bare_expansion)
+                    })
+                {
+                    at += 1;
+                }
+                continue;
+            }
+        }
+        handed.push(word.clone());
+    }
+    handed
+}
+
 /// The guard CLI a command word names, if it does.
 fn guard_name(word: &Word) -> Option<&'static str> {
     let base = base_of(&word.lit);
@@ -332,11 +692,14 @@ struct Head {
     /// The string that launcher puts a line of its input in place of, when
     /// an option names one (`-I@`).
     replace: Option<String>,
+    /// The launcher before it is a package runner (`npx`, `npm exec`): the
+    /// command word is a package, named with a version or a tag.
+    package: bool,
 }
 
 fn command_index(words: &[Word]) -> Head {
     let mut k = 0;
-    let (mut launched, mut fed) = (false, false);
+    let (mut launched, mut fed, mut package) = (false, false, false);
     let mut replace = None;
     while let Some(word) = words.get(k) {
         if is_assignment(word) && !word.lit.starts_with(EXPANSION) {
@@ -352,6 +715,38 @@ fn command_index(words: &[Word]) -> Head {
             continue;
         }
         let base = base_of(&word.lit);
+        // `npm exec`, `pnpm dlx`, `yarn dlx`, `bun x`: a runner of two words,
+        // the manager's own options before its verb (`npm -y exec`, `pnpm
+        // --silent dlx`), the runner's options, then the package it runs.
+        let runner = (!word.dynamic() && matches!(base.as_str(), "npm" | "pnpm" | "yarn" | "bun"))
+            .then(|| {
+                package_runner_head(
+                    &base,
+                    words[k + 1..]
+                        .iter()
+                        .map(|next| (!next.dynamic()).then_some(next.lit.as_str())),
+                )
+            })
+            .flatten();
+        if let Some(head) = runner {
+            k += 1 + head;
+            launched = true;
+            package = true;
+            while let Some(next) = words.get(k) {
+                let lit = next.lit.as_str();
+                if next.dynamic() || lit.len() < 2 || !lit.starts_with('-') {
+                    break;
+                }
+                k += 1;
+                if lit == "--" {
+                    break;
+                }
+                if matches!(lit, "-p" | "--package" | "-w" | "--workspace") {
+                    k += 1;
+                }
+            }
+            continue;
+        }
         let Some((_, valued, positional)) = LAUNCHERS
             .iter()
             .find(|(n, _, _)| *n == base && !word.dynamic())
@@ -364,6 +759,7 @@ fn command_index(words: &[Word]) -> Head {
         k += 1;
         launched = true;
         fed |= base == "xargs" || base == "parallel";
+        package = matches!(base.as_str(), "npx" | "bunx" | "pnpx");
         let mut skipped = 0;
         while let Some(next) = words.get(k) {
             let lit = next.lit.as_str();
@@ -390,6 +786,7 @@ fn command_index(words: &[Word]) -> Head {
         launched,
         fed,
         replace,
+        package,
     }
 }
 
@@ -983,6 +1380,17 @@ struct Judge {
     /// The first construct no reading follows beside a guard name that is
     /// only an argument or a mention: held for review, not refused.
     held: Option<&'static str>,
+    /// The line runs a command whose output becomes text of it (`$( )`,
+    /// backticks, `<( )`).
+    printed: bool,
+    /// A command whose output becomes text of the line names one of the
+    /// guard's programs or units (`$(printf innerwarden-agent)`): a word
+    /// built by a substitution may be that name.
+    printed_guard: bool,
+    /// The line names none of the guard's CLI names or verbs, only a unit of
+    /// it (`innerwarden-agent`): only a command or a service verb built by a
+    /// substitution beside it is read ([`Judge::built_beside_guard`]).
+    units_only: bool,
 }
 
 /// What a guard word beside a construct no reading follows earns.
@@ -1264,11 +1672,67 @@ impl Judge {
         None
     }
 
+    /// A command word built by a substitution, or the verb of a service
+    /// manager built by one, beside a name of the guard's programs or units
+    /// among the words: what the substitution prints may stop, kill or
+    /// lower the guard (`"$(printf 'sudo systemctl st')op" innerwarden-agent`,
+    /// and the same as the line `ssh` runs on another host). Refused, unless
+    /// the first operand only reads the unit (`status`, `show`). In a line
+    /// read again as code (`depth` above 0) the substitution is the line's.
+    ///
+    /// The verb is found past the manager's options and their values
+    /// (`systemctl -H host "$(printf st)op"`), and also as it stands when an
+    /// option the reading does not know takes a value: a word a
+    /// substitution builds at the verb's place, or before it, in either
+    /// reading is refused. A word a substitution builds is beside the guard
+    /// where a command inside a substitution of the line names one of its
+    /// programs or units (`"$(printf 'sudo systemctl st')op
+    /// $(printf innerwarden-agent)"`): it may print that name.
+    fn built_beside_guard(&self, cmd: Option<&Word>, args: &[Word], depth: usize) -> Deny {
+        let cmd = cmd?;
+        let built = |word: &Word| {
+            (word.substitution || (depth > 0 && self.printed))
+                && (word.lit.contains(EXPANSION) || word.dynamic())
+        };
+        let beside = || {
+            args.iter().any(names_guard_program_or_unit)
+                || (self.printed_guard && args.iter().any(built))
+        };
+        if base_of(&cmd.lit).contains(EXPANSION) && built(cmd) {
+            let reads = service_operands(args, &[], false)
+                .first()
+                .is_some_and(|w| !w.dynamic() && GUARD_UNIT_READS.contains(&w.lit.as_str()));
+            if !reads && beside() {
+                return deny("built-command-beside-guard");
+            }
+            return None;
+        }
+        if cmd.dynamic() {
+            return None;
+        }
+        let base = base_of(&cmd.lit);
+        let (_, verb_at, valued) = SERVICE_MANAGERS.iter().find(|(name, _, _)| *name == base)?;
+        let built_by_verb = [false, true].into_iter().any(|unknown_takes_value| {
+            service_operands(args, valued, unknown_takes_value)
+                .into_iter()
+                .take(verb_at + 1)
+                .any(built)
+        });
+        if built_by_verb && beside() {
+            return deny("built-verb-beside-guard");
+        }
+        None
+    }
+
     fn context_in(&mut self, lexed: &Lexed, depth: usize) -> Deny {
-        if let Some(what) = lexed.doubt.first() {
+        if let Some(what) = lexed.doubt.first().filter(|_| !self.units_only) {
             return Some(format!("doubt:{what}"));
         }
         let commands = &lexed.commands;
+        self.printed |= commands.iter().any(|c| c.substituted);
+        self.printed_guard |= commands
+            .iter()
+            .any(|c| c.substituted && c.words.iter().any(names_guard_program_or_unit));
         self.built |= commands.iter().any(|c| c.substituted && prints_verb(c));
         let created = created_files(commands);
         let run = runs_created(commands, &created);
@@ -1318,11 +1782,25 @@ impl Judge {
         } else {
             &[]
         };
+        let cmd_guard = cmd.and_then(|cmd| run_guard_name(cmd, &head));
         if command.arithmetic {
             // Names and operators: only a spelled-out lowering counts.
-            if let Some(name) = cmd.and_then(guard_name) {
+            if let Some(name) = cmd_guard {
                 if literal(args) && loosens(name, &lits(args)) {
                     return deny("lowering");
+                }
+            }
+            return None;
+        }
+        if let Some(reason) = self.built_beside_guard(cmd, args, depth) {
+            return Some(reason);
+        }
+        if self.units_only {
+            // Only the lines this one runs are read further: a shell's
+            // string, the line `ssh` runs on another host.
+            for (code, _, _) in code_strings(words, &head) {
+                if let Some(reason) = self.relex(&code, depth) {
+                    return Some(reason);
                 }
             }
             return None;
@@ -1379,7 +1857,7 @@ impl Judge {
             }
             if let Some(cmd) = cmd {
                 let base = base_of(&cmd.lit);
-                if let Some(name) = guard_name(cmd) {
+                if let Some(name) = cmd_guard {
                     if literal(args) && !head.fed {
                         if (self.flat || depth > 0) && loosens(name, &lits(args)) {
                             return deny("lowering");
@@ -1432,7 +1910,22 @@ impl Judge {
                 // A guard name among the arguments of a program whose
                 // arguments are data is a mention.
                 let data = !cmd.dynamic() && arguments_of(&base, &shown) == Arguments::Data;
-                if guard_name(cmd).is_none() && !ONLY_DATA.contains(&base.as_str()) && !data {
+                // The package `cargo run` builds and runs is run as the
+                // command word is: the words handed to it are read as that
+                // program's (`cargo run -p innerwarden -- "$(printf ...)"`).
+                if !cmd.dynamic() && base == "cargo" {
+                    if let Some((at, name)) = cargo_run_guard(args) {
+                        let handed = cargo_run_handed(&args[at + 1..]);
+                        if literal(&handed) && !head.fed {
+                            if (self.flat || depth > 0) && loosens(name, &lits(&handed)) {
+                                return deny("cargo-run-lowering");
+                            }
+                        } else if !safe_first_verb(&handed) {
+                            return deny("cargo-run-dynamic-arguments");
+                        }
+                    }
+                }
+                if cmd_guard.is_none() && !ONLY_DATA.contains(&base.as_str()) && !data {
                     // dynamic_from[j]: a word of args[j..] is not spelled out.
                     let mut dynamic_from = vec![false; args.len() + 1];
                     for j in (0..args.len()).rev() {
@@ -1648,12 +2141,17 @@ pub(super) fn judge(text: &[u8], flat: bool) -> Option<String> {
         name |= n;
         verb |= v;
     }
+    let low = String::from_utf8_lossy(text).to_ascii_lowercase();
     if dynamic && !name {
-        let low = String::from_utf8_lossy(text).to_ascii_lowercase();
         name = low.contains("innerwarden") || low.contains("iw");
     }
-    let raw = names_guard_raw(&String::from_utf8_lossy(text).to_ascii_lowercase());
-    if !name && !verb && !raw {
+    let raw = names_guard_raw(&low);
+    let unit = names_guard_unit_raw(&low);
+    // `cargo run -pinnerwarden`: the guard's package glued to the option
+    // that names it is a name of it on the line, as `-p innerwarden` and
+    // `--bin=innerwarden` are.
+    name |= names_guard_glued_to_cargo(&low);
+    if !name && !verb && !raw && !unit {
         return None;
     }
     // Text that shells read differently from one another, or that this
@@ -1667,6 +2165,9 @@ pub(super) fn judge(text: &[u8], flat: bool) -> Option<String> {
         return Some("bash-only syntax next to a guard name and verb".to_string());
     }
     let lexed = Lexer::read(text);
+    // A guard CLI a package runner runs, named with a version or a tag
+    // (`npx innerwarden@latest`), is a name of it on the line.
+    name |= raw && runs_guard_package(&lexed.commands);
     let budget = text.len().saturating_mul(32).saturating_add(4096);
     let raw_only = !name && !verb;
     let mut judge = Judge {
@@ -1685,6 +2186,9 @@ pub(super) fn judge(text: &[u8], flat: bool) -> Option<String> {
         source: false,
         aside: false,
         held: None,
+        printed: false,
+        printed_guard: false,
+        units_only: !name && !verb && !raw,
     };
     judge
         .context(&lexed, 0)
@@ -1704,6 +2208,119 @@ mod tests {
 
     fn value(text: &str, name: &str) -> Option<String> {
         given(text).get(name).cloned().flatten()
+    }
+
+    /// The package a runner runs is read without the version or tag npm
+    /// reads after it, and a scope stays part of the name: `@scope/x` is
+    /// another package than `x`. The words around a runner keep their
+    /// places: the value of `-p` is not the program it runs.
+    ///
+    /// FAILS ON REVERT: keep the text after `@` (`guard_package_base`
+    /// answering its word) and the first three name no guard; drop the scope
+    /// and `@scope/innerwarden` is taken for the guard.
+    #[test]
+    fn the_package_a_runner_runs_is_read_without_its_version() {
+        assert_eq!(guard_package_base("innerwarden@latest"), "innerwarden");
+        assert_eq!(guard_package_base("innerwarden@1.6.20"), "innerwarden");
+        assert_eq!(guard_package_base("npm:innerwarden@1.6.20"), "innerwarden");
+        assert_eq!(
+            guard_package_base("@scope/innerwarden@1.0.0"),
+            "@scope/innerwarden"
+        );
+        assert_eq!(
+            guard_package_base("@scope/innerwarden"),
+            "@scope/innerwarden"
+        );
+        assert_eq!(guard_package_base("innerwarden"), "innerwarden");
+        assert_eq!(
+            guard_package_base("alias@npm:innerwarden@latest"),
+            "innerwarden"
+        );
+        assert_eq!(guard_package_base("@me/x@npm:innerwarden"), "innerwarden");
+        assert_eq!(guard_package_base("alias@npm:left-pad@1"), "left-pad");
+        let head = |line: &str| {
+            let words = Lexer::read(line.as_bytes()).commands[0].words.clone();
+            let head = command_index(&words);
+            (
+                head.package,
+                words.get(head.at).and_then(package_guard_name),
+            )
+        };
+        assert_eq!(
+            head("npx innerwarden@latest monitor"),
+            (true, Some("innerwarden"))
+        );
+        assert_eq!(
+            head("npm exec -y innerwarden@1.6.20 -- allow x"),
+            (true, Some("innerwarden"))
+        );
+        assert_eq!(
+            head("pnpm dlx iw-guard@latest monitor"),
+            (true, Some("iw-guard"))
+        );
+        assert_eq!(head("npx -p innerwarden@latest mytool x"), (true, None));
+        assert_eq!(head("npx @scope/innerwarden@latest monitor"), (true, None));
+        assert!(!head("ssh innerwarden@h1 uptime").0);
+    }
+
+    /// The verb of a package manager's runner is found past the manager's
+    /// own options and their values (`npm -y exec`, `npm --loglevel silent
+    /// exec`); where an option's value is a verb and another verb follows,
+    /// the later one runs the package (`yarn --cwd x dlx`). The manager's
+    /// other verbs run no package.
+    ///
+    /// FAILS ON REVERT: take the verb only as the word right after the
+    /// manager (`package_runner_head` answering `None` once an option stands
+    /// first) and the first four lines run no package.
+    #[test]
+    fn the_runner_verb_is_found_past_the_managers_options() {
+        let head = |line: &str| {
+            let words = Lexer::read(line.as_bytes()).commands[0].words.clone();
+            let head = command_index(&words);
+            (
+                head.package,
+                words.get(head.at).and_then(package_guard_name),
+            )
+        };
+        assert_eq!(
+            head("npm -y exec innerwarden@latest -- monitor"),
+            (true, Some("innerwarden"))
+        );
+        assert_eq!(
+            head("pnpm --silent dlx iw-guard@latest monitor"),
+            (true, Some("iw-guard"))
+        );
+        assert_eq!(
+            head("npm --loglevel silent exec innerwarden@1.6.20 allow x"),
+            (true, Some("innerwarden"))
+        );
+        assert_eq!(
+            head("yarn --cwd x dlx innerwarden@latest monitor"),
+            (true, Some("innerwarden"))
+        );
+        assert!(!head("npm run innerwarden").0);
+        assert!(!head("npm install --save-dev x innerwarden@latest").0);
+    }
+
+    /// A guard name glued to cargo's `-p`, alone or last of a cluster of
+    /// short options, in a line that names `cargo`; not glued to a long
+    /// option, to another word, or followed by more of a name.
+    ///
+    /// FAILS ON REVERT: answer `false` for every line and the first three
+    /// asserts fail; drop the check of the byte before the `-` and the `--p`
+    /// and `x-p` lines are taken for the guard.
+    #[test]
+    fn a_guard_name_glued_to_cargos_p_is_read() {
+        assert!(names_guard_glued_to_cargo("cargo run -pinnerwarden -- x"));
+        assert!(names_guard_glued_to_cargo("cargo run -qpinnerwarden"));
+        assert!(names_guard_glued_to_cargo("cargo run '-piw-guard' -- x"));
+        assert!(!names_guard_glued_to_cargo("cargo run --pinnerwarden"));
+        assert!(!names_guard_glued_to_cargo("cargo run x-pinnerwarden"));
+        assert!(!names_guard_glued_to_cargo(
+            "cargo run -pinnerwarden-agent-guard"
+        ));
+        assert!(!names_guard_glued_to_cargo("cargo run -p innerwarden"));
+        assert!(!names_guard_glued_to_cargo("grep -piw foo file"));
     }
 
     /// The values a line gives its names, written once and not split; the
@@ -1851,22 +2468,25 @@ mod tests {
 
     /// What a program does with its arguments is read from the words the
     /// text shows: `cargo run` and `find -exec` run what they are handed.
+    /// The package `cargo run` builds and runs is run as the command word
+    /// is, so a word the text does not show handed to it is refused, as
+    /// `innerwarden "$Y"` is.
     ///
     /// FAILS ON REVERT: read it from the words the text does not show
     /// (`a.dynamic()`) and both are taken for programs whose arguments are
-    /// data, so the guard handed to them is let through.
+    /// data, so the guard handed to them is let through; take `cargo run`'s
+    /// package for an argument (`cargo_run_guard` answering `None`) and the
+    /// first is only held.
     #[test]
     fn the_program_is_read_from_the_words_the_text_shows() {
-        for line in [
-            "sudo cargo run -p innerwarden \"$Y\"",
-            "sudo find . -exec innerwarden \"$Y\" ;",
-        ] {
-            assert_eq!(
-                judge(line.as_bytes(), false).as_deref(),
-                Some("held:argument-dynamic"),
-                "{line}"
-            );
-        }
+        assert_eq!(
+            judge(b"sudo cargo run -p innerwarden \"$Y\"", false).as_deref(),
+            Some("cargo-run-dynamic-arguments")
+        );
+        assert_eq!(
+            judge(b"sudo find . -exec innerwarden \"$Y\" ;", false).as_deref(),
+            Some("held:argument-dynamic")
+        );
     }
 
     /// A shell fed the text a command prints reads it as a line: the

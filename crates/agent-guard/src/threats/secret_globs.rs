@@ -15,9 +15,15 @@
 //! so the decision is the one the literal name already has, in each
 //! posture.
 //!
+//! The folder is the one each command runs in: a `cd`, `pushd` or `popd`
+//! earlier on the line moves it (`cd /srv/app && cat .e*` reads
+//! `/srv/app/.env`, whatever folder the line starts in), and a name matched
+//! after a move is written from the root.
+//!
 //! What this gives up: a pattern in a folder part (`*/.env`), a pattern
 //! behind a variable or a substitution, and a line whose folder is not
-//! known (the text alone cannot say what a pattern matches).
+//! known (the text alone cannot say what a pattern matches), as after a
+//! `cd` to a folder the text does not name.
 
 use std::path::{Path, PathBuf};
 
@@ -33,25 +39,154 @@ const MAX_DEPTH: u8 = 3;
 /// no `source` or `.` loads a file.
 pub(crate) fn unwritten_reads(line: &str, cwd: Option<&str>, home: Option<&str>) -> Option<String> {
     let mut out = Vec::new();
-    collect(line, cwd, home, 0, &mut out);
+    let start = cwd.map(|cwd| Folder {
+        path: cwd.to_string(),
+        moved: false,
+    });
+    collect(line, start.as_ref(), home, 0, &mut out);
     (!out.is_empty()).then(|| out.join(" ; "))
 }
 
-fn collect(line: &str, cwd: Option<&str>, home: Option<&str>, depth: u8, out: &mut Vec<String>) {
+/// The folder a command runs in.
+#[derive(Debug, Clone)]
+struct Folder {
+    path: String,
+    /// The line moved there with `cd`, `pushd` or `popd`: a name matched in
+    /// it is written from the root, as the folder the line started in no
+    /// longer says where it is.
+    moved: bool,
+}
+
+fn collect(
+    line: &str,
+    start: Option<&Folder>,
+    home: Option<&str>,
+    depth: u8,
+    out: &mut Vec<String>,
+) {
     let read = read_line(line);
+    let moves = read.commands.iter().any(changes_folder);
+    let walked = if moves {
+        folders(line, &read, start, home)
+    } else {
+        vec![start.cloned(); read.commands.len()]
+    };
+    // Each command is matched where the walk puts it and, always, in the
+    // folder the line started in: a move that fails (a folder not there,
+    // a file, `cd -`, a variable not read) leaves the command there, and
+    // the reading of a line that moves is never narrower than that of the
+    // line read where it started.
+    let candidates = |walked: &Option<Folder>| -> Vec<Option<Folder>> {
+        let mut tried = vec![start.cloned()];
+        if let Some(folder) = walked {
+            if start.is_none_or(|start| start.path != folder.path) {
+                tried.push(Some(folder.clone()));
+            }
+        }
+        tried
+    };
     for (at, command) in read.commands.iter().enumerate() {
         if loaded_for_use(&read, at) {
             continue;
         }
-        if let Some(segment) = rewritten(&command.words, cwd, home) {
-            out.push(segment);
+        for folder in candidates(&walked[at]) {
+            if let Some(segment) = rewritten(&command.words, folder.as_ref(), home) {
+                if !out.contains(&segment) {
+                    out.push(segment);
+                }
+            }
         }
     }
     if depth < MAX_DEPTH {
         for nested in &read.nested {
-            collect(nested, cwd, home, depth + 1, out);
+            // A substitution runs in the folder of the command that holds
+            // it; one no command holds (a redirection's target, a
+            // here-document) is matched where the line started.
+            let held_in = if moves {
+                read.commands
+                    .iter()
+                    .zip(&walked)
+                    .find(|(command, _)| {
+                        command
+                            .words
+                            .iter()
+                            .any(|word| word.substitutions.iter().any(|held| held == nested))
+                    })
+                    .and_then(|(_, folder)| folder.clone())
+            } else {
+                None
+            };
+            for folder in candidates(&held_in) {
+                collect(nested, folder.as_ref(), home, depth + 1, out);
+            }
         }
     }
+}
+
+/// Whether a command may move the folder the commands after it run in.
+/// Any word counts, so a wrapper or a keyword in front of the `cd`
+/// (`then cd x`) is not missed.
+fn changes_folder(command: &crate::shell_words::Command) -> bool {
+    command
+        .words
+        .iter()
+        .any(|word| matches!(word.text.as_str(), "cd" | "pushd" | "popd"))
+}
+
+/// The folder each command of `read` runs in, as the line moves it: the
+/// line is walked with [`super::CommandPlace`], segment by segment, which
+/// follows `cd`, `pushd` and `popd`, the variables the line sets to text
+/// written out, and the subshells a move ends with. Each segment's
+/// commands must be the line's own, in order; where they are not (a
+/// here-document's body, a substitution split at its `;`) the folder is
+/// known only up to the first command that may move it.
+fn folders(
+    line: &str,
+    read: &crate::shell_words::Line,
+    start: Option<&Folder>,
+    home: Option<&str>,
+) -> Vec<Option<Folder>> {
+    let mut place = super::CommandPlace::new(start.map_or("", |start| start.path.as_str()), home);
+    let first = place.cwd.clone();
+    let mut out: Vec<Option<Folder>> = Vec::with_capacity(read.commands.len());
+    let mut aligned = true;
+    'segments: for segment in super::shell_command_segments(line) {
+        place.step(segment);
+        let folder = if place.cwd == first {
+            start.cloned()
+        } else {
+            place.cwd.clone().map(|path| Folder { path, moved: true })
+        };
+        for command in read_line(segment).commands {
+            let same = read.commands.get(out.len()).is_some_and(|whole| {
+                whole.words.len() == command.words.len()
+                    && whole
+                        .words
+                        .iter()
+                        .zip(&command.words)
+                        .all(|(a, b)| a.text == b.text)
+            });
+            if !same {
+                aligned = false;
+                break 'segments;
+            }
+            out.push(folder.clone());
+        }
+    }
+    if aligned && out.len() == read.commands.len() {
+        return out;
+    }
+    let mut folder = start.cloned();
+    read.commands
+        .iter()
+        .map(|command| {
+            let here = folder.clone();
+            if changes_folder(command) {
+                folder = None;
+            }
+            here
+        })
+        .collect()
 }
 
 /// Whether command `at` of `read` loads a file only for the commands after
@@ -70,15 +205,7 @@ fn collect(line: &str, cwd: Option<&str>, home: Option<&str>, depth: u8, out: &m
 /// load nothing after it uses.
 fn loaded_for_use(read: &crate::shell_words::Line, at: usize) -> bool {
     let commands = &read.commands;
-    let Some(program) = commands[at]
-        .words
-        .iter()
-        .find(|word| !is_assignment(word))
-        .map(|word| word.text.as_str())
-    else {
-        return false;
-    };
-    if program != "." && program != "source" {
+    if !loads_a_file(&commands[at]) {
         return false;
     }
     let exports_all = commands[..at].iter().any(|command| {
@@ -92,35 +219,7 @@ fn loaded_for_use(read: &crate::shell_words::Line, at: usize) -> bool {
             ["set", "-a", ..] | ["set", "-o", "allexport", ..]
         )
     });
-    // The names the line sets itself (`PW="$(openssl rand ...)"`): printing
-    // one of them shows nothing the file held.
-    let set_here: Vec<&str> = commands
-        .iter()
-        .flat_map(|command| command.words.iter().take_while(|word| is_assignment(word)))
-        .filter_map(|word| word.text.split_once('=').map(|(name, _)| name))
-        .collect();
-    // The names every assignment of the line sets to text written out
-    // (`H="x-api-key: abc"`): a network client handed one of them sends
-    // nothing the file held. One set from a value (`H="$API_KEY"`,
-    // `H=$(cat k)`) anywhere on the line may carry it.
-    let literal: Vec<&str> = set_here
-        .iter()
-        .copied()
-        .filter(|name| {
-            commands
-                .iter()
-                .flat_map(|command| command.words.iter().take_while(|word| is_assignment(word)))
-                .filter(|word| {
-                    word.text
-                        .split_once('=')
-                        .is_some_and(|(set, _)| set == *name)
-                })
-                .all(|word| {
-                    let value = word.text.split_once('=').map_or("", |(_, value)| value);
-                    !value.contains(['$', '`']) && word.substitutions.is_empty()
-                })
-        })
-        .collect();
+    let (set_here, literal) = names_set_on_the_line(commands);
     // A load no command after it uses (only `set +a` follows) hands the
     // values to nothing: it stays what it was read as.
     let used = commands[at + 1..].iter().any(|command| {
@@ -144,14 +243,139 @@ fn loaded_for_use(read: &crate::shell_words::Line, at: usize) -> bool {
     if !used {
         return false;
     }
-    !commands[at + 1..]
+    !commands[at + 1..].iter().any(|command| command.writes_file)
+        && !later_commands_show_values(read, at, &set_here, &literal)
+}
+
+/// Whether command `at` of `read` loads a file whose values a later command
+/// of the line shows or sends ([`shows_values`]): `. ./.env && echo "$X"`,
+/// `. ./.env; env`, `. ./.env; curl -d "$X" URL`. A load nothing after it
+/// uses, or one used by programs that show nothing, hands no value back.
+pub(crate) fn load_shows_values(read: &crate::shell_words::Line, at: usize) -> bool {
+    read.commands.get(at).is_some_and(loads_a_file) && values_shown_after(read, at)
+}
+
+/// Whether a command of `read` after command `at`, or a line a substitution
+/// of `read` runs, shows or sends values command `at` put in the shell
+/// ([`shows_values`]): a file it loaded, or lines it read into variables
+/// (`read -r X < .env; echo "$X"`).
+pub(crate) fn values_shown_after(read: &crate::shell_words::Line, at: usize) -> bool {
+    let (set_here, literal) = names_set_on_the_line(&read.commands);
+    later_commands_show_values(read, at, &set_here, &literal)
+}
+
+/// The names the line sets itself, and of those the ones set to text
+/// written out ([`names_set_on_the_line`]), without `captured`: names the
+/// line set from what a secrets file holds (`X=$(cat .env)`), whose value
+/// printed is the file's.
+fn names_set_but<'a>(
+    read: &'a crate::shell_words::Line,
+    captured: &[&str],
+) -> (Vec<&'a str>, Vec<&'a str>) {
+    let (mut set_here, mut literal) = names_set_on_the_line(&read.commands);
+    set_here.retain(|name| !captured.contains(name));
+    literal.retain(|name| !captured.contains(name));
+    (set_here, literal)
+}
+
+/// Whether `command`, a command of `read` or one made of its words (the
+/// program `env` runs), shows or sends the values a load put in the shell
+/// or those the variables `captured` hold ([`shows_values`]).
+pub(crate) fn command_shows_values(
+    read: &crate::shell_words::Line,
+    command: &crate::shell_words::Command,
+    captured: &[&str],
+) -> bool {
+    let (set_here, literal) = names_set_but(read, captured);
+    shows_values(command, &set_here, &literal, 0)
+}
+
+/// Whether a command of `read` after command `at`, or a line a substitution
+/// of `read` other than `kept` runs, shows or sends the values a load or a
+/// substitution put in the shell, or those the variables `captured` hold
+/// (`X=$(cat .env); echo "$X"`). `kept` is the substitution that put them
+/// there, and shows nothing by being run.
+pub(crate) fn values_kept_shown_after(
+    read: &crate::shell_words::Line,
+    at: usize,
+    captured: &[&str],
+    kept: &str,
+) -> bool {
+    let (set_here, literal) = names_set_but(read, captured);
+    read.commands[at + 1..]
         .iter()
-        .any(|command| command.writes_file || shows_values(command, &set_here, &literal, 0))
-        && !read.nested.iter().any(|nested| {
+        .any(|command| shows_values(command, &set_here, &literal, 0))
+        || read
+            .nested
+            .iter()
+            .filter(|nested| *nested != kept)
+            .any(|nested| {
+                read_line(nested)
+                    .commands
+                    .iter()
+                    .any(|command| shows_values(command, &set_here, &literal, 1))
+            })
+}
+
+/// Whether `command` loads a file into the shell: `. FILE`, `source FILE`.
+fn loads_a_file(command: &crate::shell_words::Command) -> bool {
+    command
+        .words
+        .iter()
+        .find(|word| !is_assignment(word))
+        .is_some_and(|word| word.text == "." || word.text == "source")
+}
+
+/// The names the line sets itself (`PW="$(openssl rand ...)"`): printing
+/// one of them shows nothing the file held. And of those, the names every
+/// assignment of the line sets to text written out (`H="x-api-key: abc"`):
+/// a network client handed one of them sends nothing the file held. One
+/// set from a value (`H="$API_KEY"`, `H=$(cat k)`) anywhere on the line may
+/// carry it.
+fn names_set_on_the_line(commands: &[crate::shell_words::Command]) -> (Vec<&str>, Vec<&str>) {
+    let set_here: Vec<&str> = commands
+        .iter()
+        .flat_map(|command| command.words.iter().take_while(|word| is_assignment(word)))
+        .filter_map(|word| word.text.split_once('=').map(|(name, _)| name))
+        .collect();
+    let literal: Vec<&str> = set_here
+        .iter()
+        .copied()
+        .filter(|name| {
+            commands
+                .iter()
+                .flat_map(|command| command.words.iter().take_while(|word| is_assignment(word)))
+                .filter(|word| {
+                    word.text
+                        .split_once('=')
+                        .is_some_and(|(set, _)| set == *name)
+                })
+                .all(|word| {
+                    let value = word.text.split_once('=').map_or("", |(_, value)| value);
+                    !value.contains(['$', '`']) && word.substitutions.is_empty()
+                })
+        })
+        .collect();
+    (set_here, literal)
+}
+
+/// Whether a command after command `at` of `read`, or a line a substitution
+/// of `read` runs, shows or sends the values a load exported
+/// ([`shows_values`]).
+fn later_commands_show_values(
+    read: &crate::shell_words::Line,
+    at: usize,
+    set_here: &[&str],
+    literal: &[&str],
+) -> bool {
+    read.commands[at + 1..]
+        .iter()
+        .any(|command| shows_values(command, set_here, literal, 0))
+        || read.nested.iter().any(|nested| {
             read_line(nested)
                 .commands
                 .iter()
-                .any(|command| shows_values(command, &set_here, &literal, 1))
+                .any(|command| shows_values(command, set_here, literal, 1))
         })
 }
 
@@ -189,8 +413,70 @@ fn carries_a_value(
 }
 
 /// Programs that print the words they are handed: they show a value when a
-/// word names a variable the line does not set itself.
-const PRINTS: &[&str] = &["echo", "printf", "logger"];
+/// word names a variable the line does not set itself. `expr` prints a lone
+/// word as it is, `yes` prints its words without end, and `basename`,
+/// `dirname`, `realpath` and `readlink` print the path a word makes.
+const PRINTS: &[&str] = &[
+    "echo",
+    "printf",
+    "logger",
+    "expr",
+    "yes",
+    "basename",
+    "dirname",
+    "realpath",
+    "readlink",
+    // A value named as a file it cannot find is printed in the error
+    // (`ls: cannot access 'postgres://u:pw@h/db'`), and a file it finds is
+    // listed by that name.
+    "ls",
+    "stat",
+    "file",
+    "du",
+    "wc",
+    "cat",
+    "md5sum",
+    "sha1sum",
+    "sha224sum",
+    "sha256sum",
+    "sha384sum",
+    "sha512sum",
+    "b2sum",
+    "cksum",
+    "sum",
+];
+
+/// Programs that print the text they are handed, as it is or changed, on
+/// their input or in their words (`sed -n p <<< "$X"`, `tr a-z A-Z <<<
+/// "$X"`, `base64 <<< "$X"`, `sed "s/^/$X/" f`): they show a value a word or
+/// their input names.
+const FILTERS: &[&str] = &[
+    "sed", "tr", "rev", "cut", "fold", "head", "tail", "base64", "base32", "basenc", "xxd", "od",
+    "hexdump", "grep", "egrep", "fgrep", "rg", "column", "paste", "tac", "nl", "sort", "uniq",
+    "fmt", "pr", "expand", "unexpand", "strings", "iconv",
+];
+
+/// The options of `xargs` that take the next word as their value.
+const XARGS_VALUES: &[&str] = &["-I", "-n", "-L", "-P", "-s", "-d", "-E", "-a"];
+
+/// The program `xargs` runs, handed `words` after its name: the first word
+/// that is no option nor an option's value. `None` when it names none, and
+/// then it runs `echo`.
+fn xargs_program(words: &[Word]) -> Option<&str> {
+    let mut skip = false;
+    for word in words {
+        let text = word.text.as_str();
+        if std::mem::take(&mut skip) {
+            continue;
+        }
+        if text.starts_with('-') {
+            skip = XARGS_VALUES.contains(&text);
+            continue;
+        }
+        return Some(text.rsplit('/').next().unwrap_or(text));
+    }
+    None
+}
 
 /// Whether `text` names a variable (`$X`, `${X}`) other than those in
 /// `set_here`.
@@ -212,10 +498,11 @@ const INLINE_CODE: &[&str] = &[
 
 /// Whether one command's words, or a line one of them holds (`bash -c
 /// "..."` behind `docker compose exec`), show or send the values a load
-/// exported: a printer or a network client anywhere in its words, `set`
-/// alone, `export`, `declare` or `typeset` with nothing or `-p`, an
-/// interpreter handed code that shows them ([`code_shows_values`]), or code
-/// the line does not show (a file on its input, a word it expands).
+/// exported: a printer, a filter handed a value or a network client
+/// anywhere in its words, `set` alone, `export`, `declare` or `typeset` with
+/// nothing or `-p`, an interpreter handed code that shows them
+/// ([`code_shows_values`]), or code the line does not show (a file on its
+/// input, a word it expands).
 fn shows_values(
     command: &crate::shell_words::Command,
     set_here: &[&str],
@@ -237,6 +524,25 @@ fn shows_values(
             && words[at + 1..]
                 .iter()
                 .any(|word| names_a_variable(&word.text, set_here))
+        {
+            return true;
+        }
+        // Handed a value on its input or in its words, a filter prints it,
+        // and so does `xargs` running a printer, a filter or nothing
+        // (`echo`) with the value as its words.
+        let handed = || {
+            inputs.iter().any(|input| names_a_variable(input, set_here))
+                || words[at + 1..]
+                    .iter()
+                    .any(|word| names_a_variable(&word.text, set_here))
+        };
+        if FILTERS.contains(&name) && handed() {
+            return true;
+        }
+        if name == "xargs"
+            && xargs_program(&words[at + 1..])
+                .is_none_or(|program| PRINTS.contains(&program) || FILTERS.contains(&program))
+            && handed()
         {
             return true;
         }
@@ -347,7 +653,7 @@ fn is_assignment(word: &Word) -> bool {
 }
 
 /// One command rewritten, or `None` when it reads nothing unwritten.
-fn rewritten(words: &[Word], cwd: Option<&str>, home: Option<&str>) -> Option<String> {
+fn rewritten(words: &[Word], folder: Option<&Folder>, home: Option<&str>) -> Option<String> {
     let mut at = words.iter().position(|word| !is_assignment(word))?;
     // `builtin source F` and `command . F` load the file as well.
     while matches!(words[at].text.as_str(), "builtin" | "command") && at + 1 < words.len() {
@@ -356,14 +662,14 @@ fn rewritten(words: &[Word], cwd: Option<&str>, home: Option<&str>) -> Option<St
     let program = words[at].text.as_str();
     if program == "." || program == "source" {
         let file = words.get(at + 1)?;
-        let names = expanded(file, cwd, home).unwrap_or_else(|| vec![file.text.clone()]);
+        let names = expanded(file, folder, home).unwrap_or_else(|| vec![file.text.clone()]);
         let names: Vec<String> = names.iter().map(|name| quoted(name)).collect();
         return Some(format!("cat {}", names.join(" ")));
     }
     let mut changed = false;
     let mut parts = Vec::with_capacity(words.len() - at);
     for word in &words[at..] {
-        match expanded(word, cwd, home) {
+        match expanded(word, folder, home) {
             Some(names) => {
                 changed = true;
                 parts.extend(names.iter().map(|name| quoted(name)));
@@ -388,9 +694,10 @@ fn quoted(text: &str) -> String {
 }
 
 /// The names a pattern word matches in its folder that are sensitive
-/// paths (written as the word writes its folder), sorted. `None` when the
-/// word is no pattern, its folder is not known, or none matches.
-fn expanded(word: &Word, cwd: Option<&str>, home: Option<&str>) -> Option<Vec<String>> {
+/// paths (written as the word writes its folder, or from the root when the
+/// line moved to the folder it runs in), sorted. `None` when the word is no
+/// pattern, its folder is not known, or none matches.
+fn expanded(word: &Word, folder: Option<&Folder>, home: Option<&str>) -> Option<Vec<String>> {
     if !word.has(Mark::Pattern) || word.has(Mark::Expansion) {
         return None;
     }
@@ -414,19 +721,26 @@ fn expanded(word: &Word, cwd: Option<&str>, home: Option<&str>) -> Option<Vec<St
     if pattern.is_empty() {
         return None;
     }
-    let written: String = folder_chars.iter().collect();
-    let folder: PathBuf = if written.starts_with('/') {
+    let mut written: String = folder_chars.iter().collect();
+    let mut moved = false;
+    let dir: PathBuf = if written.starts_with('/') {
         PathBuf::from(&written)
     } else if word.open_tildes.first() == Some(&0) {
         let home = home?;
         Path::new(home).join(written.trim_start_matches('~').trim_start_matches('/'))
     } else {
-        Path::new(cwd?).join(&written)
+        let folder = folder?;
+        let dir = Path::new(&folder.path).join(&written);
+        if folder.moved {
+            written = format!("{}/{written}", folder.path.trim_end_matches('/'));
+            moved = true;
+        }
+        dir
     };
     // A leading dot is matched only by a dot written in the pattern.
     let dot_written = pattern.first() == Some(&'.') && marks.first() == Some(&Mark::Plain);
     let mut names = Vec::new();
-    for entry in std::fs::read_dir(&folder).ok()?.flatten().take(MAX_ENTRIES) {
+    for entry in std::fs::read_dir(&dir).ok()?.flatten().take(MAX_ENTRIES) {
         let name = entry.file_name().to_string_lossy().into_owned();
         if name.starts_with('.') && !dot_written {
             continue;
@@ -434,7 +748,11 @@ fn expanded(word: &Word, cwd: Option<&str>, home: Option<&str>) -> Option<Vec<St
         if !super::glob_names::could_be(pattern, marks, &name) {
             continue;
         }
-        let as_written = format!("{written}{name}");
+        let as_written = if moved {
+            super::collapse_path(&format!("{written}{name}"))
+        } else {
+            format!("{written}{name}")
+        };
         if super::check_sensitive_path(&as_written).is_some() {
             names.push(as_written);
         }
@@ -491,6 +809,135 @@ mod tests {
             unwritten_reads("source .venv/bin/activate", None, None).as_deref(),
             Some("cat .venv/bin/activate")
         );
+    }
+
+    #[test]
+    fn a_pattern_after_cd_is_matched_in_the_folder_the_line_moved_to() {
+        let dir = folder();
+        let a = dir.path().to_str().unwrap();
+        let empty = tempfile::TempDir::new().unwrap();
+        let b = empty.path().to_str().unwrap();
+        let read_a = Some(format!("cat {a}/.env"));
+        assert_eq!(
+            unwritten_reads(&format!("cd {a} && cat .e*"), Some(b), None),
+            read_a
+        );
+        assert_eq!(
+            unwritten_reads(
+                &format!("pushd {a} >/dev/null && head -n 3 .e*"),
+                Some(b),
+                None
+            ),
+            Some(format!("head -n 3 {a}/.env"))
+        );
+        // A folder named from the root is known with no folder to start in.
+        assert_eq!(
+            unwritten_reads(&format!("cd {a} && cat .e*"), None, None),
+            read_a
+        );
+        // A folder named from the one the line starts in.
+        let (parent, name) = (
+            dir.path().parent().unwrap().to_str().unwrap(),
+            dir.path().file_name().unwrap().to_str().unwrap(),
+        );
+        assert_eq!(
+            unwritten_reads(&format!("cd {name}; cat ./.en?"), Some(parent), None),
+            read_a
+        );
+        // A substitution after the move runs in the folder moved to.
+        assert_eq!(
+            unwritten_reads(&format!("cd {a} && x=$(cat .e*)"), Some(b), None),
+            read_a
+        );
+        // The pattern before the move is matched where the line started,
+        // and a move a subshell ends with ends with it.
+        assert_eq!(
+            unwritten_reads(&format!("cat .e*; cd {b}; cat .e*"), Some(a), None).as_deref(),
+            Some("cat .env")
+        );
+        assert_eq!(
+            unwritten_reads(&format!("(cd {a} && make); cat .e*"), Some(b), None),
+            None
+        );
+        assert_eq!(
+            unwritten_reads(&format!("(cd {b}); cat .e*"), Some(a), None).as_deref(),
+            Some("cat .env")
+        );
+        // A move to a folder the text does not say: a pattern after it is
+        // matched where the line started, as one before it is.
+        assert_eq!(
+            unwritten_reads("cd \"$X\" && cat .e*", Some(a), None).as_deref(),
+            Some("cat .env")
+        );
+        assert_eq!(
+            unwritten_reads("cat .e*; cd -; cat .e*", Some(a), None).as_deref(),
+            Some("cat .env")
+        );
+    }
+
+    #[test]
+    fn a_value_a_printer_or_a_filter_shows_keeps_the_load_a_read() {
+        for line in [
+            ". ./.env && expr \"$DATABASE_URL\"",
+            ". ./.env && yes \"$X\" | head -1",
+            ". ./.env && basename \"$X\"",
+            ". ./.env && realpath -m \"$X\"",
+            ". ./.env && sed \"s/^/$X/\" notes.txt",
+            // Every value exported: one handed on the input is shown too.
+            "set -a; . ./.env; set +a; sed -n p <<< \"$X\"",
+            "set -a; . ./.env; set +a; tr a-z A-Z <<< \"$X\"",
+            "set -a; . ./.env; set +a; base64 <<< \"$X\"",
+            "set -a; . ./.env; set +a; rev <<< \"${X}\"",
+            "set -a; . ./.env; set +a; cut -c1-80 <<< \"$X\"",
+            "set -a; . ./.env; set +a; xargs <<< \"$X\"",
+            "set -a; . ./.env; set +a; xargs -n 1 printf '%s\\n' <<< \"$X\"",
+            // A value named as a file it cannot find is printed in the error.
+            ". ./.env && ls \"$DATABASE_URL\"",
+            ". ./.env && stat \"$DATABASE_URL\"",
+            ". ./.env && wc -c \"$X\"",
+            ". ./.env && sha256sum \"$X\"",
+        ] {
+            assert_eq!(
+                unwritten_reads(line, None, None).as_deref(),
+                Some("cat ./.env"),
+                "{line}"
+            );
+        }
+        // A filter handed none of the values (what a program that used one
+        // printed, or text written out), and `xargs` handing a value to a
+        // program that prints nothing.
+        for line in [
+            ". ./.env && docker compose exec -T db psql -U \"$U\" -c 'select 1' | tail -5",
+            ". ./.env && app --token \"$T\" | grep -c ok",
+            ". ./.env && app --token \"$T\" && sort -u <<< 'b a'",
+            "set -a; . ./.env; set +a; xargs -n 1 kill <<< \"$PIDS\"",
+        ] {
+            assert_eq!(unwritten_reads(line, None, None), None, "{line}");
+        }
+    }
+
+    /// A move that may fail, or goes where the hook cannot read, leaves the
+    /// command in the folder the line started in: the pattern is matched
+    /// there, as it was before moves were read, and never only in a folder
+    /// the line may not have reached. FAILS ON REVERT (each was allowed:
+    /// the pattern was read only after a move the walk could not place, or
+    /// in a folder that is not there).
+    #[test]
+    fn a_move_that_may_fail_leaves_the_pattern_where_the_line_started() {
+        let dir = folder();
+        let a = dir.path().to_str().unwrap();
+        for line in [
+            "cd /no/such/dir; cat .e*",
+            "cd /no/such/dir 2>/dev/null || true; cat .e*",
+            "pushd /no/such/dir 2>/dev/null; head .e*",
+            "cd /etc/hostname; cat .e*",
+            "cd .. && cd - && cat .e*",
+            "cd \"$HOME\" && cat .e*",
+            "cd /tmp && (cd -; cat .e*)",
+        ] {
+            let read = unwritten_reads(line, Some(a), None).unwrap_or_default();
+            assert!(read.contains(".env"), "{line}: {read}");
+        }
     }
 
     #[test]

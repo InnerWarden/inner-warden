@@ -23,6 +23,7 @@ import { OwnToolsBlock } from "./ownTools";
 import { StaleLine } from "./parts";
 import { restartFor } from "./restart";
 import { useSource } from "./store";
+import { formatCount } from "../presentation";
 import { BODY_TEXT, H2, H3, LINK_TEXT, META_TEXT, NotRead, onPlainClick, PAGE_TITLE, PANEL, Pending, ReadAt, RestartNote, SMALL_TEXT, StepBlock } from "./ui/blocks";
 import { Icon } from "./ui/Icon";
 import { StatusPill } from "./ui/marks";
@@ -435,6 +436,17 @@ function InstanceRow({ instance, profileLabel, onDecision }: { instance: LocalIn
             ),
           )}
         </p>
+      )}
+      {instance.projectRecord === undefined ? null : (
+        <div data-project-record className="max-w-xl">
+          <StepBlock
+            step={{
+              label: `${formatCount(instance.projectRecord.refused)} refused in this jail, not counted in Decisions`,
+              command: instance.projectRecord.command,
+              line: "The jail keeps its own record in the project folder. This command tells it.",
+            }}
+          />
+        </div>
       )}
       <TechnicalOnly>
         <dl className="mt-1 space-y-0.5 text-[11px] leading-4 text-(--iw-ink-3) [overflow-wrap:anywhere]">

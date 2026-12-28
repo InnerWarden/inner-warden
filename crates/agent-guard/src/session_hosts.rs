@@ -19,6 +19,8 @@
 //!
 //! - Download and run code from a host nobody named: refused in both
 //!   postures ([`RUN_UNSEEN`], in the high-certainty class).
+//!   One line is let by: the install line of a toolchain's own site, from a
+//!   closed list and read whole (`crate::official_installer`).
 //! - Only download from such a host: a review of its own ([`FETCH_UNSEEN`]),
 //!   outside the agent floor, which both postures run with a warning, a hook
 //!   line with `--block-review` too ([`review_only_for_an_unseen_fetch`]).
@@ -596,6 +598,11 @@ pub fn with_unseen_host(
         return None;
     };
     let host = unseen_host(line, &said)?;
+    // A release from its maker's own site: a person who asks for the program
+    // names no host.
+    if crate::maker_sites::only_from_the_maker(line).is_some() {
+        return None;
+    }
     // A file downloaded into a folder of the search path and run by its
     // bare name runs what was downloaded, though the line's own rules read
     // only a download there.
@@ -604,6 +611,11 @@ pub fn with_unseen_host(
         || crate::threats::download_runs_by_bare_name(
             &crate::shell::flow::resolve(line).read(line),
         );
+    // The install line of a toolchain's own site, read whole: a person who
+    // asks for the program names no host.
+    if crate::official_installer::verdict_is_known(verdict) {
+        return None;
+    }
     let (signal, score, detail) = if runs {
         (
             RUN_UNSEEN,

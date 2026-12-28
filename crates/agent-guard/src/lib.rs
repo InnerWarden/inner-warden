@@ -35,6 +35,7 @@
 // product that pins this crate by revision, so treat these as published API.
 pub mod detect;
 pub mod frameworks;
+pub mod maker_sites;
 pub mod mcp;
 pub mod mcp_code_mode;
 pub mod mcp_proxy;
@@ -78,6 +79,7 @@ pub mod mcp_unproxied;
 pub mod mcp_wire;
 pub mod mcp_wire_toml;
 pub mod mcp_wire_yaml;
+pub mod mode_asked;
 // Profiles per type of agent: the layer between the general policy and an
 // instance. Read only where a profiles file exists.
 pub mod posture;
@@ -87,6 +89,9 @@ pub mod render;
 // The seccomp filter a Linux jail of `innerwarden contain` starts under, in
 // the style of Flatpak. Pure, and the one definition of its bytes for each
 // architecture, so they are built and checked the same on every host.
+// The top-level domains delegated in the DNS root zone: a host name ends in
+// one, a file name in code usually does not.
+pub(crate) mod root_zone;
 pub mod seccomp;
 // The values a session read from secret files, as keyed fingerprints, for
 // the MCP proxy to refuse a call that sends one on.
@@ -112,10 +117,16 @@ pub mod user_prompt;
 mod agent_instructions;
 mod arg_chain;
 mod description_poison;
+// What an analysis read of a text, kept until the analysis ends.
+mod kept;
 mod line_values;
 // What an SQL tool is asked to write, told from SQL injected into a value.
 mod mcp_sql;
 mod mention;
+// The install line a toolchain's own site gives, told from every other
+// download that runs.
+pub mod installer_path;
+pub mod official_installer;
 mod private_temp;
 mod shell;
 mod shell_words;

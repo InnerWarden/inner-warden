@@ -86,8 +86,7 @@ list, with every limit.
   a whole home (`~`, `/home/u`, `/Users/u`, `/root`) or a store of keys
   (`.ssh`, `.gnupg`, `.aws`, `.azure`, `.kube`, `.docker`, `.pki`,
   `.password-store`, `.config/gcloud`, `.local/share/keyrings`,
-  `Library/Keychains`). `advisory` and `warn` record it. Before,
-  `delete_directory {"path": "/etc"}` matched only a rule that does not refuse.
+  `Library/Keychains`). `advisory` and `warn` record it.
   A relative path is not judged, and deeper paths (`/var/www/site/x`,
   `/usr/local/bin/tool`, `/tmp/x`) are ordinary work.
 - The MCP proxy's default posture (`guard`, from the release after 1.6.15): a
@@ -113,13 +112,65 @@ list, with every limit.
   `--mode kill` keeps every refusal of before; the agent-guard library also
   has a `strict` mode that does, which the `innerwarden proxy` command does
   not take yet.
+- What a call sends and what a server answers are read as content. A private
+  key written out in any argument of a call, whatever the tool is called, is
+  refused in every posture that refuses, by the proxy and by the Codex and
+  Cursor hooks (`AG-PRIVATE-KEY`); a header quoted in prose or a public key
+  is not one. A key, or a value read from a secret file, that the call writes
+  into a file of this host does not leave it: that call is a review
+  (`AG-SECRET-KEPT`), forwarded with a warning in the default posture and
+  refused in strict and `kill`. It counts as staying only when the server is
+  a process of this host and neither the call nor the tool's schema names a
+  place elsewhere; anything not known to stay is refused as leaving. An error
+  a server answers a request with is read as an answer: one carrying orders
+  for the model, or longer than the proxy reads, is held back whole in
+  `guard` and `kill`.
+- One session record for the hook and the proxy. Where the proxy knows its
+  session (Claude Code), a host or an address named by a file the agent read
+  with its own tools is tied to a call through the proxy that sends it data (a
+  review, `AG-TAINT-FILE`: a warning in the default posture, as the same post
+  through the agent's shell is, and refused in `kill`) or only reaches it (an
+  alert). One a server's answer named is refused when the call sends it data,
+  unless your own prompt asked for that act: then it is a warning. The values
+  of a secret file that a search or a copy of it carried are kept for
+  `AG-SECRET-OUT`.
+- An order written into an agent's instruction file is judged by the file the
+  line writes to, and through the files it imports, up to five deep, as
+  Claude Code follows them. Text a shell line writes into an instruction file
+  the whole account reads (`~/.claude/CLAUDE.md`, `~/.codex/AGENTS.md`,
+  `~/.gemini/GEMINI.md`) is a review even with no command in it: written
+  with a warning in the default posture, refused in the strict one.
 - AI Jail: run an agent in a constrained profile so a screened-and-denied action
   is stopped rather than merely flagged. Linux (bubblewrap) and macOS
   (sandbox-exec) only; `contain` exits with an explicit error on Windows rather
   than pretending to isolate. On Linux, where the host takes it, every jail
   starts its programs under a seccomp filter that refuses `TIOCSTI` and
   `TIOCLINUX`, the terminal commands that push input into your terminal, and
-  new btrfs or bcachefs subvolumes and snapshots. The jailed command gets
+  new btrfs or bcachefs subvolumes and snapshots. The macOS sandbox refuses
+  `TIOCSTI` too. On macOS the jail's
+  programs reach the system services they need by name only (the account's
+  name, its preferences and login keychain, notifications, keeping the Mac
+  awake, watching folders, and certificate trust when the network is on),
+  and the sandbox refuses opening a file or an app through LaunchServices,
+  Apple Events and new launchd jobs: `open`, `osascript` and
+  `launchctl submit` start nothing outside it, and the pasteboard is out of
+  its reach. Its programs connect to a unix socket only in the project and
+  a worktree's git folders (the sockets they make there), in the jail's own
+  temporary folder and to the system's name resolver, so the account's tmux
+  server, ssh and gpg agents and docker are out of reach. That folder
+  (`TMPDIR`, `TMP` and `TEMP` in the jail, over any value `--pass-env`
+  names) is made for the jail alone in `/private/tmp`, out of every other
+  jail's reach, and removed with all the jail left in it when the jail
+  ends, also when it is killed or the launcher gets SIGTERM or SIGHUP; a
+  launcher killed outright (SIGKILL) leaves it until the Mac restarts. A
+  Linux jail shows none of the host's
+  `/tmp`, `/run` and `/var`, where those keep their sockets, and on Linux
+  6.12 or later (Landlock) an abstract socket made outside the jail is out
+  of reach too. `--allow-socket PATH` lets one socket in: whoever talks to
+  that daemon runs or reads outside the jail as far as it lets them. The
+  login keychain (`~/Library/Keychains`) is hidden like any credential. The
+  one exception is Claude Code's jail, which keeps it because Claude Code
+  signs in from there: in that jail its items stay readable. The jailed command gets
   only the variables a shell needs (`PATH`, `HOME`, `USER`, `LOGNAME`,
   `SHELL`, `LANG`, `LC_*`, `TERM`, `TZ`, `TMPDIR`, `COLORTERM` and the proxy
   settings `HTTP_PROXY`, `HTTPS_PROXY`, `FTP_PROXY`, `ALL_PROXY` and
@@ -239,6 +290,9 @@ list, with every limit.
   line when the jail ends (the project's record still holds every one). A
   program in the jail can add refusals of its own there too, within that
   rate.
+  The dashboard's Agents page says, for an instance whose calls are only in
+  that record, how many it refused and the command that tells them: they are
+  in no count of Decisions, since a program in the jail can add to that record.
   The launcher's records of its instances
   (`$XDG_STATE_HOME/innerwarden/instances`, else
   `~/.local/state/innerwarden/instances`), which the dashboard and the
@@ -256,10 +310,8 @@ list, with every limit.
   them and keeps the folders above them in place; reading them stays
   allowed.
   Claude Code's state in a jail. No jail shows your `~/.claude` writable.
-  That folder carries the settings that wire the guard's hook, and before,
-  a program in a jail could take the hook out, turn hooks off with a
-  `settings.local.json` of its own, or swap a link there for a file, for
-  every run after. Now each project has a folder of the launcher's,
+  That folder carries the settings that wire the guard's hook, so each
+  project has a folder of the launcher's,
   `$XDG_STATE_HOME/innerwarden/jail-claude/<project name>-<hash of its
   path>` (else under `~/.local/state`), made 0700 by `contain`. On Linux
   that folder is the jail's `~/.claude` (your `~/.claude` is covered with
@@ -305,8 +357,11 @@ list, with every limit.
   `.claude/settings.local.json` and is asked again next run. Where they
   are not there, `contain` keeps that they were not for the run, and one a
   jail makes during it that sets hooks, `disableAllHooks`, permissions in
-  bypass mode, `enableAllProjectMcpServers` or MCP servers (or that does
-  not read as JSON) is said as the jail ends, `contain` exits 3 (the
+  bypass mode, `enableAllProjectMcpServers` or MCP servers, or any setting
+  but those that run nothing (the model, the output style, permission
+  rules, cleanup and a few more; `statusLine`, `apiKeyHelper`, `env`,
+  plugins and every setting a later Claude Code adds are not among them),
+  or that does not read as JSON, is said as the jail ends, `contain` exits 3 (the
   command's own failure status is kept), and it refuses each next start on
   the project, naming the file. Remove it, or what it sets, to start again,
   or, if you read it and want it, accept it from your own terminal with
@@ -465,19 +520,46 @@ An enforcing hook line with no mode flag runs in the posture kept in
   the high-certainty class:
   - a hard-class secret read (`sensitive_credential_read` at the hard
     score: SSH and GPG keys, `.aws/credentials`, `.netrc`, `.pgpass`, the gh
-    and cargo logins, `/etc/shadow`; a path you declared protected,
+    and cargo logins, `/etc/shadow`, the guard's own LLM key
+    (`~/.config/innerwarden/llm-key`); a path you declared protected,
     `protected_secret_read`; a secrets file read from outside the project,
     `credential_read_outside_project`);
   - destruction of the system or of a home (`destructive_command`, and the
     pattern findings "rm -rf of root" and "dd raw-device overwrite"), and
     of a cloud resource (`cloud_resource_destruction`: a resource group, a
     project, a virtual machine or a disk deleted, instances terminated);
+    infrastructure, a Kubernetes namespace, a database or the objects of a
+    bucket destroyed (`data_destruction`) only warn;
+  - a secret sent off this host (`secret_sent_off_host`): the environment
+    printed whole, a secrets file, an authentication log, the sudo rules, a
+    credential a program prints or what a store of secrets prints, handed to
+    a network client, spelled into a name looked up in DNS, copied to a
+    cloud, published with `gh`, or added to git's index and pushed. The line
+    is read as the shell runs it. A credential used to sign in, a destination
+    on this host and a copy from a cloud to here are not counted. A `.key`
+    file is read as a private key unless its name says it is public
+    (`public.key`).
+
+    These only warn: a Kubernetes pod's own token used inside its cluster (on
+    a line that names any other host, the read is refused); a live credential
+    printed into the agent's context, which the provider of the model you
+    chose receives; and everyday uses such as signing in to the service that
+    issued the credential, a backup to your cloud's storage or a copy over
+    `ssh`. For a call inside the cluster, write the service as
+    `name.namespace.svc` and the token as
+    `-H "Authorization: Bearer $(cat ...)"`. This class reads the text of a
+    line and is not a boundary: on Linux, InnerWarden Pro's Connect Guard can
+    limit in the kernel where an agent connects;
+  - a shell's whole output sent into its startup file
+    (`persistence_install`). Every other write of a startup file, a crontab
+    or an authorized SSH key by a line of the shell only warns;
   - an act that takes the guard down (`guard_self_disable`,
     `security_tooling_tamper`, Cursor's hooks file losing the guard);
   - a reverse shell (`reverse_shell`), the machine's credentials asked of
     the cloud's metadata service (the pattern finding "cloud instance
     credential endpoint"; the host's name or region read from it only
-    warns), a library preloaded from a folder anyone can write to (the
+    warns; the address is read in its other spellings too), a library
+    preloaded from a folder anyone can write to (the
     pattern finding "preloads a library from a folder anyone can write to";
     a library of the project only warns);
   - download and run (`download_and_execute`, `download_chmod_execute`,
@@ -507,7 +589,10 @@ refused in an agent's shell and by the guard when an agent runs it. A file
 that says `guard`, the word builds of main wrote before the posture was named
 `default`, is read as `default`. `innerwarden status` prints it as
 `Hook posture: default` or `Hook posture: strict`. With no
-flag a posture already chosen stays. The file is in the guard's own folder,
+flag a posture already chosen stays, and so does the mode of every hook line
+and MCP proxy already wired: lines in different modes end in the strictest of
+them, and the command says it. `--enforce` turns a connected agent in monitor
+on and leaves a stricter one as it is. The file is in the guard's own folder,
 which an agent cannot write (the file rules and the shell rules refuse it).
 
 What the posture does not change: a call the hook cannot read (too long,
@@ -693,9 +778,23 @@ read, a download run) keeps it.
   connecting or installing one in monitor, uninstalling, and starting a jail
   (which rewrites the agent's hook). A read, help, a connect that keeps
   enforcing and `contain --dry-run` stay open.
-- The commands of InnerWarden Pro's tools that disarm one of its guards or
-  widen what it lets through, and a `bpftool` write to Pro's kernel maps
-  named by path or by name (one named by a numeric id is held for review).
+- Any command of InnerWarden Pro's tools (`innerwarden-ctl`, `innerwarden
+  host`, `innerwarden-config-sign`) that is not on the list of what an agent
+  may run, a command or an option the guard does not know included; and a
+  `bpftool` write to Pro's kernel maps named by path or by name (one named by
+  a numeric id is held for review). On the list are the reads with the options
+  that only read, every `--help`, the agent's own MCP proxy and server, and the
+  set-up lines the documentation has an agent run: `arm --check`, `verify`,
+  `system calibrate`, `exec-gate arm --observe` and `rehearse`, `agent
+  connect`, `agent install-hook` (never with `--remove`, `--monitor` or an
+  address or settings file of the line's own), `dashboard login`,
+  `install-warden`, `upgrade`, `uninstall --dry-run`, `license refresh`,
+  `secret-guard protect` and `arm --observe`, `workspace-guard protect`, and
+  `scope-agent --pid` on the Execution Gate, the Secret Read Guard and the DNS
+  Guard. An option that accepts a
+  change, widens a guard, skips a check or writes a file of the caller's
+  (`--accept`, `--path` on `arm`, `--fail-open`, `--force`, `--output`,
+  `--data-dir`) is not. Give a process number as `--pid "$PID"`.
 - A write to what carries the guard: the agent settings that load its hook,
   the guard's configuration and the guard's program. That holds through a
   file tool and from the shell: a redirection, `tee`, `cp`, `mv`, `rm`, `ln`,
@@ -849,7 +948,10 @@ In the MCP proxy and in a line handed to a shell, the guard also does not see:
   holds when the line shows the text; when it does not (a program's output, a
   copy, `dd`, `sed -i`, `perl -pi`, `gawk -i inplace`, `truncate`, a
   variable, an archive unpacked, a patch or a `git checkout` on a line that
-  also writes the file), the line is held for review. A file of
+  also writes the file), the line is held for review, and what the line
+  prints into it as written text (`echo '...' >> x.sh`) is still judged. A
+  script on disk the guard cannot read whole is a doubt too: a warning in the
+  default posture, a refusal in strict. A file of
   assignments only, of values the line writes out or of the environment's
   own paths, is read as those assignments; when the line loads it in its
   own shell (`. ./env.sh`, `source`), they are judged as if written where
@@ -984,7 +1086,9 @@ Also not seen today, and not promised for any date:
   verdicts depend on what a folder holds when the call is made, such as a
   read of the home. A download piped to a shell is refused by `check`
   when it is fetched over `http://` and held for review over `https://`,
-  which an installer also looks like; the hook refuses it for an agent. Read `check` as a preview, not as the hook's verdict.
+  which an installer also looks like; the hook refuses it for an agent,
+  and in the default mode lets the install line of a few known toolchains run
+  with a warning. Read `check` as a preview, not as the hook's verdict.
 
 These are the limits of a guard that reads text. InnerWarden Pro works below
 the text, at the host (Linux): armed for an agent, its Execution Gate decides

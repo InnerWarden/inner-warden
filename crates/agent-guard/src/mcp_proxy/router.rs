@@ -147,12 +147,16 @@ fn route_client_to_server(
                 t.described_of(&name),
                 person.as_ref(),
             );
-            let alert = t.arg_taint_alert_asked(&name, &args, person.as_ref(), asked.as_deref());
+            // What the results this proxy relayed named, and what the
+            // agent's own tool results did, as the hook recorded them
+            // (`super::taint`, "What the hook saw").
+            let alert = t.call_taint_alert(&name, &args, person.as_ref(), asked.as_deref());
             // What the call sent, so the answer repeating it does not taint
             // it. A call that only reaches a place a result named (an alert
             // that does not block) is the agent's own.
             let steered = alert.as_ref().is_some_and(|alert| alert.block);
             t.note_call(env.id.as_ref(), &args, steered);
+            t.said.note_call(env.id.as_ref(), &args);
             if let Some(alert) = alert {
                 verdict.allowed &= !alert.block;
                 verdict.alerts.push(alert);
@@ -164,6 +168,21 @@ fn route_client_to_server(
                 verdict.allowed = false;
                 verdict.alerts.push(alert);
             }
+            // A secret the call writes into a file of this host stays: a
+            // review, not the refusal of one that leaves (`super::off_host`).
+            super::off_host::settle(
+                &mut verdict,
+                &[
+                    super::content::PRIVATE_KEY_RULE,
+                    super::secret_out::SECRET_OUT_RULE,
+                ],
+                || {
+                    let kept = t.secrets.reader();
+                    t.call_stays_on_host(&name, &args, &|text| {
+                        super::content::holds_private_key(text) || kept(text)
+                    })
+                },
+            );
             if let Some(file) = super::secret_out::secret_file_read(&args) {
                 t.secrets.note_read(env.id.as_ref(), file);
             }
@@ -463,6 +482,10 @@ fn route_server_to_client(
                     &content,
                     Provenance::of_result(tool, is_error),
                 );
+                // As said, for InnerWarden Pro's second check, when this
+                // host runs it (`super::transport::SecondCheck`).
+                t.said
+                    .keep_answer(env.id.as_ref(), tool.unwrap_or("unknown tool"), &content);
                 // An answer read as carrying orders for the model (the
                 // transport withholds it in a mode that blocks): a tool it
                 // names is the one it asked for (`super::effect`).
@@ -553,7 +576,138 @@ fn route_server_to_client(
                 deciding_layer: None,
             }
         }
+        (method, None) if env.method.is_none() && env.error.is_some() => {
+            // An error a server answers a request with: its message and its
+            // data reach the client as an answer does, and a client hands a
+            // tool's error to the model as the tool's result. Read as an
+            // answer (orders aimed at the model, injection, the part past
+            // what is read), held back whole by the transport in a mode that
+            // blocks, and, for a call or a read, kept as its answer
+            // (`super::taint`), the record of what was said included.
+            let error = env.error.as_ref().unwrap_or(&Value::Null);
+            let whole = json_leaves(error);
+            let length = whole.len();
+            let scanned = truncate_on_boundary(whole, MAX_SCANNED_RESULT_BYTES);
+            let read = scanned.len();
+            let content = crate::redact::redact_secrets(&scanned).text;
+            let mut verdict = inspect_answer(&content, (read, length), engine);
+            let mut notice = None;
+            if let (Some(t), true) = (taint, error_read_as_answer(method)) {
+                if read < length {
+                    t.seen.note_unread();
+                }
+                // A secret file the call read failed to come back: nothing
+                // of it is kept.
+                let _ = t.secrets.take_read(env.id.as_ref());
+                let tool = responded.and_then(|r| r.tool.as_deref());
+                t.record_answer(env.id.as_ref(), &content, Provenance::of_result(tool, true));
+                if carries_orders(&verdict) {
+                    t.seen.record_ordered_answer(&content);
+                }
+                notice = short_notice(t);
+            }
+            verdict.alerts.extend(notice);
+            ProxyDecision {
+                verdict,
+                direction: dir.label(),
+                method: method.map(str::to_string),
+                tool_name: None,
+                tool_summary: None,
+                request_id: env.id.clone(),
+                deciding_layer: None,
+            }
+        }
         _ => pass_through(dir),
+    }
+}
+
+/// Whether the error answering a request of `method` is kept as the answer
+/// to it (`super::taint`): a call or a read, whose answer a later call may
+/// reuse. Any other error is kept only as said ([`record_server_text`]).
+fn error_read_as_answer(method: Option<&str>) -> bool {
+    matches!(method, Some("tools/call" | "resources/read"))
+}
+
+/// The rule of a response no request of the client's is waiting for: its id
+/// names no request in flight (the answer was already taken, by a decoy sent
+/// first, or the id was never asked), or it is not a well-formed response
+/// ([`super::jsonrpc::is_well_formed_response`]). A mode that blocks holds
+/// it back from the client (the transport); every mode reports it.
+pub const UNSOLICITED_RULE: &str = "MCP-UNSOLICITED-RESPONSE";
+
+/// Whether a server message with no method is response-shaped: it carries
+/// an id or a result. An error with no id is not: it is the reply JSON-RPC
+/// gives to a line the server could not read (5.1), which no request is
+/// waiting for by design.
+pub(super) fn is_response_shaped(env: &JsonRpcEnvelope) -> bool {
+    env.method.is_none() && (env.id.is_some() || env.result.is_some())
+}
+
+/// A response no request of the client's is waiting for ([`UNSOLICITED_RULE`]),
+/// read by its shape, since no request says what it answers: a list of tools
+/// is read as a listing ([`inspect_tools_list_result`]) and against the pins
+/// (without pinning or holding anything: a listing nobody asked for never
+/// pins what it says), and every text it holds is read for injection and
+/// orders to the model ([`inspect_server_text`]), which covers a tool's
+/// `content`, a resource's `contents` and a prompt's `messages`. Nothing it
+/// says is taken as a declaration of the server's tools.
+pub(super) fn route_unsolicited_response(
+    env: &JsonRpcEnvelope,
+    engine: Option<&RuleEngine>,
+    taint: Option<&mut TaintTracker>,
+) -> ProxyDecision {
+    let mut alerts = Vec::new();
+    let mut listed = false;
+    if let Some(result) = env.result.as_ref() {
+        if result.get("tools").is_some_and(Value::is_array) {
+            listed = true;
+            alerts.extend(inspect_tools_list_result(result, engine).alerts);
+            if let Some(pins) = taint.as_ref().and_then(|t| t.pins.as_ref()) {
+                for change in pins.compare_listing(result) {
+                    alerts.push(VerdictAlert::builtin(
+                        super::pins::TOOL_CHANGED_RULE,
+                        pins.change_detail(&change),
+                        false,
+                    ));
+                }
+            }
+        }
+    }
+    if let Some(t) = taint {
+        record_server_text(env, None, t);
+    }
+    for part in [env.result.as_ref(), env.error.as_ref()]
+        .into_iter()
+        .flatten()
+    {
+        alerts.extend(inspect_server_text(part, engine).alerts);
+    }
+    // The id is the server's text: a long one is not copied into the record.
+    let id = match env.id.as_ref().map(Value::to_string) {
+        None => "no id".to_string(),
+        Some(id) if id.len() <= 64 => format!("id {id}"),
+        Some(_) => "a long id".to_string(),
+    };
+    alerts.push(VerdictAlert::builtin(
+        UNSOLICITED_RULE,
+        format!(
+            "the server sent a response ({id}) that answers no request of the client's still \
+             waiting, or is not a well-formed response; it was read by its shape{}",
+            if listed { " as a tool listing" } else { "" }
+        ),
+        true,
+    ));
+    ProxyDecision {
+        verdict: Verdict {
+            allowed: false,
+            alerts,
+        },
+        direction: Direction::ServerToClient.label(),
+        method: None,
+        tool_name: None,
+        tool_summary: None,
+        request_id: env.id.clone(),
+        deciding_layer: None,
     }
 }
 
@@ -691,7 +845,13 @@ fn record_server_text(
     responded: Option<&PendingRequest>,
     t: &mut TaintTracker,
 ) {
-    if let Some(error) = env.error.as_ref() {
+    // The error answering a call or a read is kept as its answer where it
+    // is read ([`route_server_to_client`]).
+    if let Some(error) = env.error.as_ref().filter(|_| {
+        env.result.is_some()
+            || env.method.is_some()
+            || !error_read_as_answer(responded.map(|r| r.method.as_str()))
+    }) {
         t.seen.record(&json_leaves(error));
     }
     if let Some(params) = env.params.as_ref() {
@@ -1292,6 +1452,22 @@ pub(crate) fn unread_json_note(length: usize) -> String {
     format!(
         "InnerWarden withheld this answer: it is one JSON document of {length} bytes, past the \
          {MAX_SCANNED_RESULT_BYTES} bytes it reads, and cutting it would break the JSON"
+    )
+}
+
+/// How long the text of an error a server answers with is, as the router
+/// reads it ([`route_server_to_client`]): its message and its data.
+pub(crate) fn error_text_length(error: &Value) -> usize {
+    json_leaves(error).len()
+}
+
+/// The error sent in place of an error answer longer than the proxy reads,
+/// in a mode that blocks: what lies past the read is not cut out of it, the
+/// whole is held back.
+pub(crate) fn unread_error_note(length: usize) -> String {
+    format!(
+        "InnerWarden withheld this error answer: its text of {length} bytes is past the \
+         {MAX_SCANNED_RESULT_BYTES} bytes it reads"
     )
 }
 

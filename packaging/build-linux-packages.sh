@@ -25,6 +25,8 @@ build_arch() {
       -e "s|\${PKG_VERSION}|$VERSION|g" \
       -e "s|\${PKG_BIN}|$bin|g" \
       -e "s|\${PKG_LICENSE}|$ROOT/LICENSE|g" \
+      -e "s|\${PKG_NOTICE}|$ROOT/NOTICE|g" \
+      -e "s|\${PKG_ATR_LICENSE}|$ROOT/LICENSES/ATR-MIT.txt|g" \
       "$TEMPLATE" > "$resolved"
   nfpm package -f "$resolved" -p deb -t "$OUT/"
   nfpm package -f "$resolved" -p rpm -t "$OUT/"

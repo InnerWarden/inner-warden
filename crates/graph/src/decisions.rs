@@ -381,6 +381,8 @@ pub struct InstanceActivity {
     pub trust_reason: Option<String>,
     /// The newest command recorded for the instance.
     pub last_at_ms: Option<u64>,
+    /// How many of its calls were refused before they ran.
+    pub refused: u64,
     /// Newest first.
     pub sessions: Vec<InstanceSession>,
 }
@@ -949,6 +951,9 @@ impl Graph {
                 trust_key: None,
                 sessions: BTreeMap::new(),
             });
+            if outcome_key(row.node) == "refused_before_run" {
+                entry.activity.refused += 1;
+            }
             let ms = recorded_at_ms(row.node);
             if let Some(ms) = ms {
                 entry.activity.last_at_ms =
@@ -1926,6 +1931,7 @@ mod tests {
         assert_eq!(one.trust.as_deref(), Some("confined"));
         assert_eq!(one.trust_reason.as_deref(), Some("confined_by_namespace"));
         assert_eq!(one.last_at_ms, Some(300));
+        assert_eq!(one.refused, 1);
         let ids: Vec<&str> = one.sessions.iter().map(|s| s.session_id.as_str()).collect();
         assert_eq!(ids, ["sess-b", "sess-a"]);
         assert_eq!(one.sessions[1].first_at_ms, Some(100));

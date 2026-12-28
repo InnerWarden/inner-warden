@@ -60,17 +60,23 @@ const TURN_START_SLACK_MS = 250;
 
 const pluginDir = path.dirname(fileURLToPath(import.meta.url));
 
+/**
+ * The CLI this runs: the absolute path the install pinned in `bin.json`
+ * beside it, or undefined when there is none, and then nothing is run. No
+ * variable of the gateway's environment names another (the gateway loads
+ * `~/.openclaw/.env` into it, which an agent can write), and a bare name is
+ * not taken, since it would be looked up on PATH: how a turn ended is told
+ * only to the program the install pinned.
+ */
 function resolveBinary() {
-  const fromEnv = process.env.IW_GUARD_BIN?.trim();
-  if (fromEnv) return fromEnv;
   try {
     const raw = readFileSync(path.join(pluginDir, "bin.json"), "utf8");
     const bin = JSON.parse(raw)?.bin;
-    if (typeof bin === "string" && bin.trim()) return bin.trim();
+    if (typeof bin === "string" && path.isAbsolute(bin.trim())) return bin.trim();
   } catch {
-    // No pinned path: fall back to PATH.
+    // Missing or unreadable: no pinned path.
   }
-  return "innerwarden";
+  return undefined;
 }
 
 function run(bin, args) {
@@ -202,6 +208,7 @@ export function onAgentEnd(event, ctx) {
   const ended = turnEnd(event, now);
   if (!ended) return;
   const bin = resolveBinary();
+  if (!bin) return;
   // Not awaited, and unref'd: the gateway never waits on telemetry, and a
   // report lost to a restart costs only this turn's outcome, which the
   // message hook's timer still records as not seen.

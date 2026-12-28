@@ -28,8 +28,11 @@ const MANIFEST: &str = include_str!("../assets/openclaw-guard/openclaw.plugin.js
 const PACKAGE: &str = include_str!("../assets/openclaw-guard/package.json");
 
 /// The plugin's files, its entry first. `earlier`: what 1.6.15 to 1.6.18
-/// shipped (monitor and enforce only), and the entry 1.6.19 shipped
-/// (without the agent's id), so an upgrade replaces it.
+/// shipped (monitor and enforce only), the entry 1.6.19 shipped (without
+/// the agent's id), and the entry 1.6.20 shipped (which ran `IW_GUARD_BIN`
+/// before the pinned path, and `innerwarden` from PATH without one, and
+/// whose monitor let a refusal of Pro's second check run), so an upgrade
+/// replaces it.
 pub(crate) const FILES: [ShippedFile; 3] = [
     ShippedFile {
         name: "index.js",
@@ -37,6 +40,7 @@ pub(crate) const FILES: [ShippedFile; 3] = [
         earlier: &[
             "9921d7a1583b21c54fa9f87e3418addd856cf2526a68b567fd5c11075203272a",
             "892942b314e32c6b9be525aed9d51d14cec01ab7335a9c115d6f92149f2ceef3",
+            "5b424c882adae98f09c4b46930acc8fbf5828b4b64cc408223a4c4637c2a84db",
         ],
     },
     ShippedFile {
@@ -57,6 +61,10 @@ pub(crate) const FILES: [ShippedFile; 3] = [
 /// Code hook waits up to 8 s; a loaded lab host (test001, 2026-10-24)
 /// answered in 4.5 s, so this is a bound on a slow answer, not a forecast.
 const PRO_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// There while the gateway runs a plugin before this version's, beside the
+/// record ([`note_the_running_plugin`]).
+const OLDER_PLUGIN_FILE: &str = "openclaw-older-plugin";
 
 /// One status request. Asked for an approval card, `agents list` and the
 /// dashboard, never for every call, and Pro reads the kernel's maps, the
@@ -213,28 +221,21 @@ fn cmd_screen(rest: &[String]) -> std::process::ExitCode {
     if !SCREENED_TOOLS.contains(&call.tool.as_str()) {
         return answer_line(&guard::answer(Decision::Allow, None, None));
     }
+    note_the_running_plugin(&call);
     let screen = guard::what_to_screen(&call);
     let buf = guard::hook_payload(&call, &screen);
     let rest = agent_args();
     match &screen {
-        Screen::Nothing => allowed(
-            &call,
-            "allow",
-            monitor,
-            guard::answer(Decision::Allow, None, None),
-        ),
+        Screen::Nothing => allowed(&call, "allow", guard::answer(Decision::Allow, None, None)),
         Screen::Unreadable(_) => answer_line(&json!({
             "decision": (if monitor { "allow" } else { "deny" }),
             "unreadable": true,
         })),
         Screen::Files { tool, paths } => {
             match crate::screen_file_writes(&buf, &rest, monitor, false, tool, paths) {
-                crate::FileScreen::Pass => allowed(
-                    &call,
-                    "allow",
-                    monitor,
-                    guard::answer(Decision::Allow, None, None),
-                ),
+                crate::FileScreen::Pass => {
+                    allowed(&call, "allow", guard::answer(Decision::Allow, None, None))
+                }
                 crate::FileScreen::Refused { .. } => {
                     answer_line(&guard::answer(Decision::Deny, None, None))
                 }
@@ -274,12 +275,7 @@ fn screen_command(
     };
     let screened = match crate::screen_shell(buf, rest, &options) {
         crate::ShellScreen::Nothing => {
-            return allowed(
-                call,
-                "allow",
-                monitor,
-                guard::answer(Decision::Allow, None, None),
-            )
+            return allowed(call, "allow", guard::answer(Decision::Allow, None, None))
         }
         crate::ShellScreen::Unreadable(_) | crate::ShellScreen::ProfilesInvalid(_) => {
             return answer_line(&json!({
@@ -316,10 +312,17 @@ fn screen_command(
             false,
         );
         let answer = with_host(guard::answer(decision, None, None));
-        // A call the rules let run is asked about; one they refuse (a
-        // `would_block` in monitor) never is.
+        // A call the rules let run is asked about; one they refuse never is.
+        // In monitor the call runs whatever they say: one outside the
+        // high-certainty class (a call the default posture runs with a
+        // warning) is asked as `"warn"`, as the hook's monitor line asks it.
         if decision == Decision::Allow {
-            return allowed(call, "allow", monitor, answer);
+            return allowed(call, "allow", answer);
+        }
+        if monitor
+            && !innerwarden_agent_guard::posture::verdict_is_high_certainty(&screened.verdict)
+        {
+            return allowed(call, "warn", answer);
         }
         return answer_line(&answer);
     }
@@ -378,12 +381,7 @@ fn screen_command_unattended(
     };
     let screened = match crate::screen_shell(buf, rest, &options) {
         crate::ShellScreen::Nothing => {
-            return allowed(
-                call,
-                "allow",
-                false,
-                guard::answer(Decision::Allow, None, None),
-            )
+            return allowed(call, "allow", guard::answer(Decision::Allow, None, None))
         }
         crate::ShellScreen::Unreadable(_) | crate::ShellScreen::ProfilesInvalid(_) => {
             return answer_line(&json!({ "decision": "deny", "unreadable": true }))
@@ -411,21 +409,30 @@ fn screen_command_unattended(
         return answer_line(&answer);
     }
     let rules = if screened.warned { "warn" } else { "allow" };
-    allowed(call, rules, false, answer)
+    allowed(call, rules, answer)
 }
 
 /// The answer to a call the rules let run (`rules`: `"allow"`, or `"warn"`
 /// for one the default posture runs with a warning), once InnerWarden Pro's
 /// second check is heard: `answer` as it was, but for a refusal of the
-/// second check outside monitor, which is a `deny`. The model hears only
-/// [`guard::MODEL_REASON`] about it, as about any refusal of the guard; the
-/// second check's reason is in the record. In monitor nothing is refused:
-/// the refusal is recorded as one that would have been made. No marker, no
-/// host install, no answer in time, or any answer but a refusal: `answer`.
-fn allowed(call: &ToolCall, rules: &str, monitor: bool, answer: Value) -> std::process::ExitCode {
+/// second check, which is a `deny` marked `second_floor`. The model hears
+/// only [`guard::MODEL_REASON`] about it, as about any refusal of the
+/// guard; the second check's reason is in the record. The refusal follows
+/// the second check's own mode, never the plugin's: Pro answers `refuse`
+/// only while it enforces, so the plugin in monitor refuses that call too
+/// (it reads `second_floor` in every mode; its monitor is about the guard's
+/// rules). No marker, no host install, no answer in time, or any answer but
+/// a refusal: `answer`.
+fn allowed(call: &ToolCall, rules: &str, answer: Value) -> std::process::ExitCode {
     let state_dir = crate::second_floor_io::openclaw_state_dir();
     let request = guard::second_floor_request(call, rules, state_dir.as_deref());
-    let Some(refusal) = crate::second_floor_io::ask_openclaw(&request) else {
+    let left = call.until_ms.map(|until| {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default();
+        Duration::from_millis(until).saturating_sub(now)
+    });
+    let Some(refusal) = crate::second_floor_io::ask_openclaw(&request, left) else {
         return answer_line(&answer);
     };
     let buf = json!({
@@ -434,21 +441,166 @@ fn allowed(call: &ToolCall, rules: &str, monitor: bool, answer: Value) -> std::p
         "tool_use_id": call.tool_call_id,
     })
     .to_string();
-    crate::second_floor_io::record(&buf, Some(AGENT), &refusal, monitor);
-    if monitor {
-        eprintln!(
-            "{}",
-            crate::second_floor_io::monitor_line(&call.tool, &refusal)
-        );
-        return answer_line(&answer);
-    }
+    crate::second_floor_io::record(&buf, Some(AGENT), &refusal);
     eprintln!(
         "{}",
         crate::second_floor_io::refusal_line(&call.tool, &refusal)
     );
     let mut refused = guard::answer(Decision::Deny, None, None);
     refused["second_floor"] = json!(true);
+    if refusal.is_a_wait() {
+        refused["again"] = json!(true);
+    }
     answer_line(&refused)
+}
+
+/// The gateway holds the plugin it loaded when it started. A call from one
+/// before this version (it names no `until_ms`) brings the plugin's files up
+/// to this version's, where they are what a release wrote: an upgrade from
+/// 1.6.20 or earlier, or through a package manager, leaves them as they
+/// were. The next start of the gateway loads them, and until then
+/// [`status_lines`] says so.
+fn note_the_running_plugin(call: &ToolCall) {
+    let Some(note) = record_dir().map(|dir| dir.join(OLDER_PLUGIN_FILE)) else {
+        return;
+    };
+    if call.until_ms.is_some() {
+        let _ = std::fs::remove_file(note);
+        return;
+    }
+    // Only what this binary carries, only in the folder InnerWarden made,
+    // following no link, and never over a file the person changed
+    // ([`crate::observe_io::refresh_files`]); OpenClaw's config, where the
+    // person turns the plugin off, is not written.
+    let current = innerwarden_agent_guard::hook::home_dir().is_ok_and(|home| {
+        refresh(&home);
+        entry_current(&home)
+    });
+    let asked_lately = std::fs::symlink_metadata(&note)
+        .and_then(|meta| meta.modified())
+        .is_ok_and(|at| at.elapsed().is_ok_and(|ago| ago < RELOAD_AGAIN_AFTER));
+    if asked_lately {
+        return;
+    }
+    let _ = std::fs::remove_file(&note);
+    let _ = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&note);
+    if let Some(command) = the_gateway_that_asks().filter(|_| current) {
+        ask_for_a_reload(command);
+    }
+}
+
+/// How long before the gateway is asked again to load the plugin: it waits
+/// for the turns that use it, and gives up on a long one.
+const RELOAD_AGAIN_AFTER: Duration = Duration::from_secs(120);
+
+/// The OpenClaw that started this screening, as a command: its own `node`
+/// and its own program, read from the process that is this one's parent. No
+/// name is looked up on `PATH`, so nothing runs that is not running already.
+/// `None` where the parent is anything else, or cannot be read.
+fn the_gateway_that_asks() -> Option<std::process::Command> {
+    #[cfg(target_os = "linux")]
+    {
+        let of = PathBuf::from(format!("/proc/{}", std::os::unix::process::parent_id()));
+        let node = std::fs::read_link(of.join("exe")).ok()?;
+        let line = std::fs::read(of.join("cmdline")).ok()?;
+        let program = openclaw_program(&line)?;
+        // The name as the gateway was given it may be a link to its file.
+        let real = std::fs::canonicalize(program).ok()?;
+        if node.file_name()? != "node" || real.file_name()? != "openclaw.mjs" {
+            return None;
+        }
+        let mut command = std::process::Command::new(node);
+        command.arg(real);
+        Some(command)
+    }
+    #[cfg(not(target_os = "linux"))]
+    None
+}
+
+/// PURE. The program `node` runs in a process whose `/proc` command line is
+/// `line`: its first word that is a full path, after node's own.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn openclaw_program(line: &[u8]) -> Option<PathBuf> {
+    line.split(|byte| *byte == 0)
+        .skip(1)
+        .find(|word| !word.starts_with(b"-"))
+        .and_then(|word| std::str::from_utf8(word).ok())
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+}
+
+/// Ask OpenClaw to load the plugin's files again (`openclaw plugins reload`),
+/// which it does between turns with no restart. Not waited for: it starts
+/// after the turn this may be part of.
+fn ask_for_a_reload(mut command: std::process::Command) -> bool {
+    command
+        .args(["plugins", "reload", PLUGIN_ID, "--wait"])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        // Its own group: it outlives the screening that started it.
+        command.process_group(0);
+    }
+    command.spawn().is_ok()
+}
+
+#[cfg(unix)]
+fn as_root() -> bool {
+    #[cfg(debug_assertions)]
+    if std::env::var_os("IW_TEST_AS_ROOT").is_some() {
+        return true;
+    }
+    // SAFETY: geteuid takes no arguments and cannot fail.
+    unsafe { libc::geteuid() == 0 }
+}
+
+#[cfg(not(unix))]
+fn as_root() -> bool {
+    false
+}
+
+/// The first `openclaw` in the full-path folders of `path`.
+fn openclaw_on(path: &std::ffi::OsStr) -> Option<PathBuf> {
+    std::env::split_paths(path)
+        .filter(|folder| folder.is_absolute())
+        .map(|folder| folder.join("openclaw"))
+        .find(|file| file.is_file())
+}
+
+/// After an upgrade: bring the plugin's files up to this version's, and have
+/// the running gateway load them. What to say to the person.
+pub(crate) fn after_upgrade(home: &Path) -> Vec<String> {
+    match refresh(home) {
+        Refreshed::Updated => {}
+        other => return crate::observe_io::guard_refresh_lines(&other, &crate::prog()),
+    }
+    let updated = "Updated the plugin that screens OpenClaw's own tools to this version's.";
+    // Off is the person's choice: nothing loads it.
+    let state = state(home);
+    if state.turned_off || state.mode.is_none() {
+        return vec![format!(
+            "{updated} It is still off in your OpenClaw config."
+        )];
+    }
+    // The first `openclaw` of a `PATH` may be the agent's to write: never run
+    // it as root (`sudo innerwarden upgrade` keeping the person's `PATH`).
+    let found = std::env::var_os("PATH")
+        .filter(|_| !as_root())
+        .and_then(|path| openclaw_on(&path));
+    let asked = found.is_some_and(|file| ask_for_a_reload(std::process::Command::new(file)));
+    let next = if asked {
+        "Its gateway was asked to load it between turns; `innerwarden openclaw status` says if \
+         it has not."
+    } else {
+        "Restart its gateway to load it:  openclaw gateway restart"
+    };
+    vec![format!("{updated} {next}")]
 }
 
 // ── resolved ─────────────────────────────────────────────────────────────────
@@ -1024,6 +1176,17 @@ pub(crate) fn refresh(home: &Path) -> Refreshed {
     crate::observe_io::refresh_files(home, &plugin_dir(home), &FILES)
 }
 
+/// The plugin's entry on this host, installed or not.
+pub(crate) fn entry_path(home: &Path) -> PathBuf {
+    plugin_dir(home).join("index.js")
+}
+
+/// Whether the plugin's entry on this host is this release's: an earlier
+/// one may run a refusal of Pro's second check in monitor.
+pub(crate) fn entry_current(home: &Path) -> bool {
+    std::fs::read_to_string(plugin_dir(home).join("index.js")).is_ok_and(|body| body == ENTRY)
+}
+
 /// The guard on this host, as `openclaw status` and `agents list` say it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct GuardState {
@@ -1061,6 +1224,19 @@ pub(crate) fn status_lines(home: &Path) -> Vec<String> {
         _ => format!("not screened (`{prog} agents connect openclaw` installs the guard)"),
     };
     lines.push(format!("  OpenClaw's own tools: {screened}"));
+    let older = record_dir().is_some_and(|dir| dir.join(OLDER_PLUGIN_FILE).exists());
+    if older && state.files && !state.turned_off {
+        lines.push(if entry_current(home) {
+            "  The OpenClaw gateway still runs an earlier version's plugin. Restart it to load \
+             this one's:  openclaw gateway restart"
+                .into()
+        } else {
+            format!(
+                "  The OpenClaw gateway runs a plugin that is not this version's, and its files \
+                 were left as they are. To replace them:  {prog} agents connect openclaw"
+            )
+        });
+    }
     let pro_installed = crate::upsell_io::active_defence_installed();
     // Read from a shell, not from the agent: Pro's answer is for the shell's
     // scope, so the agent's gate is not visible from here.
@@ -1100,4 +1276,24 @@ fn cmd_status() -> std::process::ExitCode {
         println!("{line}");
     }
     std::process::ExitCode::SUCCESS
+}
+
+#[cfg(test)]
+mod running_plugin_tests {
+    use super::openclaw_program;
+    use std::path::Path;
+
+    #[test]
+    fn the_gateways_program_is_read_from_its_own_command_line() {
+        let of = |line: &str| openclaw_program(line.replace(' ', "\0").as_bytes());
+        for line in [
+            "node /opt/n/bin/openclaw gateway run",
+            "/opt/n/bin/node --max-old-space-size=4096 /opt/n/bin/openclaw gateway",
+        ] {
+            assert_eq!(of(line).as_deref(), Some(Path::new("/opt/n/bin/openclaw")));
+        }
+        for line in ["node openclaw gateway", "openclaw-gateway", "node", ""] {
+            assert_eq!(of(line), None, "{line}");
+        }
+    }
 }

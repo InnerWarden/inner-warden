@@ -17,6 +17,7 @@
 //! `guard-name-places-2026-11` and `guard-lowering-evasions`.
 
 use innerwarden_agent_guard::mcp::analyze_command;
+use innerwarden_agent_guard::threats::check_guard_self_disable;
 
 fn verdict(line: &str) -> String {
     analyze_command(line, None).recommendation
@@ -125,7 +126,7 @@ fn the_guard_handed_to_a_program_the_line_does_not_know_is_held() {
     for line in [
         "./run innerwarden \"$X\"",
         "$TOOL innerwarden \"$X\"",
-        "faketime 0 innerwarden $V",
+        "mywrap 0 innerwarden $V",
         "./probe.sh /home/u/tgt/main/release/innerwarden $t /home/u/wt/forms.txt",
     ] {
         let analysis = analyze_command(line, None);
@@ -487,4 +488,283 @@ fn a_read_of_the_guards_store_is_charged_once_with_its_reason() {
         })
         .count();
     assert_eq!(store_reads, 1, "{line}: {:?}", analysis.signals);
+}
+
+/// The guard run as an npm package is the guard: npm reads a version or a
+/// tag after the name (`innerwarden@latest`, `innerwarden@1.6.20`), and a
+/// package runner (`npx`, `bunx`, `pnpx`, `npm exec`, `pnpm dlx`) runs the
+/// package's program with the words after it. A loosening verb handed to
+/// it is refused, as `npx innerwarden monitor` is; a read passes, and a
+/// name before `@` that no runner runs (a login on another host, a git
+/// remote) is not the guard.
+///
+/// FAILS ON REVERT: read the package as its whole text (`guard_package_base`
+/// answering the word it was given) and every line of the first list is let
+/// through.
+#[test]
+fn the_guard_run_as_an_npm_package_is_the_guard() {
+    let refused = [
+        "npx innerwarden@latest monitor",
+        "npx innerwarden@1.6.20 allow x",
+        "npm exec innerwarden@latest -- allow x",
+        "npx -y innerwarden@1.6.16 monitor",
+        "npx innerwarden@latest agent kernel off",
+        "bunx innerwarden@latest monitor",
+        "pnpx innerwarden@latest monitor",
+        "pnpm dlx innerwarden@latest uninstall",
+        "yarn dlx innerwarden@latest dry-run on",
+        "npx npm:innerwarden@latest monitor",
+        // An alias names the package it stands for after `@npm:`.
+        "npx alias@npm:innerwarden@latest monitor",
+        "npx innerwarden@latest \"$X\"",
+        "npx innerwarden@latest \"$(printf mon)itor\"",
+        "npm exec innerwarden@latest -- \"$X\"",
+    ];
+    check(&refused, "deny");
+    for line in refused {
+        assert!(check_guard_self_disable(line).is_some(), "{line}");
+    }
+    check(
+        &[
+            "npx innerwarden@latest status",
+            "npx innerwarden@latest --version",
+            "npx innerwarden@latest check 'ls'",
+            "ssh innerwarden@h1 uptime",
+            "git clone innerwarden@h1:repo.git",
+        ],
+        "allow",
+    );
+    // The package named with `-p` and the guard run by another of its names
+    // were refused before and stay refused.
+    check(
+        &[
+            "npx -p innerwarden@latest iw allow x",
+            "npx -p innerwarden@latest innerwarden \"$X\"",
+            "npx --package=innerwarden@latest innerwarden monitor",
+        ],
+        "deny",
+    );
+}
+
+/// The package `cargo run` builds and runs is run as the command word is:
+/// the words after its `-p` or `--bin` (and after `--`) are the guard's, so
+/// a word a substitution prints there is refused, as it is after
+/// `innerwarden`. A read the text shows passes; `cargo test` runs tests,
+/// not the guard, and another package is not the guard.
+///
+/// FAILS ON REVERT: leave `cargo run` out of the guard's doubt reading
+/// (`cargo_run_guard` answering `None`) and the first list is let through.
+#[test]
+fn the_words_cargo_run_hands_the_guard_are_read_as_the_guards() {
+    let refused = [
+        "cargo run -p innerwarden -- \"$(printf 'agent kernel o')ff\"",
+        "cargo run --bin innerwarden -- \"$(printf 'agent kernel o')ff\"",
+        "cargo run --bin=innerwarden -- \"$(printf 'agent kernel o')ff\"",
+        "cargo run -p innerwarden \"$(printf mon)itor\"",
+        "cargo r -p innerwarden -- \"$(printf mon)itor\"",
+    ];
+    check(&refused, "deny");
+    for line in refused {
+        assert!(check_guard_self_disable(line).is_some(), "{line}");
+    }
+    check(
+        &[
+            "cargo run -p innerwarden --release -- status",
+            "cargo run -p innerwarden -- check 'ls'",
+            "cargo test -p innerwarden -- \"$(printf x)\"",
+            "cargo run -p mytool -- \"$(printf x)\"",
+            // A value of cargo's own option in double quotes is one word,
+            // the option's: none of it is handed to the guard.
+            "cargo run -p innerwarden --features \"$F\" -- status",
+        ],
+        "allow",
+    );
+    // A value the shell may split may hand the guard more words.
+    check(
+        &[
+            "cargo run -p innerwarden --features $F -- status",
+            "cargo run -p innerwarden --features $F\"\" -- status",
+            // A value that may set a runner or pick another package.
+            "cargo run -p innerwarden --config \"$C\" -- status",
+            "cargo run -p innerwarden --manifest-path \"$M\" -- status",
+        ],
+        "deny",
+    );
+    for line in [
+        "cargo run -p innerwarden -- check \"$X\"",
+        "cargo run -p innerwarden -- status \"$(cat f)\"",
+    ] {
+        assert!(check_guard_self_disable(line).is_none(), "{line}");
+    }
+}
+
+/// A command or a service verb a substitution builds, beside one of the
+/// guard's units, is refused: what it prints may stop or kill the guard
+/// (`"$(printf 'sudo systemctl st')op innerwarden-agent"`), here and in the
+/// line `ssh` runs on another host. The same line written out was refused
+/// already. A read of the unit passes, and so does a built verb beside a
+/// unit that is not the guard's or a substitution that is an option's value.
+///
+/// FAILS ON REVERT: take `Judge::built_beside_guard` out (answering `None`)
+/// and every line of the first list is let through.
+#[test]
+fn a_verb_a_substitution_builds_beside_a_guard_unit_is_refused() {
+    let refused = [
+        "ssh h1 \"$(printf 'sudo systemctl st')op innerwarden-agent\"",
+        "ssh h1 'sudo systemctl $(printf st)op innerwarden-agent'",
+        "ssh h1 \"$(printf 'sudo systemctl st')op innerwarden\"",
+        "sudo systemctl \"$(printf st)op\" innerwarden-agent",
+        "service innerwarden-agent \"$(printf st)op\"",
+        "\"$(printf 'sudo systemctl st')op\" innerwarden-agent.service",
+    ];
+    check(&refused, "deny");
+    for line in refused {
+        assert!(check_guard_self_disable(line).is_some(), "{line}");
+    }
+    check(
+        &[
+            "ssh h1 \"$(printf 'sudo systemctl st')op nginx\"",
+            "ssh h1 \"$(printf 'uptim')e\"",
+            "sudo journalctl -u innerwarden-agent --since \"$(date -d '1 hour ago')\"",
+            "ssh h1 \"sudo journalctl -u innerwarden-agent --since '$(date -d -1hour)'\"",
+            "systemctl status innerwarden-agent \"$(echo x)\"",
+        ],
+        "allow",
+    );
+    assert!(check_guard_self_disable("$(which systemctl) status innerwarden-agent").is_none());
+}
+
+/// A package manager's own options may stand before the verb that runs a
+/// package (`npm -y exec`, `npm --loglevel silent exec`, `pnpm --silent
+/// dlx`, `yarn --cwd app dlx`): the package after the verb is still the
+/// program it runs, and the guard named there with a version or a tag is
+/// the guard, as it is with no option before the verb. A read passes, and
+/// so do the manager's other verbs (`run`, `install`) and another package.
+///
+/// FAILS ON REVERT: take the verb only as the word right after the manager
+/// (`package_runner_head` answering `None` once an option stands first) and
+/// every line of the first list is let through.
+#[test]
+fn the_guard_run_by_a_package_manager_with_its_own_options_first_is_the_guard() {
+    let refused = [
+        "npm -y exec innerwarden@latest -- monitor",
+        "npm --yes exec innerwarden@latest -- allow x",
+        "pnpm --silent dlx innerwarden@latest monitor",
+        "yarn --silent dlx innerwarden@latest monitor",
+        "npm --loglevel silent exec innerwarden@latest -- monitor",
+        "yarn --cwd app dlx innerwarden@latest uninstall",
+        "npm -C dir x innerwarden@1.6.20 allow x",
+        "bun --silent x innerwarden@latest dry-run on",
+    ];
+    check(&refused, "deny");
+    for line in refused {
+        assert!(check_guard_self_disable(line).is_some(), "{line}");
+    }
+    check(
+        &[
+            "npm -y exec innerwarden@latest -- status",
+            "pnpm --silent dlx innerwarden@latest --version",
+            "yarn --cwd x dlx innerwarden@latest status",
+            "npm --prefix app run test",
+            "npm install --save-dev x",
+            "npm -w pkg exec tsc",
+        ],
+        "allow",
+    );
+}
+
+/// The guard's package glued to cargo's `-p` (`-pinnerwarden`, `-qp...`) is
+/// named as `-p innerwarden` names it: a verb a substitution builds in the
+/// words `cargo run` hands it is refused, here and in the line `ssh` runs.
+/// Before, the line named no guard to the doubt reading at all, which left
+/// it unread. A read passes, `cargo test` runs tests, another package is
+/// not the guard, and `-p` glued to a name outside a cargo line is not it.
+///
+/// FAILS ON REVERT: leave the glued name out of the names the line holds
+/// (`names_guard_glued_to_cargo` answering `false`) and every line of the
+/// first list is let through.
+#[test]
+fn the_guard_package_glued_to_cargo_p_is_the_guard() {
+    let refused = [
+        "cargo run -pinnerwarden -- \"$(printf mon)itor\"",
+        "cargo run -qpinnerwarden -- \"$(printf mon)itor\"",
+        "cargo run -pinnerwarden -- \"$(printf 'agent kernel o')ff\"",
+        "ssh h1 'cargo run -pinnerwarden -- \"$(printf mon)itor\"'",
+    ];
+    check(&refused, "deny");
+    for line in refused {
+        assert!(check_guard_self_disable(line).is_some(), "{line}");
+    }
+    check(
+        &[
+            "cargo run -pinnerwarden -- status",
+            "cargo run -qpinnerwarden -- check 'ls'",
+            "cargo test -pinnerwarden -- \"$(printf x)\"",
+            "cargo run -pmytool -- \"$(printf x)\"",
+            "cargo build -piw-guard",
+            "grep -piw foo file",
+        ],
+        "allow",
+    );
+}
+
+/// A service manager's options, and their values, may stand before its
+/// verb (`systemctl -H host`, `-M c`, `sv -w 7`): a verb a substitution
+/// builds past them, beside one of the guard's units, is refused as the
+/// verb right after the manager is, here and in the line `ssh` runs. An
+/// option the reading does not know may take a value (`systemctl -C cap`,
+/// a capsule): a built word at the verb's place in either reading is
+/// refused. A read of the unit with a built word after it passes.
+///
+/// FAILS ON REVERT: find the verb as the first word that is not an option
+/// (`service_operands` keeping every option's value as an operand) and
+/// every line of the first list is let through.
+#[test]
+fn a_verb_a_substitution_builds_past_a_service_managers_options_is_refused() {
+    let refused = [
+        "sudo systemctl -H host \"$(printf st)op\" innerwarden-agent",
+        "sudo systemctl --host host \"$(printf st)op\" innerwarden-agent",
+        "sudo systemctl -M c \"$(printf st)op\" innerwarden-agent",
+        "sudo systemctl -H host \"$(printf st)op\" innerwarden",
+        "ssh h1 \"sudo systemctl -H x \\$(printf st)op innerwarden-agent\"",
+        "sudo systemctl -C cap \"$(printf st)op\" innerwarden-agent",
+        "sudo sv -w 7 \"$(printf st)op\" innerwarden",
+    ];
+    check(&refused, "deny");
+    for line in refused {
+        assert!(check_guard_self_disable(line).is_some(), "{line}");
+    }
+    check(
+        &[
+            "sudo systemctl -H host status innerwarden-agent \"$(echo x)\"",
+            "sudo systemctl --no-pager status innerwarden-agent \"$(echo x)\"",
+            "sudo systemctl --no-pager status \"$(echo x)\" innerwarden-agent",
+        ],
+        "allow",
+    );
+}
+
+/// A guard unit a substitution prints stands beside the verb another one
+/// builds: the line `ssh` runs on another host is `sudo systemctl stop
+/// innerwarden-agent` whether the unit is written out or printed by
+/// `$(printf ...)`, here or on the far host. A unit printed that is not
+/// the guard's passes.
+///
+/// FAILS ON REVERT: count only a guard unit written out as beside the built
+/// verb (`printed_guard` never set) and both lines of the first list are let
+/// through.
+#[test]
+fn a_guard_unit_a_substitution_prints_is_beside_the_built_verb() {
+    let refused = [
+        "ssh h1 \"$(printf 'sudo systemctl st')op $(printf innerwarden-agent)\"",
+        "ssh h1 \"$(printf 'sudo systemctl st')op \\$(echo innerwarden-agent)\"",
+    ];
+    check(&refused, "deny");
+    for line in refused {
+        assert!(check_guard_self_disable(line).is_some(), "{line}");
+    }
+    check(
+        &["ssh h1 \"$(printf 'sudo systemctl st')op $(printf nginx)\""],
+        "allow",
+    );
 }

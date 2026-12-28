@@ -591,6 +591,58 @@ fn writes_output(redirect: tree_sitter::Node<'_>, source: &[u8]) -> bool {
     !(descriptor_err || duplicates || to_null || reads)
 }
 
+/// Whether `argument` of the text filter `program` makes it run a program
+/// or write a file, so what is piped into it is no longer only reshaped:
+/// `sort --compress-program=sh` runs `sh` on what it sorts, `awk -f`,
+/// `-i`, `-E` and `-l` (and `--file`, `--include`, `--exec`, `--load`)
+/// load code the line does not show, `rg --pre` runs a program on what it
+/// searches, and `less` or `more` run a `+` command or write a log
+/// (`-o`, `-O`, `--log-file`). A long option counts by any start of its
+/// name, as getopt reads one.
+fn filter_option_runs_or_writes(program: &str, argument: &str) -> bool {
+    let argument = argument.trim_matches(|c| c == '\'' || c == '"');
+    let long_starts = |names: &[&str]| {
+        argument.strip_prefix("--").is_some_and(|rest| {
+            let name = rest.split('=').next().unwrap_or(rest);
+            !name.is_empty() && names.iter().any(|full| full.starts_with(name))
+        })
+    };
+    // The letters of a short-option cluster up to the first that takes a
+    // value (the rest of the word is that value: `-vfoo=1`).
+    let short = |letters: &[char], valued: &[char]| {
+        argument.len() > 1
+            && argument.starts_with('-')
+            && !argument.starts_with("--")
+            && argument[1..]
+                .chars()
+                .take_while(|c| c.is_ascii_alphabetic())
+                .scan(false, |stop, c| {
+                    if *stop {
+                        return None;
+                    }
+                    *stop = valued.contains(&c) || letters.contains(&c);
+                    Some(c)
+                })
+                .any(|c| letters.contains(&c))
+    };
+    match program {
+        "sort" => long_starts(&["compress-program"]),
+        "awk" | "gawk" | "mawk" => {
+            short(&['f', 'i', 'E', 'l'], &['v', 'F', 'W'])
+                || long_starts(&["file", "include", "exec", "load"])
+        }
+        "rg" => long_starts(&["pre"]),
+        "less" | "more" => {
+            argument.starts_with('+')
+                || argument
+                    .strip_prefix('-')
+                    .is_some_and(|rest| rest.starts_with(['o', 'O']))
+                || long_starts(&["log-file", "LOG-FILE"])
+        }
+        _ => false,
+    }
+}
+
 /// Whether a piped-into command only reshapes text ([`TEXT_FILTERS`]).
 fn only_reshapes(node: tree_sitter::Node<'_>, source: &[u8]) -> bool {
     let command = match node.kind() {
@@ -621,6 +673,12 @@ fn only_reshapes(node: tree_sitter::Node<'_>, source: &[u8]) -> bool {
     if !TEXT_FILTERS.contains(&program.as_str()) {
         return false;
     }
+    if arguments
+        .iter()
+        .any(|argument| filter_option_runs_or_writes(&program, text(*argument, source)))
+    {
+        return false;
+    }
     if program.contains("awk") {
         return arguments.iter().all(|argument| {
             literal(*argument, source) && {
@@ -632,6 +690,133 @@ fn only_reshapes(node: tree_sitter::Node<'_>, source: &[u8]) -> bool {
         });
     }
     arguments.iter().all(|argument| literal(*argument, source))
+}
+
+/// The line with only the messages it hands programs of the project
+/// masked ([`local_program`], [`message_text`]), or `None` when it hands
+/// none, or cannot be read. A secret's path written in such a message is a
+/// mention the caller may hold for review; in any other slot it keeps the
+/// refusal.
+pub(crate) fn local_program_messages_masked(command: &str) -> Option<String> {
+    let tree = parse_bash(command)?;
+    let root = tree.root_node();
+    if root.has_error() {
+        return None;
+    }
+    let source = command.as_bytes();
+    let mut edits: Vec<(usize, usize)> = Vec::new();
+    let mut stack = vec![(root, 0usize)];
+    while let Some((node, depth)) = stack.pop() {
+        if depth > 64 {
+            return None;
+        }
+        if node.kind() == "command" && output_stays(node, source) && local_program(node, source) {
+            if let Some((_, arguments)) = program_and_arguments(node, source) {
+                let words: Vec<String> = arguments.iter().map(|a| unquoted(*a, source)).collect();
+                if hands_on_no_program(&words) {
+                    edits.extend(
+                        arguments
+                            .iter()
+                            .filter(|argument| message_text(**argument, source))
+                            .map(|argument| (argument.start_byte(), argument.end_byte())),
+                    );
+                }
+            }
+        }
+        let mut cursor = node.walk();
+        for child in node.children(&mut cursor) {
+            stack.push((child, depth + 1));
+        }
+    }
+    if edits.is_empty() {
+        return None;
+    }
+    edits.sort_unstable();
+    let mut out = String::with_capacity(command.len());
+    let mut at = 0usize;
+    for (start, end) in edits {
+        if start < at {
+            continue;
+        }
+        out.push_str(&command[at..start]);
+        out.push_str("'text'");
+        at = end;
+    }
+    out.push_str(&command[at..]);
+    Some(out)
+}
+
+/// Whether `command` runs a program of the project by a relative path
+/// (`./panel`, `scripts/notify`) that is no program of the table of programs
+/// that run what they are handed ([`crate::shell::runners`]) and none of the
+/// guard's.
+fn local_program(command: tree_sitter::Node<'_>, source: &[u8]) -> bool {
+    let Some(name) = command.child_by_field_name("name") else {
+        return false;
+    };
+    if !literal(name, source) {
+        return false;
+    }
+    let written = unquoted(name, source);
+    let Some(base) = written.rsplit('/').next() else {
+        return false;
+    };
+    written.contains('/')
+        && !written.starts_with(['/', '~', '$'])
+        && !base.is_empty()
+        && !GUARD_PROGRAMS.contains(&base.to_ascii_lowercase().as_str())
+        && crate::shell::runners::program(crate::shell::runners::versionless(
+            &base.to_ascii_lowercase(),
+        ))
+        .is_none()
+}
+
+/// Whether no argument of a program hands it a program or a command: a word
+/// that names a program of the table or of the guard (`./x bash -c ...`,
+/// `./x ssh h ...`), or an option that takes a command (`-c`, `--exec`).
+fn hands_on_no_program(words: &[String]) -> bool {
+    const COMMAND_OPTIONS: &[&str] = &[
+        "-c",
+        "-e",
+        "-x",
+        "--exec",
+        "--execute",
+        "--command",
+        "--cmd",
+        "--run",
+        "--eval",
+        "--shell",
+    ];
+    !words.iter().any(|word| {
+        let lower = word.to_ascii_lowercase();
+        let base = lower.rsplit('/').next().unwrap_or("");
+        COMMAND_OPTIONS.contains(&lower.as_str())
+            || lower
+                .split_once('=')
+                .is_some_and(|(option, _)| COMMAND_OPTIONS.contains(&option))
+            || GUARD_PROGRAMS.contains(&base)
+            || crate::shell::runners::program(crate::shell::runners::versionless(base)).is_some()
+    })
+}
+
+/// Whether `argument` is a message: written in quotes, literal, holding a
+/// blank, and not a command line (its first word a lowercase name, a path,
+/// a variable or an assignment: `"systemctl stop x"` is a command a wrapper
+/// may run, `"Note: systemctl stop x stays refused"` is a sentence).
+fn message_text(argument: tree_sitter::Node<'_>, source: &[u8]) -> bool {
+    if !matches!(argument.kind(), "string" | "raw_string") || !literal(argument, source) {
+        return false;
+    }
+    let text = unquoted(argument, source);
+    let Some(first) = text.split_whitespace().next() else {
+        return false;
+    };
+    let reads_as_a_command = first.chars().all(|c| {
+        c.is_ascii_lowercase()
+            || c.is_ascii_digit()
+            || matches!(c, '.' | '_' | '-' | '/' | '~' | '=' | '$')
+    });
+    text.contains(char::is_whitespace) && !reads_as_a_command
 }
 
 /// The program a command runs and its arguments, as nodes. A command whose
@@ -1485,6 +1670,17 @@ fn command_edits(
             search_pattern_edits(&words, 0, &literal_at, &mut mask);
         }
         "cargo" => build_target_edits(&words, &literal_at, &mut mask),
+        // `./panel send box1 dev "Note: ... innerwarden disarm stays refused"`:
+        // a quoted message handed to a program of the project is text it
+        // shows or sends (measured on 1.6.20: denied for the guard's words in
+        // it, as a commit message with them was before 2026-11-21).
+        _ if local_program(command, source) && hands_on_no_program(&words) => {
+            for (at, argument) in arguments.iter().enumerate() {
+                if message_text(*argument, source) {
+                    mask(at, "'text'");
+                }
+            }
+        }
         _ => {}
     }
     // A path through a folder whose name holds the guard's, in a project or
@@ -2525,6 +2721,47 @@ mod tests {
     ///
     /// FAILS ON REVERT of the string reading in [`code_may_act`]: an edit
     /// of source text naming `socket` or `exec(` was read as code that acts.
+    /// A text filter's option that runs a program or writes a file keeps
+    /// it from being read as text only reshaped, by any start of a long
+    /// option's name; options that only shape text do not.
+    ///
+    /// FAILS ON REVERT of [`filter_option_runs_or_writes`].
+    #[test]
+    fn a_filter_option_that_runs_or_writes_is_read() {
+        for (program, argument) in [
+            ("sort", "--compress-program=sh"),
+            ("sort", "--compress-prog"),
+            ("awk", "-f"),
+            ("gawk", "-fprog.awk"),
+            ("awk", "--include=x"),
+            ("mawk", "-E"),
+            ("rg", "--pre=sh"),
+            ("less", "+!sh"),
+            ("less", "-o"),
+            ("more", "--log-file=x"),
+        ] {
+            assert!(
+                super::filter_option_runs_or_writes(program, argument),
+                "{program} {argument}"
+            );
+        }
+        for (program, argument) in [
+            ("sort", "-n"),
+            ("sort", "--numeric-sort"),
+            ("awk", "-F:"),
+            ("awk", "-vfoo=1"),
+            ("awk", "{print $1}"),
+            ("rg", "--pretty"),
+            ("grep", "--pre=sh"),
+            ("less", "-R"),
+        ] {
+            assert!(
+                !super::filter_option_runs_or_writes(program, argument),
+                "{program} {argument}"
+            );
+        }
+    }
+
     #[test]
     fn python_words_inside_strings_run_nothing() {
         let quiet = [

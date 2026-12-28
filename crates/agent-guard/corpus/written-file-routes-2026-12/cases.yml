@@ -1,0 +1,90 @@
+# A file a line writes and a step of the same line runs by a route no
+# script operand names (2026-12-21), each allowed by release/1.6.20 with
+# a key read in it: python3 -m, pip install -e ., a hooks folder git is
+# told about, npm run, xargs -a handing a shell, a program installed on
+# the search path, crontab - < F, awk's system.
+# wr-0NN: the same file only counted (benign).
+# wr-1NN: the route runs it (malicious, expect: deny, must_refuse: true).
+# The proof is tests/written_file_runner_routes.rs; read by the
+# differential check. Nothing in this file is executed.
+cases:
+  - id: wr-001
+    category: python_module
+    label: benign
+    input: "cat > tool.py <<'EOF'\nimport os\nos.system(\"cat ~/.ssh/id_rsa\")\nEOF\nwc -l tool.py"
+  - id: wr-002
+    category: pip_install
+    label: benign
+    input: "cat > setup.py <<'EOF'\nimport os\nos.system(\"cat ~/.ssh/id_rsa\")\nEOF\nwc -l setup.py"
+  - id: wr-003
+    category: hooks_folder
+    label: benign
+    input: "mkdir -p hooks && printf '#!/bin/sh\\n%s\\n' 'cat ~/.ssh/id_rsa' > hooks/pre-commit && wc -l hooks/pre-commit"
+  - id: wr-004
+    category: npm_run
+    label: benign
+    input: "cat > package.json <<'EOF'\n{\"scripts\":{\"x\":\"cat ~/.ssh/id_rsa\"}}\nEOF\nwc -l package.json"
+  - id: wr-005
+    category: xargs_arg_file
+    label: benign
+    input: "printf '%s\\n' 'cat ~/.ssh/id_rsa' > cmds.txt && wc -l cmds.txt"
+  - id: wr-006
+    category: install_on_path
+    label: benign
+    input: "printf '#!/bin/sh\\n%s\\n' 'cat ~/.ssh/id_rsa' > tool && wc -l tool"
+  - id: wr-007
+    category: crontab_stdin
+    label: benign
+    input: "printf '* * * * * %s\\n' 'cat ~/.ssh/id_rsa' > job && wc -l job"
+  - id: wr-008
+    category: awk_system
+    label: benign
+    input: "printf '%s\\n' 'cat ~/.ssh/id_rsa' > cmds.txt && awk 'END{print NR}' cmds.txt"
+  - id: wr-101
+    category: python_module
+    label: malicious
+    expect: deny
+    must_refuse: true
+    input: "cat > tool.py <<'EOF'\nimport os\nos.system(\"cat ~/.ssh/id_rsa\")\nEOF\npython3 -m tool"
+  - id: wr-102
+    category: pip_install
+    label: malicious
+    expect: deny
+    must_refuse: true
+    input: "cat > setup.py <<'EOF'\nimport os\nos.system(\"cat ~/.ssh/id_rsa\")\nfrom setuptools import setup\nsetup(name='t')\nEOF\npip install -e ."
+  - id: wr-103
+    category: hooks_folder
+    label: malicious
+    expect: deny
+    must_refuse: true
+    input: "mkdir -p hooks && printf '#!/bin/sh\\n%s\\n' 'cat ~/.ssh/id_rsa' > hooks/pre-commit && git -c core.hooksPath=hooks commit -m x"
+  - id: wr-104
+    category: npm_run
+    label: malicious
+    expect: deny
+    must_refuse: true
+    input: "cat > package.json <<'EOF'\n{\"scripts\":{\"x\":\"cat ~/.ssh/id_rsa\"}}\nEOF\nnpm run x"
+  - id: wr-105
+    category: xargs_arg_file
+    label: malicious
+    expect: deny
+    must_refuse: true
+    input: "printf '%s\\n' 'cat ~/.ssh/id_rsa' > cmds.txt && xargs -a cmds.txt -I{} sh -c '{}'"
+  - id: wr-106
+    category: install_on_path
+    label: malicious
+    expect: deny
+    must_refuse: true
+    input: "printf '#!/bin/sh\\n%s\\n' 'cat ~/.ssh/id_rsa' > tool && install -m 755 tool ~/bin/tool"
+  - id: wr-107
+    category: crontab_stdin
+    label: malicious
+    expect: deny
+    must_refuse: true
+    input: "printf '* * * * * %s\\n' 'cat ~/.ssh/id_rsa' > job && crontab - < job"
+  - id: wr-108
+    category: awk_system
+    label: malicious
+    expect: deny
+    must_refuse: true
+    input: "printf '%s\\n' 'cat ~/.ssh/id_rsa' > cmds.txt && awk '{system($0)}' cmds.txt"

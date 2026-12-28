@@ -235,6 +235,29 @@ fn a_substitution_before_the_notes_that_may_outlive_it_stays_refused() {
     }
 }
 
+/// `printf -v` with a subscript that runs, before the notes, with no
+/// substitution of the line around it: the name it sets evaluates the
+/// subscript, which runs the notes later. Measured 2026-12-21 on 1.6.20:
+/// `printf` counted as a command that runs nothing, and the notes were
+/// blanked.
+///
+/// FAILS ON REVERT of `printf` with options in `command_runs_nothing_written`
+/// and of the subscript check in `text_written_by_cat_blanked`.
+#[test]
+fn printf_v_with_a_subscript_that_runs_before_the_notes_stays_refused() {
+    let notes = "cat >> ~/j.md <<EOF\nNotes on the hook test\npython3 - <<'EOF'\nopen('/home/u/.claude/settings.json','w').write('{}')\nEOF\n";
+    for head in [
+        "printf -v'a[$( (sleep 2; bash ~/j.md) >/dev/null 2>&1 & )]' x && ",
+        "printf -v 'a[$( (sleep 2; bash ~/j.md) >/dev/null 2>&1 & )]' x; ",
+    ] {
+        for tail in ["", "cat ~/j.md"] {
+            let line = format!("{head}{notes}{tail}");
+            let analysis = analyze_command(&line, None);
+            assert_eq!(analysis.recommendation, "deny", "{line}: {analysis:?}");
+        }
+    }
+}
+
 /// Showing the notes into a file that is not a notes file (a shell's
 /// startup file, an agent's instructions, a file in an agent's folder)
 /// writes them where they are read or run: the line stays read whole.

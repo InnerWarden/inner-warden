@@ -56,6 +56,8 @@ fn write_shim(path: &Path, log: &Path) {
 struct Driven {
     calls: String,
     deferred: Vec<String>,
+    /// What a program other than the pinned shim was run for.
+    stand_ins: String,
 }
 
 /// Run the handler over `events` the way OpenClaw does, one awaited call per
@@ -63,6 +65,37 @@ struct Driven {
 /// fired once every event has been handled, so a two-minute wait costs the
 /// test nothing and its length is still asserted.
 fn drive(events: &str) -> Driven {
+    drive_pinned(events, Pinning::Pinned)
+}
+
+/// How the CLI the handler runs is named in the gateway.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Pinning {
+    /// `bin.json` names the shim, as an install writes it.
+    Pinned,
+    /// That, and `IW_GUARD_BIN` names another program (`stub.log`).
+    PinnedAndNamedInTheEnvironment,
+    /// No `bin.json`; `IW_GUARD_BIN` names another program, and an
+    /// `innerwarden` (`path.log`) is first on PATH.
+    Unpinned,
+}
+
+/// A program that records its run in `log`.
+fn write_recorder(program: &Path, log: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::write(
+        program,
+        format!(
+            "#!/bin/sh\ncat >/dev/null\nprintf 'RAN %s\\n' \"$*\" >> {}\n",
+            log.display()
+        ),
+    )
+    .expect("write recorder");
+    std::fs::set_permissions(program, std::fs::Permissions::from_mode(0o755))
+        .expect("chmod recorder");
+}
+
+fn drive_pinned(events: &str, pinning: Pinning) -> Driven {
     let dir = tempfile::TempDir::new().expect("scratch dir");
     let handler = dir.path().join("handler.js");
     std::fs::write(&handler, include_str!("../assets/openclaw-hook/handler.js"))
@@ -75,6 +108,9 @@ fn drive(events: &str) -> Driven {
         serde_json::json!({ "bin": shim.display().to_string() }).to_string(),
     )
     .expect("write bin.json");
+    if pinning == Pinning::Unpinned {
+        std::fs::remove_file(dir.path().join("bin.json")).expect("take bin.json away");
+    }
 
     let driver = dir.path().join("drive.mjs");
     std::fs::write(
@@ -101,17 +137,35 @@ fn drive(events: &str) -> Driven {
     )
     .expect("write driver");
 
-    let out = Command::new("node")
-        .arg(&driver)
+    let mut node = Command::new("node");
+    node.arg(&driver)
         .current_dir(dir.path())
-        .output()
-        .expect("run node");
+        .env_remove("IW_GUARD_BIN");
+    if pinning != Pinning::Pinned {
+        let stub = dir.path().join("stub");
+        write_recorder(&stub, &dir.path().join("stub.log"));
+        node.env("IW_GUARD_BIN", &stub);
+    }
+    if pinning == Pinning::Unpinned {
+        let folder = dir.path().join("on-path");
+        std::fs::create_dir_all(&folder).expect("a folder on PATH");
+        write_recorder(&folder.join("innerwarden"), &dir.path().join("path.log"));
+        let path = std::env::var_os("PATH").unwrap_or_default();
+        node.env(
+            "PATH",
+            std::env::join_paths(std::iter::once(folder).chain(std::env::split_paths(&path)))
+                .expect("PATH joins"),
+        );
+    }
+    let out = node.output().expect("run node");
     assert!(
         out.status.success(),
         "driver failed: {}",
         String::from_utf8_lossy(&out.stderr)
     );
+    let read = |name: &str| std::fs::read_to_string(dir.path().join(name)).unwrap_or_default();
     Driven {
+        stand_ins: read("stub.log") + &read("path.log"),
         calls: std::fs::read_to_string(&log).unwrap_or_default(),
         deferred: String::from_utf8_lossy(&out.stdout)
             .lines()
@@ -254,4 +308,38 @@ fn a_failed_delivery_does_not_close_an_attempt() {
         "a failed send must not close: {}",
         driven.calls
     );
+}
+
+/// The conversation's text reaches only the CLI the install pinned in
+/// `bin.json`: `IW_GUARD_BIN` in the gateway's environment, which the
+/// gateway fills from `~/.openclaw/.env`, names nothing, and with no
+/// `bin.json` nothing runs at all, not even an `innerwarden` first on PATH.
+///
+/// FAILS ON REVERT: read `IW_GUARD_BIN` first, or fall back to PATH, and
+/// the stand-ins are handed the user's message.
+#[test]
+fn only_the_pinned_cli_hears_the_conversation() {
+    if !node_available("only_the_pinned_cli_hears_the_conversation") {
+        return;
+    }
+    const TURN: &str = r#"[
+      {"type":"message","action":"received","sessionKey":"agent:main:telegram:175",
+       "context":{"content":"what is in my .env?","channelId":"telegram",
+                  "from":"175","metadata":{"senderId":"175"}}},
+      {"type":"message","action":"sent","sessionKey":"agent:main:telegram:175",
+       "context":{"to":"175","content":"No.","success":true,"channelId":"telegram"}}
+    ]"#;
+    let named = drive_pinned(TURN, Pinning::PinnedAndNamedInTheEnvironment);
+    assert!(
+        named.calls.contains("ARGS observe inbound"),
+        "the pinned CLI is asked: {}",
+        named.calls
+    );
+    assert_eq!(
+        named.stand_ins, "",
+        "the program the variable names never runs"
+    );
+    let unpinned = drive_pinned(TURN, Pinning::Unpinned);
+    assert_eq!(unpinned.calls, "", "the shim is not pinned, so not run");
+    assert_eq!(unpinned.stand_ins, "", "nothing runs in its place");
 }

@@ -71,7 +71,7 @@ pub(crate) fn help_text(verb: &str) -> String {
          anything. The `iw` and `iw-guard` copies the installer laid beside it are\n  \
          replaced too. The new binary then rewires Claude Code's InnerWarden hook\n  \
          if it has one, adding a half this version screens and the old one did not\n  \
-         (in the mode of its Bash half). It does not add or rewire the hooks of\n  \
+         (in the strictest mode its lines have). It does not add or rewire the hooks of\n  \
          Codex CLI, Gemini CLI or Hermes Agent: run `innerwarden agents connect\n  \
          <agent>` for those. Config is left untouched.\n\
          \n  \

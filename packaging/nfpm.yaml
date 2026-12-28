@@ -33,3 +33,13 @@ contents:
     dst: /usr/share/doc/innerwarden/copyright
     file_info:
       mode: 0644
+  # The binary embeds rules under the MIT License (rules/atr), whose notice
+  # goes with every copy.
+  - src: ${PKG_NOTICE}
+    dst: /usr/share/doc/innerwarden/NOTICE
+    file_info:
+      mode: 0644
+  - src: ${PKG_ATR_LICENSE}
+    dst: /usr/share/doc/innerwarden/ATR-MIT.txt
+    file_info:
+      mode: 0644

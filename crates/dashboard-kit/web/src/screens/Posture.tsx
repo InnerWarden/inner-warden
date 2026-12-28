@@ -1060,10 +1060,14 @@ function PostureHero({ pills, current, posture, onCheckNow, children }: { pills:
   const verdict = current ? posture.verdict : undefined;
   const total = verdict?.total ?? pills.length;
   const needing = verdict?.needs_operator ?? pills.filter((pill) => needsOperator(pill.disposition)).length;
-  // What the ring lights. The host's `on` counts a control containing but not
-  // proven too, so it is never called "working".
+  // What the ring lights: every control protecting, containing but not proven,
+  // or working as set up. The host's `on` counts the same three. It is said as
+  // "on" with or without the host's verdict, never "working": the headline
+  // beside it names "working" for the plainly working ones only, and a ring
+  // reading "5 of 5 working" beside "3 containing but not proven, 2 working"
+  // gave the same five controls two counts on one screen.
   const working = verdict?.on ?? pills.filter((pill) => pill.disposition === "proven" || pill.disposition === "working_as_configured").length;
-  const litWord = verdict === undefined ? "working" : "on";
+  const litWord = "on";
   const checked = latestCheck(posture.layers);
   const clock = checked === undefined ? undefined : formatClock(checked, new Date(), technical ? "UTC" : undefined);
   const ringLabel = !current
@@ -1203,9 +1207,9 @@ export function partStatus(
   if (verdict !== undefined) return { ...out, guards: verdictWords(verdict) };
   const needing = pills.filter((pill) => needsOperator(pill.disposition)).length;
   if (needing > 0) return { ...out, guards: { words: `${needing} ${needing === 1 ? "needs" : "need"} you`, attention: true } };
-  // Not a "working" count: the ring counts a control containing but not
-  // proven as working and the verdict's sentence does not, so a count here
-  // would agree with one and contradict the other.
+  // Not a "working" count: the ring lights a control containing but not
+  // proven and calls it "on", while the headline counts it apart from the
+  // working ones, so a "working" count here would contradict one of them.
   // A step that is the reader's to take when ready (a guard set to watch
   // first, on purpose) is said too: the card read "Nothing needs you" over a
   // panel saying "1 step is yours", and the step was only found by scrolling.

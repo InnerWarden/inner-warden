@@ -1127,9 +1127,10 @@ enum ListRequest {
     NextPage,
 }
 
-/// A request id as a key: its JSON text.
+/// A request id as a key: a number in one spelling, as the transport keys
+/// it ([`super::jsonrpc::id_key`]).
 fn request_key(id: &Value) -> String {
-    id.to_string()
+    super::jsonrpc::id_key(id)
 }
 
 /// The pages of one listing heard so far.
@@ -1353,6 +1354,38 @@ impl PinSession {
             self.holds.push((id.clone(), names));
         }
         changes.into_iter().map(|(c, _)| c).collect()
+    }
+
+    /// The tools of a `tools/list` result that differ from their pins, or
+    /// that a running session would hold as new, read without changing
+    /// anything: nothing is pinned, held, queued or saved. For a listing no
+    /// request of the client's asked for, which must never pin what it says.
+    ///
+    /// Only this server's pins are copied, the only ones the check reads; a
+    /// server the record has none for has nothing to differ from.
+    pub fn compare_listing(&self, result: &Value) -> Vec<ToolChange> {
+        let Some(pins) = self.record.servers.get(&self.server) else {
+            return Vec::new();
+        };
+        let mut record = PinRecord {
+            version: self.record.version,
+            servers: BTreeMap::from([(self.server.clone(), pins.clone())]),
+        };
+        let listed_before = self.first_done || self.record_has_pins();
+        record
+            .check_listing_in(
+                &self.server,
+                &self.command,
+                result,
+                ListingScope {
+                    complete: false,
+                    seen: listed_before.then_some(&self.seen),
+                },
+            )
+            .changes
+            .into_iter()
+            .map(|(change, _)| change)
+            .collect()
     }
 
     /// The listings to rewrite, taken: each answer's id and the tools to take

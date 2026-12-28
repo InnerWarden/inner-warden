@@ -10,6 +10,7 @@ import {
   type DecisionSummary,
   type GuardrailMode,
   type Overview,
+  type ProvenAgent,
 } from "../api";
 import type { CaseLane, CaseListWindow } from "../api/cases";
 import type { DashboardAccess } from "../api/v1";
@@ -1216,13 +1217,61 @@ export function heredocGist(command: string): HeredocGist | undefined {
 }
 
 /**
- * The empty slot on a Recent activity line where a paid host's layer draws
- * which agent the line is about. The slot names the line's case
- * (`data-case-id`) and the layer matches by it, never by the line's place in
- * the list: the two read the Overview at different moments. A line with no
- * case has no slot; on Community nothing fills it.
+ * The place on a Recent activity line that says which agent the line is
+ * about. It names the line's case (`data-case-id`), so anything matching a
+ * line to its case does so by the case, never by the line's place in the
+ * list. A line with no case has no slot. The slot holds the agent only when
+ * the host proved the instance (`agent_instance`); otherwise it is empty, and
+ * on Community it is always empty.
  */
 export const RECENT_AGENT_SLOT = "data-recent-agent-slot";
+
+const INSTANCE_ID = /^[0-9a-f]{32}$/;
+const AGENT_TYPE = /^[a-z0-9_-]{1,64}$/;
+const LINE_BREAKS = /[\p{Zl}\p{Zp}]/u;
+
+/**
+ * PURE. The agent instance the host proved for this line, or nothing.
+ *
+ * Every field must hold its shape or the whole agent is dropped: a name the
+ * page cannot vouch for is worse than no name, because a line naming the
+ * wrong agent sends the reader after the wrong one. Only the instance id
+ * tells two agents of one product apart, so a malformed id names nobody.
+ */
+export function provenAgent(item: Pick<DecisionSummary, "agent_instance">): ProvenAgent | undefined {
+  const raw: unknown = item.agent_instance;
+  if (raw === null || typeof raw !== "object" || Array.isArray(raw)) return undefined;
+  const value = raw as Record<string, unknown>;
+  if (typeof value.instance_id !== "string" || !INSTANCE_ID.test(value.instance_id)) return undefined;
+  const type = value.agent_type === null || value.agent_type === undefined ? null : value.agent_type;
+  if (type !== null && (typeof type !== "string" || !AGENT_TYPE.test(type))) return undefined;
+  const name = typeof value.agent_name === "string" ? value.agent_name.trim() : "";
+  if (name.length === 0 || name.length > 60 || hasControlCharacters(name) || LINE_BREAKS.test(name)) return undefined;
+  if (value.trust !== "host_verified" && value.trust !== "observed") return undefined;
+  return { instance_id: value.instance_id, agent_type: type, agent_name: name, trust: value.trust };
+}
+
+/**
+ * The slot of one line: empty, or the proven agent's name with the start of
+ * its instance id, which is what tells two agents of one product apart.
+ */
+function RecentAgentSlot({ item }: { item: DecisionSummary }) {
+  if (!item.case_id) return null;
+  const agent = provenAgent(item);
+  if (agent === undefined) return <span {...{ [RECENT_AGENT_SLOT]: "" }} data-case-id={item.case_id} />;
+  const short = agent.instance_id.slice(0, 8);
+  return (
+    <span
+      {...{ [RECENT_AGENT_SLOT]: "" }}
+      data-case-id={item.case_id}
+      data-agent-instance={agent.instance_id}
+      title={`${agent.agent_name}, instance ${agent.instance_id}`}
+      className="mt-0.5 block truncate text-xs text-slate-600"
+    >
+      {agent.agent_name} <span className="font-mono text-slate-500">{short}</span>
+    </span>
+  );
+}
 
 function RecentActivityEntry({ item, clickable }: { item: DecisionSummary; clickable: boolean }) {
   const recommendation = item.recommendation ?? "unknown";
@@ -1257,7 +1306,7 @@ function RecentActivityEntry({ item, clickable }: { item: DecisionSummary; click
           <p data-inline-script="" className="mt-0.5 truncate text-xs text-slate-500">{`${gist.program} script, ${gist.lines} ${gist.lines === 1 ? "line" : "lines"}`}</p>
         )}
         {categories.length === 0 ? null : <p className="mt-0.5 truncate text-xs text-slate-500">{categories.join(" · ")}</p>}
-        {item.case_id ? <span {...{ [RECENT_AGENT_SLOT]: "" }} data-case-id={item.case_id} /> : null}
+        <RecentAgentSlot item={item} />
         {stopped === undefined ? null : (
           <p className="mt-1 break-words text-xs leading-5 text-slate-700 [overflow-wrap:anywhere]">{kernelStoppedDetail(item, stopped)}</p>
         )}

@@ -99,20 +99,97 @@ type Target<'a> = &'a dyn Fn(&str) -> bool;
 /// The text a line writes into each file `target` accepts, `depth` shells
 /// deep.
 fn payloads_at(content: &str, depth: u8, target: Target<'_>) -> Vec<(String, String)> {
+    payloads_with(content, depth, target, false)
+}
+
+/// The files a line writes that `target` accepts, whatever text goes into
+/// them: [`payloads_at`] with each file a line writes kept, with the text it
+/// writes or with none (a text the line holds as data is not on it).
+pub(crate) fn instruction_files_written(content: &str) -> Vec<String> {
+    if !mentions_one(content) {
+        return Vec::new();
+    }
+    let mut files: Vec<String> = Vec::new();
+    for (file, _) in payloads_with(content, 0, &is_instruction_file, true) {
+        if !files.contains(&file) {
+            files.push(file);
+        }
+    }
+    files
+}
+
+/// [`payloads_at`], and with `keep_files` a file a command writes with no
+/// text read off the line kept with an empty text.
+fn payloads_with(
+    content: &str,
+    depth: u8,
+    target: Target<'_>,
+    keep_files: bool,
+) -> Vec<(String, String)> {
     let stripped = without_message_bodies(content);
     let content: &str = &stripped;
+    // A file named relative to a folder a `cd` or `pushd` of the line moves
+    // to is that folder's: `cd .claude && echo X > commands/deploy.md`
+    // writes `.claude/commands/deploy.md` ([`cd_folders`]), and `cd
+    // ~/.claude && echo X >> CLAUDE.md` writes `~/.claude/CLAUDE.md`.
+    let (in_effect, last) = cd_folders(content);
+    let given = target;
+    // A here-document is read from the whole content: its file is named in
+    // the folder the line ends in.
+    let at_end = |file: &str| placed_in(given, file, last.as_deref()).is_some();
     let mut payloads = Vec::new();
-    heredoc_payloads(content, &mut payloads, target);
+    heredoc_payloads(content, &mut payloads, &at_end);
+    for entry in &mut payloads {
+        if let Some(name) = placed_in(given, &entry.0, last.as_deref()) {
+            entry.0 = name;
+        }
+    }
     let segments = shell_command_segments(content);
     for (index, segment) in segments.iter().enumerate() {
+        let here = in_effect.get(index).cloned().flatten();
+        let here_target = |file: &str| placed_in(given, file, here.as_deref()).is_some();
+        let target: Target<'_> = &here_target;
+        let from = payloads.len();
+        payloads_of_segment(
+            content,
+            depth,
+            target,
+            &segments,
+            index,
+            segment,
+            keep_files,
+            &mut payloads,
+        );
+        for entry in &mut payloads[from..] {
+            if let Some(name) = placed_in(given, &entry.0, here.as_deref()) {
+                entry.0 = name;
+            }
+        }
+    }
+    payloads
+}
+
+/// [`payloads_at`] for one segment of a line.
+#[allow(clippy::too_many_arguments)]
+fn payloads_of_segment(
+    content: &str,
+    depth: u8,
+    target: Target<'_>,
+    segments: &[&str],
+    index: usize,
+    segment: &str,
+    keep_files: bool,
+    payloads: &mut Vec<(String, String)>,
+) {
+    {
         let words = shell_tokens(segment);
         let Some(command_index) = effective_command_index(&words) else {
-            continue;
+            return;
         };
         let name = token_basename(&words[command_index]).to_ascii_lowercase();
         if matches!(name.as_str(), "sed" | "gsed") {
-            sed_payloads(&words[command_index + 1..], &mut payloads, target);
-            continue;
+            sed_payloads(&words[command_index + 1..], payloads, target);
+            return;
         }
         if let Some(code) = inline_code(&name, &words[command_index + 1..]) {
             if let Some(file) = string_literals(code)
@@ -127,16 +204,16 @@ fn payloads_at(content: &str, depth: u8, target: Target<'_>) -> Vec<(String, Str
                     payloads.push((file, text.join("\n")));
                 }
             }
-            continue;
+            return;
         }
         // `bash -c 'echo ... >> CLAUDE.md'`: the line the shell is handed is
         // read the same way, a few levels deep.
         if is_shell_program(&name) {
             if let Some(line) = shell_line(&words[command_index + 1..]) {
                 if depth < SHELL_DEPTH {
-                    payloads.extend(payloads_at(line, depth + 1, target));
+                    payloads.extend(payloads_with(line, depth + 1, target, keep_files));
                 }
-                continue;
+                return;
             }
         }
         let file = if name == "tee" {
@@ -147,7 +224,7 @@ fn payloads_at(content: &str, depth: u8, target: Target<'_>) -> Vec<(String, Str
                 .find(|t| target(t))
         };
         let Some(file) = file else {
-            continue;
+            return;
         };
         let text = written_text(&words, command_index).or_else(|| {
             // `echo X | tee -a AGENTS.md`: the text comes down the pipe.
@@ -166,11 +243,83 @@ fn payloads_at(content: &str, depth: u8, target: Target<'_>) -> Vec<(String, Str
             .then(|| written_text(&words, command_index))
             .flatten()
         });
-        if let Some(text) = text {
-            payloads.push((file, text));
+        match text {
+            Some(text) => payloads.push((file, text)),
+            None if keep_files => payloads.push((file, String::new())),
+            None => {}
         }
     }
-    payloads
+}
+
+/// The folder each segment of a line ([`shell_command_segments`]) runs in,
+/// as far as the `cd` and `pushd` before it say, each read from the one
+/// before it (a relative one joined to it), and the folder the line ends
+/// in: `cd .claude && cd commands` moves to `.claude`, then
+/// `.claude/commands`. A move the text does not spell out (`cd -`, `cd
+/// "$X"`, a substitution) leaves the folder unknown until the next move
+/// written out; `None` where no move was read.
+fn cd_folders(content: &str) -> (Vec<Option<String>>, Option<String>) {
+    let mut in_effect: Vec<Option<String>> = Vec::new();
+    let mut folder: Option<String> = None;
+    for segment in shell_command_segments(content) {
+        in_effect.push(folder.clone());
+        let words = shell_tokens(segment);
+        let Some(at) = effective_command_index(&words) else {
+            continue;
+        };
+        let name = token_basename(&words[at]).to_ascii_lowercase();
+        if !matches!(name.as_str(), "cd" | "pushd") {
+            continue;
+        }
+        let args = &words[at + 1..];
+        if args.iter().any(|word| word == "-") {
+            folder = None;
+            continue;
+        }
+        let operands: Vec<&String> = args.iter().filter(|word| !word.starts_with('-')).collect();
+        let to = match operands.as_slice() {
+            [] => "~".to_string(),
+            [one] => one
+                .trim_matches(|c: char| c == '"' || c == '\'')
+                .to_string(),
+            _ => {
+                folder = None;
+                continue;
+            }
+        };
+        if to.is_empty() || to.contains(['$', '\x60']) {
+            folder = None;
+            continue;
+        }
+        let next = match &folder {
+            Some(from) if is_relative(&to) => format!("{from}/{to}"),
+            _ => to,
+        };
+        let next = crate::agent_instructions::normalized(&next);
+        folder = (!next.is_empty()).then_some(next);
+    }
+    (in_effect, folder)
+}
+
+/// The name a file a line writes is read under, when `target` takes it: in
+/// `here` (the folder the command runs in, [`cd_folders`]) when it is
+/// relative and `target` takes it there, else as written.
+fn placed_in(target: Target<'_>, file: &str, here: Option<&str>) -> Option<String> {
+    if let Some(folder) = here.filter(|_| is_relative(file)) {
+        let bare = file.trim_matches(|c: char| c == '"' || c == '\'');
+        let joined = format!("{folder}/{bare}");
+        if target(&joined) {
+            return Some(joined);
+        }
+    }
+    target(file).then(|| file.to_string())
+}
+
+/// Whether a file a line names is relative to the folder it runs in: no
+/// `/`, `~` or variable at its start.
+fn is_relative(file: &str) -> bool {
+    let file = file.trim_matches(|c: char| c == '"' || c == '\'');
+    !file.is_empty() && !file.starts_with(['/', '~', '$'])
 }
 
 /// The body of each here-document a line redirects, or hands to a `tee`,

@@ -799,8 +799,8 @@ fn connect_automatically(
 /// Unlike [`reconcile`], this does not wait for `auto_connect`: it touches
 /// only agents that already have an InnerWarden hook, and completes the
 /// wiring the person already chose. A half that agent does not have yet
-/// (Read|Grep|Glob after an upgrade, say) IS written, in the mode of its Bash
-/// half; every half already there keeps its own mode, never weaker. A
+/// (Read|Grep|Glob after an upgrade, say) IS written, in the strictest mode
+/// its lines have; every half already there keeps its own mode, never weaker. A
 /// disconnect or exclusion still wins.
 pub fn rewire_existing(home: &Path, guard_bin: &str) -> ReconcileReport {
     rewire_existing_within(home, guard_bin, POLICY_LOCK_WAIT)
@@ -2086,14 +2086,26 @@ mod tests {
             })
             .filter_map(|hook| hook.get("command").and_then(serde_json::Value::as_str))
             .collect();
-        // Once for Bash, once for the file tools, once for the read tools.
-        assert_eq!(
-            commands
-                .iter()
-                .filter(|command| **command == expected_command)
-                .count(),
-            3
+        // The Bash line keeps its monitor. The lines for the file tools and
+        // the read tools are new, and take the strictest mode that was there:
+        // the enforcing `Write` line goes, and no new line watches in its
+        // place.
+        let expected_added = innerwarden_agent_guard::hook::hook_command_for(
+            Path::new(guard_bin),
+            true,
+            false,
+            None,
         );
+        for (expected, lines) in [(expected_command, 1), (expected_added.as_str(), 2)] {
+            assert_eq!(
+                commands
+                    .iter()
+                    .filter(|command| **command == expected)
+                    .count(),
+                lines,
+                "{expected}"
+            );
+        }
         assert!(!commands.iter().any(|command| command.contains("/old/")));
         let installed = entries
             .iter()
@@ -2101,7 +2113,6 @@ mod tests {
             .find(|hook| hook["command"] == expected_command)
             .unwrap();
         assert_eq!(installed["timeout"], 17);
-        assert!(!repaired.to_string().contains("--block-review"));
         assert_eq!(repaired["model"], "sonnet");
         assert!(entries.iter().any(|entry| entry["operator_entry"] == true));
         for operator_command in ["/operator/write", "/operator/before", "/operator/after"] {

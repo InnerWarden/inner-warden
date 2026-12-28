@@ -15,6 +15,8 @@ use std::path::{Path, PathBuf};
 
 use serde_json::{json, Value};
 
+use crate::mode_asked::{LineMode, ModeAsked, Settled};
+
 /// Resolve the user home directory cross-platform (`USERPROFILE` on Windows,
 /// `HOME` elsewhere).
 pub fn home_dir() -> Result<PathBuf, String> {
@@ -38,6 +40,8 @@ pub struct Report {
     /// PATH, or a pre-existing `~/.claude`). When false the caller says so
     /// honestly instead of claiming the hook is "wired into Claude Code".
     pub claude_code_detected: bool,
+    /// The mode every line was left in, and whether it was kept.
+    pub settled: Settled,
 }
 
 pub(crate) enum AutomaticHookInstall {
@@ -524,6 +528,38 @@ pub fn iwguard_on_mcp_tools(settings: &Value) -> bool {
 /// file changed. Never through a link; a file changed meanwhile is left as
 /// it is.
 pub fn set_mcp_half(home: &Path, on: bool) -> Result<bool, String> {
+    update_mcp_half(home, |existing, command| {
+        mcp_half(existing.clone(), command, on)
+    })
+}
+
+/// The MCP half of Claude Code's wiring under `home` added where it is
+/// missing, for setup no person asked for (the hook's own run while Pro's
+/// second check is on): only when no hook of the guard runs for Claude
+/// Code's MCP tool calls yet ([`iwguard_on_mcp_tools`]), with the command of
+/// the guard's own Bash hook. A hook of the guard already there keeps its
+/// command and its mode: an MCP half stricter than the Bash one is never
+/// rewritten to the Bash one's, and one that covers them under another
+/// matcher (`*`) gets no second entry beside it. Never takes anything out.
+/// `Ok(true)` when the file changed; the same writes as [`set_mcp_half`].
+pub fn add_missing_mcp_half(home: &Path) -> Result<bool, String> {
+    update_mcp_half(home, |existing, command| {
+        if iwguard_on_mcp_tools(existing) {
+            existing.clone()
+        } else {
+            merge_pretooluse_mcp_hook(existing.clone(), command)
+        }
+    })
+}
+
+/// Claude Code's settings under `home` changed by `change` (the settings
+/// and the command of the guard's own Bash hook), never through a link and
+/// left as they are when changed meanwhile. `Ok(false)` when Claude Code is
+/// not wired or nothing changed.
+fn update_mcp_half(
+    home: &Path,
+    change: impl FnOnce(&Value, &str) -> Value,
+) -> Result<bool, String> {
     let settings_path = home.join(".claude").join("settings.json");
     let Some(source) = crate::file_update::read_config_no_symlinks(home, &settings_path)? else {
         return Ok(false);
@@ -534,7 +570,7 @@ pub fn set_mcp_half(home: &Path, on: bool) -> Result<bool, String> {
     let Some(command) = bash_iwguard_command(&existing) else {
         return Ok(false);
     };
-    let merged = mcp_half(existing.clone(), &command, on);
+    let merged = change(&existing, &command);
     if merged == existing {
         return Ok(false);
     }
@@ -692,7 +728,7 @@ fn iwguard_judges_tools(settings: &Value, tools: &[&str]) -> bool {
         .max();
     match (mode, strongest_effective_iwguard_hook_mode(settings)) {
         (None, _) => false,
-        (Some(HookProtection::Monitor), Some(shell)) => shell == HookProtection::Monitor,
+        (Some(LineMode::Monitor), Some(shell)) => shell == LineMode::Monitor,
         (Some(_), _) => true,
     }
 }
@@ -1010,7 +1046,7 @@ pub fn unnamed_hook_reconnect_flag(settings: &Value) -> Option<&'static str> {
     if existing_agent_flag(settings) != Some(None) {
         return None;
     }
-    let modes: Vec<HookProtection> = settings
+    let modes: Vec<LineMode> = settings
         .get("hooks")
         .and_then(|hooks| hooks.get("PreToolUse"))
         .and_then(Value::as_array)
@@ -1026,15 +1062,16 @@ pub fn unnamed_hook_reconnect_flag(settings: &Value) -> Option<&'static str> {
         return None;
     }
     Some(match first {
-        HookProtection::Monitor => " --monitor",
-        HookProtection::Enforce => "",
-        HookProtection::BlockReview => " --block-review",
+        LineMode::Monitor => " --monitor",
+        LineMode::Enforce => "",
+        LineMode::BlockReview => " --block-review",
     })
 }
 
 /// Core installer with the home directory injected, so it is unit-testable
 /// against a temp dir without touching the real home. `iw_guard` is the path to
-/// this binary that the hook will invoke.
+/// this binary that the hook will invoke. Neither flag names no mode: a hook
+/// already there keeps the one it has ([`ModeAsked`]).
 pub fn install_hook(
     home: &Path,
     agent: &str,
@@ -1043,15 +1080,19 @@ pub fn install_hook(
     block_review: bool,
     monitor: bool,
 ) -> Result<Report, String> {
-    match install_hook_with_link_policy(
-        home,
-        agent,
-        settings,
-        iw_guard,
-        block_review,
-        monitor,
-        false,
-    )? {
+    let asked = ModeAsked::from_flags(block_review, monitor);
+    install_hook_asked(home, agent, settings, iw_guard, asked)
+}
+
+/// [`install_hook`], told what is asked of the mode.
+pub fn install_hook_asked(
+    home: &Path,
+    agent: &str,
+    settings: Option<&str>,
+    iw_guard: &Path,
+    asked: ModeAsked,
+) -> Result<Report, String> {
+    match install_hook_with_link_policy(home, agent, settings, iw_guard, asked, false)? {
         AutomaticHookInstall::Installed(report) => Ok(report),
         AutomaticHookInstall::SkippedExisting => {
             Err("existing InnerWarden hook was unexpectedly skipped".into())
@@ -1067,7 +1108,8 @@ pub(crate) fn install_hook_no_symlinks(
     block_review: bool,
     monitor: bool,
 ) -> Result<AutomaticHookInstall, String> {
-    install_hook_with_link_policy(home, agent, settings, iw_guard, block_review, monitor, true)
+    let asked = ModeAsked::Exactly(LineMode::from_flags(block_review, monitor));
+    install_hook_with_link_policy(home, agent, settings, iw_guard, asked, true)
 }
 
 fn install_hook_with_link_policy(
@@ -1075,8 +1117,7 @@ fn install_hook_with_link_policy(
     agent: &str,
     settings: Option<&str>,
     iw_guard: &Path,
-    block_review: bool,
-    monitor: bool,
+    asked: ModeAsked,
     reject_symlinks: bool,
 ) -> Result<AutomaticHookInstall, String> {
     // An agent this build has never heard of is a typo; one it knows but which
@@ -1118,8 +1159,12 @@ fn install_hook_with_link_policy(
     let (existing, expected): (Value, Option<Vec<u8>>) = match source {
         Some(source) if source.iter().all(u8::is_ascii_whitespace) => (json!({}), Some(source)),
         Some(source) => {
-            let value = serde_json::from_slice(&source)
-                .map_err(|_| format!("{} is not valid JSON", settings_path.display()))?;
+            let value = serde_json::from_slice(&source).map_err(|_| {
+                format!(
+                    "{} is not valid JSON; it was left as it is, in the mode it has",
+                    settings_path.display()
+                )
+            })?;
             (value, Some(source))
         }
         None => (json!({}), None),
@@ -1138,18 +1183,12 @@ fn install_hook_with_link_policy(
     if reject_symlinks && has_ambiguous_iwguard_matcher(&existing) {
         return Ok(AutomaticHookInstall::SkippedExisting);
     }
-    let requested_mode = HookProtection::from_flags(block_review, monitor);
-    // Background reconciliation must never turn an effective, manually
-    // configured Bash enforce hook into monitor mode. It may canonicalize
-    // aliases/path and collapse duplicates, but wiring under another matcher is
-    // not active command protection and must not promote monitor-only setup.
-    let effective_mode = if reject_symlinks {
-        strongest_effective_iwguard_hook_mode(&existing)
-            .map_or(requested_mode, |current| current.max(requested_mode))
-    } else {
-        requested_mode
-    };
-    let (block_review, monitor) = effective_mode.flags();
+    // Every line of ours counts, whatever its matcher: the halves that differ
+    // all end in the strictest of them.
+    let settled = asked.settle(iwguard_line_modes(&existing));
+    let requested_mode = settled.mode;
+    let modes = HalfModes::of(&existing, requested_mode, reject_symlinks);
+    let (block_review, monitor) = modes.bash.flags();
     // A NEW connection names its agent, and an existing hook that names one
     // keeps it. A hook that names NONE (written before hooks named their
     // agent) is left alone by background setup, which never churns a correct
@@ -1174,34 +1213,11 @@ fn install_hook_with_link_policy(
              replacing it"
         ));
     }
-    // Background setup keeps the mode of EVERY half it rewrites, not only the
-    // Bash one: an enforcing `Write|Edit` or `Read|Grep|Glob` hook with no
-    // enforcing Bash hook beside it was rewritten to the Bash half's mode,
-    // monitor, and a monitor half beside an enforcing Bash hook was raised.
-    // A half that is not there yet takes the Bash half's mode, as before.
-    let half_command = |matcher: &str| -> String {
-        match exact_matcher_iwguard_mode(&existing, matcher).filter(|_| reject_symlinks) {
-            Some(mode) => {
-                let mode = mode.max(requested_mode);
-                let (block_review, monitor) = mode.flags();
-                hook_command_for(iw_guard, block_review, monitor, agent_flag.as_deref())
-            }
-            None => cmd.clone(),
-        }
+    let command = |mode: LineMode| {
+        let (block_review, monitor) = mode.flags();
+        hook_command_for(iw_guard, block_review, monitor, agent_flag.as_deref())
     };
-    let merged = merge_pretooluse_bash_hook(existing.clone(), &cmd);
-    // The file-tools half: the same binary, on the agent's own
-    // `Write`/`Edit` tools, which never pass through the shell.
-    let merged =
-        merge_pretooluse_file_hook(merged, &half_command(crate::file_tools::FILE_TOOLS_MATCHER));
-    // The read half: `Read`, `Grep` and `Glob`, judged by the secret rules
-    // of the shell, with the same binary.
-    let merged =
-        merge_pretooluse_read_hook(merged, &half_command(crate::file_tools::READ_TOOLS_MATCHER));
-    // The MCP half: Claude Code's MCP tool calls, sent to the hook only
-    // while InnerWarden Pro's second check is on, for the hook to carry
-    // them to it; taken out while it is off.
-    let merged = mcp_half(merged, &half_command(MCP_TOOLS_MATCHER), second_check_now());
+    let merged = screening_halves(existing.clone(), &modes, &command);
     // The observation half. Written with the SAME binary and the same mode
     // flags, because a PostToolUse hook that points at a different build is a
     // seam that drifts silently: it would keep feeding a store the screening
@@ -1209,15 +1225,13 @@ fn install_hook_with_link_policy(
     //
     // Its mode follows the same rule as the other halves: a PostToolUse line
     // already there keeps its own mode, never weaker than asked, and only a
-    // missing one takes the Bash half's. Writing the Bash half's mode on it
+    // missing one takes the strictest there. Writing the Bash half's mode on it
     // turned an enforcing line into `--monitor` when no Bash hook enforced.
-    let post_command = match posttooluse_iwguard_mode(&existing).filter(|_| reject_symlinks) {
-        Some(mode) => {
-            let (block_review, monitor) = mode.max(requested_mode).flags();
-            hook_command_for(iw_guard, block_review, monitor, agent_flag.as_deref())
-        }
-        None => cmd.clone(),
-    };
+    let post_command = command(
+        posttooluse_iwguard_mode(&existing)
+            .filter(|_| reject_symlinks)
+            .map_or(modes.added, |mode| mode.max(requested_mode)),
+    );
     let merged = merge_posttooluse_hook(merged, &post_command);
     // The prompt half: what the person asked, kept for the MCP proxy to tell
     // a value they typed from one the model wrote. Never refuses anything.
@@ -1270,6 +1284,7 @@ fn install_hook_with_link_policy(
         block_review,
         monitor,
         claude_code_detected,
+        settled,
     }))
 }
 
@@ -1385,33 +1400,6 @@ fn guard_words(command: &str) -> Option<(Vec<String>, LineShape)> {
     Some((inner, shape))
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-enum HookProtection {
-    Monitor,
-    Enforce,
-    BlockReview,
-}
-
-impl HookProtection {
-    fn from_flags(block_review: bool, monitor: bool) -> Self {
-        if monitor {
-            Self::Monitor
-        } else if block_review {
-            Self::BlockReview
-        } else {
-            Self::Enforce
-        }
-    }
-
-    fn flags(self) -> (bool, bool) {
-        match self {
-            Self::Monitor => (false, true),
-            Self::Enforce => (false, false),
-            Self::BlockReview => (true, false),
-        }
-    }
-}
-
 fn is_innerwarden_executable(executable: &str) -> bool {
     let components: Vec<String> = executable
         .split(['/', '\\'])
@@ -1446,7 +1434,7 @@ fn is_innerwarden_executable(executable: &str) -> bool {
 /// aliases and development paths such as `target/debug/iw`, without claiming
 /// the unrelated system `iw` utility, a neighbouring executable like
 /// `innerwarden-helper`, or a shell command that only mentions InnerWarden.
-fn iwguard_hook_mode(hook: &Value) -> Option<HookProtection> {
+fn iwguard_hook_mode(hook: &Value) -> Option<LineMode> {
     iwguard_hook_parts(hook).map(|(mode, _)| mode)
 }
 
@@ -1461,7 +1449,7 @@ fn iwguard_hook_mode(hook: &Value) -> Option<HookProtection> {
 /// The prompt line ([`prompt_hook_command`]) is not one of these: it screens
 /// no tool call, so wherever it stands it gives no mode and no screening
 /// ([`is_iwguard_prompt_hook`] reads it).
-fn iwguard_hook_parts(hook: &Value) -> Option<(HookProtection, Option<String>)> {
+fn iwguard_hook_parts(hook: &Value) -> Option<(LineMode, Option<String>)> {
     let line = parse_guard_line(hook.get("command").and_then(Value::as_str)?)?;
     (!line.prompt).then_some((line.mode, line.agent))
 }
@@ -1479,7 +1467,7 @@ pub fn is_iwguard_prompt_hook(hook: &Value) -> bool {
 /// One line of ours, read apart by [`parse_guard_line`].
 struct GuardLine {
     program: String,
-    mode: HookProtection,
+    mode: LineMode,
     agent: Option<String>,
     shape: LineShape,
     /// The line ends with [`crate::user_prompt::PROMPT_LINE_FLAG`].
@@ -1495,7 +1483,7 @@ fn parse_guard_line(command: &str) -> Option<GuardLine> {
 
 /// [`iwguard_hook_parts`] once the command is split into words.
 #[cfg(test)]
-fn hook_parts_of_words(words: &[String]) -> Option<(HookProtection, Option<String>)> {
+fn hook_parts_of_words(words: &[String]) -> Option<(LineMode, Option<String>)> {
     parse_guard_words(words, LineShape::Plain).map(|line| (line.mode, line.agent))
 }
 
@@ -1522,9 +1510,9 @@ fn parse_guard_words(words: &[String], shape: LineShape) -> Option<GuardLine> {
         _ => (None, flags),
     };
     let mode = match mode_flag.map(String::as_str) {
-        None => HookProtection::Enforce,
-        Some("--monitor") => HookProtection::Monitor,
-        Some(_) => HookProtection::BlockReview,
+        None => LineMode::Enforce,
+        Some("--monitor") => LineMode::Monitor,
+        Some(_) => LineMode::BlockReview,
     };
     let agent = match agent_flags {
         [] => None,
@@ -1533,7 +1521,7 @@ fn parse_guard_words(words: &[String], shape: LineShape) -> Option<GuardLine> {
     };
     // Each script belongs to its mode: a monitor line that refuses, or an
     // enforcing one that lets a call through, is no line this module writes.
-    let monitor = mode == HookProtection::Monitor;
+    let monitor = mode == LineMode::Monitor;
     match shape {
         LineShape::FailClosed if monitor => return None,
         LineShape::FailOpen if !monitor => return None,
@@ -1685,7 +1673,7 @@ fn has_ambiguous_iwguard_matcher(settings: &Value) -> bool {
 /// Strongest recognised InnerWarden mode under a matcher that certainly covers
 /// Bash. Wiring under an excluding or ambiguous matcher is not authority to
 /// enable enforcement during monitor-only automatic setup.
-fn strongest_effective_iwguard_hook_mode(settings: &Value) -> Option<HookProtection> {
+fn strongest_effective_iwguard_hook_mode(settings: &Value) -> Option<LineMode> {
     settings
         .get("hooks")
         .and_then(|hooks| hooks.get("PreToolUse"))
@@ -1699,10 +1687,26 @@ fn strongest_effective_iwguard_hook_mode(settings: &Value) -> Option<HookProtect
         .max()
 }
 
+/// The mode of every line of ours that screens or observes a tool call,
+/// under any event and any matcher.
+fn iwguard_line_modes(settings: &Value) -> Vec<LineMode> {
+    settings
+        .get("hooks")
+        .and_then(Value::as_object)
+        .into_iter()
+        .flat_map(|events| events.values())
+        .filter_map(Value::as_array)
+        .flatten()
+        .filter_map(|entry| entry.get("hooks").and_then(Value::as_array))
+        .flatten()
+        .filter_map(iwguard_hook_mode)
+        .collect()
+}
+
 /// Strongest recognised InnerWarden mode in the `PreToolUse` entries whose
 /// matcher is exactly `matcher`: the entries [`merge_pretooluse_tools_hook`]
 /// rewrites in place.
-fn exact_matcher_iwguard_mode(settings: &Value, matcher: &str) -> Option<HookProtection> {
+fn exact_matcher_iwguard_mode(settings: &Value, matcher: &str) -> Option<LineMode> {
     settings
         .get("hooks")
         .and_then(|hooks| hooks.get("PreToolUse"))
@@ -1719,7 +1723,7 @@ fn exact_matcher_iwguard_mode(settings: &Value, matcher: &str) -> Option<HookPro
 /// Strongest recognised InnerWarden mode among the `PostToolUse` hooks,
 /// under any matcher: [`merge_posttooluse_hook`] replaces ours wherever it
 /// sits.
-fn posttooluse_iwguard_mode(settings: &Value) -> Option<HookProtection> {
+fn posttooluse_iwguard_mode(settings: &Value) -> Option<LineMode> {
     settings
         .get("hooks")
         .and_then(|hooks| hooks.get("PostToolUse"))
@@ -1765,7 +1769,7 @@ pub fn effective_iwguard_hook_mode(settings: &Value) -> Option<EffectiveHookMode
     let mut monitor = false;
     let mut enforce = false;
     for protection in protections {
-        if protection == HookProtection::Monitor {
+        if protection == LineMode::Monitor {
             monitor = true;
         } else {
             enforce = true;
@@ -2249,15 +2253,14 @@ pub fn unscreened_hooks_sentence(groups: &[UnscreenedHooks]) -> Option<String> {
 }
 
 /// PURE: the `(block_review, monitor)` flags of the mode these hooks already
-/// have (the strongest, as [`install_mode_flag`] keeps it), `None` where no
-/// hook of ours screens Bash. A rewrite that asked for no mode keeps this one,
+/// have (the strictest, under any matcher: the rewrite reaches them all),
+/// `None` where there is no hook of ours. A rewrite that asked for no mode keeps this one,
 /// so it never lowers an enforcing hook to monitor.
 pub fn kept_hook_flags(settings: &Value) -> Option<(bool, bool)> {
-    strongest_effective_iwguard_hook_mode(settings).map(|mode| match mode {
-        HookProtection::Monitor => (false, true),
-        HookProtection::Enforce => (false, false),
-        HookProtection::BlockReview => (true, false),
-    })
+    iwguard_line_modes(settings)
+        .into_iter()
+        .max()
+        .map(LineMode::flags)
 }
 
 /// PURE: the `install` flag that rewrites these hooks in the mode they already
@@ -2265,9 +2268,9 @@ pub fn kept_hook_flags(settings: &Value) -> Option<(bool, bool)> {
 /// wiring keeps its strongest half, as automatic repair does.
 pub fn install_mode_flag(settings: &Value) -> &'static str {
     match strongest_effective_iwguard_hook_mode(settings) {
-        Some(HookProtection::Monitor) => " --monitor",
-        Some(HookProtection::BlockReview) => " --block-review",
-        Some(HookProtection::Enforce) | None => "",
+        Some(LineMode::Monitor) => " --monitor",
+        Some(LineMode::BlockReview) => " --block-review",
+        Some(LineMode::Enforce) | None => "",
     }
 }
 
@@ -2285,29 +2288,81 @@ pub fn needs_iwguard_hook_reconciliation(
     if has_ambiguous_iwguard_matcher(settings) {
         return false;
     }
-    let requested_mode = HookProtection::from_flags(block_review, monitor);
-    let effective_mode = strongest_effective_iwguard_hook_mode(settings)
-        .map_or(requested_mode, |current| current.max(requested_mode));
-    let (block_review, monitor) = effective_mode.flags();
+    let requested_mode = LineMode::from_flags(block_review, monitor);
     // The agent the existing hook names, kept as it is: a hook with no
     // `--agent` is correct wiring, never drift to repair.
     let agent = existing_agent_flag(settings).flatten();
-    let command = hook_command_for(iw_guard, block_review, monitor, agent.as_deref());
+    let command = |mode: LineMode| {
+        let (block_review, monitor) = mode.flags();
+        hook_command_for(iw_guard, block_review, monitor, agent.as_deref())
+    };
     // The file-tools and read-tools hooks are part of the wiring: an install
     // from before they existed is brought up to them, in the mode it already
     // has. So is the MCP half, while Pro's second check is on: an install
     // from before it gets the entry added, nothing else rewritten.
-    mcp_half(
-        merge_pretooluse_read_hook(
-            merge_pretooluse_file_hook(
-                merge_pretooluse_bash_hook(settings.clone(), &command),
-                &command,
-            ),
-            &command,
-        ),
-        &command,
-        second_check_now(),
-    ) != *settings
+    // Each half is asked in the mode the installer would write it in: a
+    // wiring whose halves differ was taken for one to repair, on every pass.
+    let modes = HalfModes::of(settings, requested_mode, true);
+    screening_halves(settings.clone(), &modes, &command) != *settings
+}
+
+/// The mode an install writes each `PreToolUse` half in.
+struct HalfModes {
+    bash: LineMode,
+    file: LineMode,
+    read: LineMode,
+    mcp: LineMode,
+    /// A line that is not there yet.
+    added: LineMode,
+}
+
+impl HalfModes {
+    /// `requested` for every half, or, for background setup (`keep`), the
+    /// mode each half has, never weaker than `requested`.
+    ///
+    /// Background reconciliation must never turn an effective, manually
+    /// configured enforce hook into monitor mode, whichever half it is, nor
+    /// raise a monitor half for the wiring under another matcher. It may
+    /// canonicalize aliases/path and collapse duplicates.
+    ///
+    /// A line it adds takes the strictest mode the wiring there has, the
+    /// Bash line too when there is none: a person who has one line enforcing
+    /// did not ask for a new one that only watches.
+    fn of(existing: &Value, requested: LineMode, keep: bool) -> Self {
+        let added = iwguard_line_modes(existing)
+            .into_iter()
+            .filter(|_| keep)
+            .fold(requested, LineMode::max);
+        let kept = |mode: Option<LineMode>| {
+            mode.filter(|_| keep)
+                .map_or(added, |mode| mode.max(requested))
+        };
+        let half = |matcher| kept(exact_matcher_iwguard_mode(existing, matcher));
+        Self {
+            bash: kept(strongest_effective_iwguard_hook_mode(existing)),
+            file: half(crate::file_tools::FILE_TOOLS_MATCHER),
+            read: half(crate::file_tools::READ_TOOLS_MATCHER),
+            mcp: half(MCP_TOOLS_MATCHER),
+            added,
+        }
+    }
+}
+
+/// `settings` with the `PreToolUse` halves an install writes, each the
+/// `command` of its mode: the shell, the agent's own `Write`/`Edit` tools,
+/// which never pass through it, and `Read`, `Grep` and `Glob`, judged by the
+/// secret rules of the shell. Claude Code's MCP tool calls are sent to the
+/// hook only while InnerWarden Pro's second check is on, for the hook to
+/// carry them to it; taken out while it is off.
+fn screening_halves(
+    settings: Value,
+    modes: &HalfModes,
+    command: &dyn Fn(LineMode) -> String,
+) -> Value {
+    let merged = merge_pretooluse_bash_hook(settings, &command(modes.bash));
+    let merged = merge_pretooluse_file_hook(merged, &command(modes.file));
+    let merged = merge_pretooluse_read_hook(merged, &command(modes.read));
+    mcp_half(merged, &command(modes.mcp), second_check_now())
 }
 
 /// Remove every innerwarden PreToolUse Bash hook entry from a settings object,
@@ -2964,7 +3019,7 @@ mod tests {
         ]}});
         assert_eq!(
             strongest_effective_iwguard_hook_mode(&mixed),
-            Some(HookProtection::BlockReview)
+            Some(LineMode::BlockReview)
         );
         assert_eq!(
             strongest_effective_iwguard_hook_mode(&json!({"hooks":{"PreToolUse":[{
@@ -2975,8 +3030,8 @@ mod tests {
             "a misplaced hook is not effective Bash protection"
         );
         assert_eq!(
-            HookProtection::Enforce.max(HookProtection::Monitor),
-            HookProtection::Enforce,
+            LineMode::Enforce.max(LineMode::Monitor),
+            LineMode::Enforce,
             "automatic monitor setup must not downgrade enforce"
         );
     }
@@ -3036,7 +3091,7 @@ mod tests {
             let settings = json!({"hooks":{"PreToolUse":[entry]}});
             assert_eq!(
                 strongest_effective_iwguard_hook_mode(&settings),
-                Some(HookProtection::BlockReview),
+                Some(LineMode::BlockReview),
                 "effective enforcement must be preserved for matcher {matcher:?}"
             );
             assert_eq!(
@@ -3297,16 +3352,16 @@ mod tests {
         for (command, mode) in [
             (
                 format!("\"/x/innerwarden\" hook --agent claude-code{FAIL_CLOSED}"),
-                HookProtection::Enforce,
+                LineMode::Enforce,
             ),
             (
                 format!("\"/x/innerwarden\" hook --block-review{FAIL_CLOSED}"),
-                HookProtection::BlockReview,
+                LineMode::BlockReview,
             ),
             // Never written, but still ours: repair rewrites it to plain monitor.
             (
                 format!("\"/x/innerwarden\" hook --monitor{FAIL_CLOSED}"),
-                HookProtection::Monitor,
+                LineMode::Monitor,
             ),
         ] {
             assert_eq!(
@@ -3371,7 +3426,8 @@ mod tests {
 
     /// Background setup keeps the mode of each half it rewrites: an enforcing
     /// file or read hook with no enforcing Bash hook stays enforcing, and a
-    /// monitor half beside an enforcing Bash hook stays monitor.
+    /// monitor half beside an enforcing Bash hook stays monitor. A line it
+    /// adds takes the strictest mode there. FAILS ON REVERT of `added` in [`HalfModes::of`].
     #[test]
     fn automatic_setup_keeps_the_mode_of_every_half() {
         let iw = Path::new("/opt/innerwarden");
@@ -3392,12 +3448,22 @@ mod tests {
         let read = crate::file_tools::READ_TOOLS_MATCHER;
         for (wired, want_bash, want_file, want_read) in [
             // Write|Edit in enforce, no Bash line: the file half stays enforce,
-            // the new halves take the monitor automatic setup asks for.
+            // and the new lines take the strictest mode there, not the monitor
+            // automatic setup asks for.
             (
                 json!({"hooks": {"PreToolUse": [entry(file, &enforce)]}}),
+                &enforce,
+                &enforce,
+                &enforce,
+            ),
+            // The same for a new line beside a Bash hook in monitor, which
+            // keeps its own mode.
+            (
+                json!({"hooks": {"PreToolUse": [
+                    entry("Bash", &monitor), entry(file, &enforce)]}}),
                 &monitor,
                 &enforce,
-                &monitor,
+                &enforce,
             ),
             // Write|Edit and Read in enforce, Bash in monitor.
             (
@@ -3469,7 +3535,7 @@ mod tests {
                                  "PostToolUse": [entry("*", &monitor)]}}),
                 &monitor,
             ),
-            // No PostToolUse line yet: it takes the Bash half's mode.
+            // No PostToolUse line yet: it takes the strictest mode there.
             (
                 json!({"hooks": {"PreToolUse": [entry("Bash", &enforce)]}}),
                 &enforce,
@@ -3510,24 +3576,20 @@ mod tests {
         for (command, mode, agent) in [
             (
                 "\"/x/innerwarden\" hook --agent claude-code",
-                HookProtection::Enforce,
+                LineMode::Enforce,
                 Some("claude-code"),
             ),
             (
                 "\"/x/innerwarden\" hook --monitor --agent claude-code",
-                HookProtection::Monitor,
+                LineMode::Monitor,
                 Some("claude-code"),
             ),
             (
                 "\"/x/innerwarden\" hook --block-review --agent claude-code",
-                HookProtection::BlockReview,
+                LineMode::BlockReview,
                 Some("claude-code"),
             ),
-            (
-                "\"/x/innerwarden\" hook --monitor",
-                HookProtection::Monitor,
-                None,
-            ),
+            ("\"/x/innerwarden\" hook --monitor", LineMode::Monitor, None),
         ] {
             let hook = json!({"command": command});
             assert_eq!(
@@ -3674,13 +3736,12 @@ mod tests {
             r#"{"hooks":{"PreToolUse":[{"matcher":"Bash","hooks":[{"type":"command","command":"\"/opt/innerwarden\" hook --monitor --agent claude-code"}]}]}}"#,
         )
         .unwrap();
-        install_hook(
+        install_hook_asked(
             home.path(),
             "claude-code",
             None,
             Path::new("/opt/innerwarden"),
-            false,
-            false,
+            ModeAsked::AtLeastEnforce,
         )
         .unwrap();
         let v: Value = serde_json::from_str(&std::fs::read_to_string(&settings).unwrap()).unwrap();
@@ -3961,7 +4022,7 @@ mod tests {
         let v: Value = serde_json::from_str(&std::fs::read_to_string(&settings).unwrap()).unwrap();
         assert_eq!(
             exact_matcher_iwguard_mode(&v, crate::file_tools::FILE_TOOLS_MATCHER),
-            Some(HookProtection::Enforce)
+            Some(LineMode::Enforce)
         );
         assert!(
             !serde_json::to_string(&v)
@@ -4346,8 +4407,11 @@ mod tests {
         assert_eq!(std::fs::read(&settings_path).unwrap(), before_second_run);
     }
 
+    /// The Bash line a wiring lacks is added in the strictest mode its lines
+    /// have: a person who set `--block-review` on one did not ask for a new
+    /// one that only watches.
     #[test]
-    fn automatic_install_repairs_wrong_matcher_only_wiring_in_monitor_mode() {
+    fn automatic_install_repairs_wrong_matcher_only_wiring_in_its_own_mode() {
         let home = tempfile::TempDir::new().unwrap();
         let settings_path = home.path().join(".claude/settings.json");
         std::fs::create_dir_all(settings_path.parent().unwrap()).unwrap();
@@ -4381,17 +4445,17 @@ mod tests {
         let AutomaticHookInstall::Installed(report) = result else {
             panic!("wrong-matcher wiring must be repaired");
         };
-        assert!(report.monitor);
-        assert!(!report.block_review);
+        assert!(!report.monitor);
+        assert!(report.block_review);
 
         let repaired: Value =
             serde_json::from_slice(&std::fs::read(&settings_path).unwrap()).unwrap();
         assert_eq!(
             effective_iwguard_hook_mode(&repaired),
-            Some(EffectiveHookMode::Monitor)
+            Some(EffectiveHookMode::Enforce)
         );
         assert!(repaired.to_string().contains("/operator/write"));
-        assert!(!repaired.to_string().contains("--block-review"));
+        assert!(!repaired.to_string().contains("--monitor"));
     }
 
     #[test]
@@ -5744,7 +5808,7 @@ mod automatic_write_tests {
 
     /// Live gate of Active Defence 0.17.4, G2: the flags of the mode the
     /// hooks already have, so a rewrite that asked for none keeps it; `None`
-    /// where no hook of ours screens Bash. FAILS ON REVERT of any arm.
+    /// where there is no hook of ours. FAILS ON REVERT of any arm.
     #[test]
     fn the_kept_flags_are_the_mode_the_hook_already_has() {
         let with = |command: &str| {
@@ -5764,6 +5828,16 @@ mod automatic_write_tests {
             kept_hook_flags(&with("innerwarden hook --block-review --agent claude-code")),
             Some((true, false))
         );
+        // A stricter line on the file tools counts: the rewrite reaches it.
+        let mut mixed = with("innerwarden hook --monitor --agent claude-code");
+        let strict = json!({"matcher": crate::file_tools::FILE_TOOLS_MATCHER, "hooks": [
+            {"type": "command", "command": "innerwarden hook --block-review --agent claude-code"}]});
+        let lines = mixed["hooks"]["PreToolUse"].as_array_mut();
+        lines.expect("the lines of the hook").push(strict.clone());
+        assert_eq!(kept_hook_flags(&mixed), Some((true, false)));
+        // With no Bash line at all too: `contain` armed the default over it.
+        let alone = json!({"hooks": {"PreToolUse": [strict]}});
+        assert_eq!(kept_hook_flags(&alone), Some((true, false)));
         assert_eq!(kept_hook_flags(&json!({})), None);
         assert_eq!(kept_hook_flags(&with("their-own-audit.sh")), None);
     }

@@ -29,7 +29,9 @@ use super::{js_option, node_called_sinks, shell_quoted, NodeCall};
 mod literals;
 mod write_places;
 
-pub(crate) use write_places::{a_place_that_runs_on_its_own, write_places_of};
+pub(crate) use write_places::{
+    a_place_that_runs_on_its_own, hooks_folders_named, under_folder, write_places_of,
+};
 
 /// Where a piece of a string is not read.
 const UNREAD: char = '\u{1}';
@@ -45,12 +47,19 @@ const FOLD_DEPTH: u8 = 12;
 /// is read again as code.
 pub(super) const CODE_DEPTH: u8 = 3;
 /// The longest code read: more is not what an agent runs inline.
-const MAX_CODE: usize = 64 * 1024;
+pub(super) const MAX_CODE: usize = 64 * 1024;
+/// The longest code read of a script file the line runs: the whole of any
+/// file the hook opens, which is a program and not a line. A file past it is
+/// said not to be read before its code is looked at.
+pub(super) const MAX_FILE_CODE: usize = 256 * 1024;
 /// The longest string a fold builds.
 const MAX_VALUE: usize = 16 * 1024;
 /// The most items a list grown one step at a time (`x += [...]`) is
 /// followed to; past it the list is not read.
 const MAX_LIST: usize = 1024;
+/// How deep the command lines a line runs inside it (`$(...)`) are read
+/// for a program whose name is not read ([`runs_a_program_not_read`]).
+const NESTED_LINE_DEPTH: u8 = 4;
 
 /// What [`read_code`] finds in a piece of inline code.
 #[derive(Debug, Default, PartialEq)]
@@ -67,6 +76,9 @@ pub(crate) struct InlineReading {
     /// (`exec(open('setup.py').read())`), or a value built at run time
     /// (`exec(input())`, `eval(x)`).
     pub(crate) code_unread: bool,
+    /// Beside [`Self::code_unread`]: some of the code is longer than what is
+    /// read, so none of that code was.
+    pub(crate) code_past_the_size: bool,
     /// Some of the code was read as Python, whose own `exec` and `eval`
     /// run code.
     pub(crate) read_python: bool,
@@ -131,6 +143,7 @@ impl InlineReading {
         self.unread |= other.unread;
         self.runs_download |= other.runs_download;
         self.code_unread |= other.code_unread;
+        self.code_past_the_size |= other.code_past_the_size;
         self.read_python |= other.read_python;
         self.read_eval_language |= other.read_eval_language;
         for run in other.code_run {
@@ -334,6 +347,14 @@ enum Act {
     /// A request that sends data to the address its first argument names:
     /// a file the code reads as that data is `curl --data-binary @file`.
     Send,
+    /// Python's `os.open(path, flags)`: `cat` for flags that only read.
+    OsOpen,
+    /// The file its first argument names copied onto its second: `cp`.
+    Copy,
+    /// The tree its first argument names copied onto its second: `cp -r`.
+    CopyTree,
+    /// A link at its second argument to its first: `ln -s`.
+    Symlink,
 }
 
 fn sink_of(lang: Lang, callee: &str) -> Option<Sink> {
@@ -378,6 +399,10 @@ fn sink_of(lang: Lang, callee: &str) -> Option<Sink> {
             "os.rmdir" | "os.removedirs" => Effect(Act::RemoveDir),
             "shutil.rmtree" => Effect(Act::RemoveTree),
             "open" | "io.open" | "codecs.open" | "builtins.open" => Effect(Act::Open),
+            "os.open" => Effect(Act::OsOpen),
+            "shutil.copy" | "shutil.copy2" | "shutil.copyfile" => Effect(Act::Copy),
+            "shutil.copytree" => Effect(Act::CopyTree),
+            "os.symlink" => Effect(Act::Symlink),
             "os.kill" | "os.killpg" => Effect(Act::KillPid),
             "requests.get"
             | "requests.head"
@@ -989,7 +1014,7 @@ struct Reader<'a> {
 
 /// Reads a piece of inline code in `lang` for the process lines it builds.
 pub(crate) fn read_code(lang: Lang, code: &str, depth: u8) -> InlineReading {
-    read_code_with_files(lang, code, depth, &[])
+    read_code_with_files(lang, code, depth, &[], MAX_CODE)
 }
 
 /// [`read_code`] of code that runs where the files `files` (each a path
@@ -998,20 +1023,76 @@ pub(crate) fn read_code(lang: Lang, code: &str, depth: u8) -> InlineReading {
 /// (`exec(open('items.py').read())`, `runpy.run_path('items.py')`) runs
 /// what was written, read here as `python3 items.py` reads it, not as code
 /// the guard has not seen. The files are not reported as written by the
-/// code.
+/// code. Code longer than `longest` is not read.
 pub(crate) fn read_code_with_files(
     lang: Lang,
     code: &str,
     depth: u8,
     files: &[(String, String)],
+    longest: usize,
 ) -> InlineReading {
-    if depth == 0 || code.len() > MAX_CODE || code.trim().is_empty() {
+    if code.trim().is_empty() {
         return InlineReading::default();
     }
+    // Code past the size read, or run as code from inside code nested past
+    // [`CODE_DEPTH`] (`exec("exec(\"exec('...')\")")`), is code the guard
+    // has not seen, held as code built at run time is: an empty reading
+    // here was merged by every caller as code read and found harmless.
+    // Every name it calls stays in the residue, so none is taken as read.
+    if depth == 0 || code.len() > longest {
+        return InlineReading {
+            code_unread: true,
+            code_past_the_size: code.len() > longest,
+            code: code.to_owned(),
+            residue: code.to_owned(),
+            ..InlineReading::default()
+        };
+    }
     let normalized = normalized_code(lang, code);
+    let (mut out, mut read) = run_reader(lang, &normalized, depth, files);
+    // A Ruby `?` before a quote that may be a character (`?"`) or the
+    // ternary operator (`c ?"a" : "b"`) is read both ways, and both
+    // readings count: read only as a character, the quote after it opened
+    // no string, the reader paired the quotes after it wrongly, and a call
+    // between them was swallowed as text.
+    // A Perl quote read as the old package separator (`$main'x`) is read
+    // as a string too: a program can turn the separator off
+    // (`use v5.42`), and then the quote opens one.
+    let other_reading = match lang {
+        Lang::Ruby => ruby_ambiguous_questions_as_blanks(&normalized),
+        Lang::Perl => perl_package_sigils_as_blanks(&normalized),
+        _ => None,
+    };
+    if let Some(as_strings) = other_reading {
+        let (other, other_read) = run_reader(lang, &as_strings, depth, files);
+        // A name is taken as read only where both readings read it.
+        for (mine, theirs) in read.iter_mut().zip(other_read) {
+            *mine &= theirs;
+        }
+        out.merge(other);
+    }
+    let residue = normalized
+        .char_indices()
+        .map(|(at, character)| if read[at] { ' ' } else { character })
+        .collect();
+    out.code = code.to_owned();
+    out.residue = residue;
+    out.read_python |= lang == Lang::Python;
+    out.read_eval_language |= lang != Lang::Lua;
+    out
+}
+
+/// One run of the reader over `normalized` code: what it found, and, for
+/// each byte of the code, whether it is part of a name whose call was read.
+fn run_reader(
+    lang: Lang,
+    normalized: &str,
+    depth: u8,
+    files: &[(String, String)],
+) -> (InlineReading, Vec<bool>) {
     let mut reader = Reader {
         lang,
-        code: &normalized,
+        code: normalized,
         vars: HashMap::new(),
         aliases: HashMap::new(),
         fetches: Vec::new(),
@@ -1049,16 +1130,7 @@ pub(crate) fn read_code_with_files(
             *byte = true;
         }
     }
-    let residue = normalized
-        .char_indices()
-        .map(|(at, character)| if read[at] { ' ' } else { character })
-        .collect();
-    let mut out = reader.out;
-    out.code = code.to_owned();
-    out.residue = residue;
-    out.read_python |= lang == Lang::Python;
-    out.read_eval_language |= lang != Lang::Lua;
-    out
+    (reader.out, read)
 }
 
 /// Where the string literals and comments of `code` in `lang` stand, in
@@ -1087,6 +1159,15 @@ fn data_literal_ranges(lang: Lang, code: &str, places: Places) -> Option<Vec<(us
         if byte == b'\n' && !pending.is_empty() {
             at = ruby_heredoc_bodies(code, at + 1, &mut pending, &mut ranges)?;
             continue;
+        }
+        // A Ruby quote, `#`, `%` or `<<` that may be a character or a
+        // global (`?'`, `?#`, `$'`) opens nothing: read as a string, it hid
+        // the code up to the next quote (`c=?'; spawn(...) #'`).
+        if lang == Lang::Ruby
+            && (matches!(byte, b'\'' | b'"' | b'#' | b'%') || rest.starts_with("<<"))
+            && ruby_opener_may_be_a_character(code, at)
+        {
+            return None;
         }
         let comment = match lang {
             Lang::Python | Lang::Ruby => byte == b'#',
@@ -1123,7 +1204,7 @@ fn data_literal_ranges(lang: Lang, code: &str, places: Places) -> Option<Vec<(us
                     at += 1;
                     continue;
                 }
-                RubyLiteral::Code => return None,
+                RubyLiteral::Code(_) => return None,
                 RubyLiteral::Data(range, next) => {
                     ranges.push(range);
                     at = next;
@@ -1224,13 +1305,214 @@ pub(crate) fn literals_blanked(lang: Lang, code: &str) -> Option<String> {
     String::from_utf8(bytes).ok()
 }
 
+/// Whether the byte at `at` of Ruby code, a quote, a backtick, `#`, `%` or
+/// the first `<` of `<<`, may be written as a character or a global rather
+/// than open a string, a comment or a here-document: after `$` (the globals
+/// `$'`, `$"`, `` $` ``, `$<`), after a backslash (`?\'`), or after a `?`
+/// that may start a character literal (`?'`, `?#`). A `?` right after a name
+/// or a closing bracket ends a method name (`include?'x'`) or asks a
+/// question (`f()?'a':'b'`), and the quote after it opens a string; after
+/// a blank it may be either, and is taken as a character.
+fn ruby_opener_may_be_a_character(code: &str, at: usize) -> bool {
+    let bytes = code.as_bytes();
+    match at.checked_sub(1).map(|before| bytes[before]) {
+        Some(b'$' | b'\\') => true,
+        Some(b'?') => !at.checked_sub(2).is_some_and(|before| {
+            is_name_byte(bytes[before]) || matches!(bytes[before], b')' | b']' | b'}')
+        }),
+        _ => false,
+    }
+}
+
+/// Whether the `?` at `at` of Ruby code, before a quote, a backtick, `#`,
+/// `%` or `<<`, may be either a character literal or the ternary operator,
+/// so that the byte after it may either open a string or not
+/// ([`ruby_opener_may_be_a_character`] takes it as a character). Only
+/// where Ruby expects an operand, at the start of the code or after an
+/// opening bracket, `,`, `=`, `;`, a line end or an operator (blanks
+/// between), is it a character alone; right after a name or a closing
+/// bracket it ends a method name or asks a question. After a blank that
+/// follows a name (`c ?"a" : "b"`), a closing quote (`"a"?"x" : "y"`), a
+/// regular expression (`/a/?"x" : "y"`) or anything else, it may be
+/// either.
+fn ruby_question_is_ambiguous(code: &str, at: usize) -> bool {
+    let bytes = code.as_bytes();
+    if bytes.get(at) != Some(&b'?') {
+        return false;
+    }
+    let after = &code[at + 1..];
+    if !(after.starts_with(['\'', '"', '\u{60}', '#', '%']) || after.starts_with("<<")) {
+        return false;
+    }
+    let Some(&glued) = at.checked_sub(1).and_then(|before| bytes.get(before)) else {
+        return false;
+    };
+    if is_name_byte(glued) || matches!(glued, b')' | b']' | b'}') {
+        return false;
+    }
+    let mut before = at;
+    while before > 0 && matches!(bytes[before - 1], b' ' | b'\t') {
+        before -= 1;
+    }
+    let Some(&operand) = before.checked_sub(1).and_then(|at| bytes.get(at)) else {
+        return false;
+    };
+    !b"([{,=;\n+-*&|<>:".contains(&operand)
+}
+
+/// `code` with every ambiguous `?` ([`ruby_question_is_ambiguous`]) made a
+/// blank, so the byte after it opens what it opens after a blank: the
+/// reading of each such `?` as the ternary operator. `None` when the code
+/// has none. Each `?` is one byte, so every place in the code stays where
+/// it was.
+fn ruby_ambiguous_questions_as_blanks(code: &str) -> Option<String> {
+    let mut bytes = code.as_bytes().to_vec();
+    let mut changed = false;
+    for (at, byte) in bytes.iter_mut().enumerate() {
+        if ruby_question_is_ambiguous(code, at) {
+            *byte = b' ';
+            changed = true;
+        }
+    }
+    if !changed {
+        return None;
+    }
+    String::from_utf8(bytes).ok()
+}
+
+/// Whether the quote, backtick or `#` at `at` of Perl code ends the name of
+/// a punctuation variable rather than open a string or a comment: `$"`,
+/// `$'`, `` $` `` and `$#` (`$#array`). Perl takes the byte after a lone
+/// `$` as the name, with blanks allowed between for a quote (`$ "`, and
+/// `${"}` in braces) and none for `#` (`$ #` starts a comment). After `$$`,
+/// the process id, the quote or `#` opens again (`$$"x"` is `$$` and a
+/// string). Read as a string, `$"` hid the code up to the next quote
+/// (`$x=$"; system(...) #"`).
+fn perl_opener_is_a_variable(code: &str, at: usize) -> bool {
+    if perl_quote_is_a_package_separator(code, at) {
+        return true;
+    }
+    let bytes = code.as_bytes();
+    let blanks_before = |mut from: usize| {
+        while from > 0 && bytes[from - 1].is_ascii_whitespace() {
+            from -= 1;
+        }
+        from
+    };
+    let hash = bytes.get(at) == Some(&b'#');
+    let mut before = if hash { at } else { blanks_before(at) };
+    if !hash && before > 0 && bytes[before - 1] == b'{' {
+        let closed = code
+            .get(at + 1..)
+            .is_some_and(|after| after.trim_start().starts_with('}'));
+        if !closed {
+            return false;
+        }
+        before = blanks_before(before - 1);
+    }
+    if before == 0 || bytes[before - 1] != b'$' {
+        return false;
+    }
+    let sigil = blanks_before(before - 1);
+    !(sigil > 0 && bytes[sigil - 1] == b'$')
+}
+
+/// Whether the `'` at `at` of Perl code is the old package separator inside
+/// a variable's name (`$main'x` is `$main::x`): glued between a name and a
+/// letter or `_`, in a name that starts at a sigil (`$`, `@`, `%`, `&`,
+/// `*`). Read as a string, it hid the code up to the next quote
+/// (`print $main'x; system(...); #'`). The quote-like words (`q'..'`,
+/// `qw'..'`, `s'..'..'`) keep their quote as a delimiter.
+fn perl_quote_is_a_package_separator(code: &str, at: usize) -> bool {
+    perl_package_sigil(code, at).is_some()
+}
+
+/// Where the sigil of the name whose package separator is the `'` at `at`
+/// stands ([`perl_quote_is_a_package_separator`]).
+fn perl_package_sigil(code: &str, at: usize) -> Option<usize> {
+    let bytes = code.as_bytes();
+    if bytes.get(at) != Some(&b'\'')
+        || !bytes
+            .get(at + 1)
+            .is_some_and(|b| b.is_ascii_alphabetic() || *b == b'_')
+    {
+        return None;
+    }
+    let word = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+    let mut start = at;
+    while start > 0 && word(bytes[start - 1]) {
+        start -= 1;
+    }
+    if start == at
+        || matches!(
+            &code[start..at],
+            "q" | "qq" | "qw" | "qx" | "qr" | "m" | "s" | "tr" | "y"
+        )
+    {
+        return None;
+    }
+    // Back over the earlier parts of the name, each after `::` or `'`.
+    loop {
+        if start >= 2 && &code[start - 2..start] == "::" {
+            start -= 2;
+        } else if start >= 1 && bytes[start - 1] == b'\'' {
+            start -= 1;
+        } else {
+            break;
+        }
+        let end = start;
+        while start > 0 && word(bytes[start - 1]) {
+            start -= 1;
+        }
+        if start == end {
+            return None;
+        }
+    }
+    (start > 0 && matches!(bytes[start - 1], b'$' | b'@' | b'%' | b'&' | b'*')).then(|| start - 1)
+}
+
+/// `code` with the sigil of every name that holds a package separator
+/// ([`perl_package_sigil`]) made a blank, so each such quote opens a
+/// string, as it does where the separator is turned off. `None` when the
+/// code has none. Each sigil is one byte, so every place stays where it
+/// was.
+fn perl_package_sigils_as_blanks(code: &str) -> Option<String> {
+    let sigils: Vec<usize> = code
+        .bytes()
+        .enumerate()
+        .filter(|(_, byte)| *byte == b'\'')
+        .filter_map(|(at, _)| perl_package_sigil(code, at))
+        .collect();
+    if sigils.is_empty() {
+        return None;
+    }
+    let mut bytes = code.as_bytes().to_vec();
+    for sigil in sigils {
+        bytes[sigil] = b' ';
+    }
+    String::from_utf8(bytes).ok()
+}
+
+/// Whether the quote, backtick or `#` at `at` of code in `lang` names a
+/// character or a variable rather than open a string or a comment: Ruby's
+/// `?'` and `$'` ([`ruby_opener_may_be_a_character`]), Perl's `$"`, `$'`,
+/// `` $` `` and `$#` ([`perl_opener_is_a_variable`]).
+fn opener_is_a_name(lang: Lang, code: &str, at: usize) -> bool {
+    match lang {
+        Lang::Ruby => ruby_opener_may_be_a_character(code, at),
+        Lang::Perl => perl_opener_is_a_variable(code, at),
+        _ => false,
+    }
+}
+
 /// What a Ruby `%` starts.
 enum RubyLiteral {
     /// The remainder operator.
     Operator,
     /// A literal that runs code: `%x`, a regular expression `%r`, an
-    /// interpolation with an expression in it.
-    Code,
+    /// interpolation with an expression in it; with the index past it where
+    /// it closes.
+    Code(Option<usize>),
     /// A string, word list or symbol: its text, and the index past it.
     Data((usize, usize), usize),
 }
@@ -1258,11 +1540,6 @@ fn ruby_percent_literal(code: &str, at: usize) -> RubyLiteral {
     } else {
         return RubyLiteral::Operator;
     };
-    // A command, a regular expression, or symbols: a symbol names a
-    // method (`instance_method(%s(system))`), so it is not data.
-    if matches!(kind, b'x' | b'r' | b's' | b'i' | b'I') {
-        return RubyLiteral::Code;
-    }
     let delimiter = bytes[open];
     let close = match delimiter {
         b'(' => b')',
@@ -1275,7 +1552,7 @@ fn ruby_percent_literal(code: &str, at: usize) -> RubyLiteral {
     let mut end = open + 1;
     loop {
         let Some(&b) = bytes.get(end) else {
-            return RubyLiteral::Code;
+            return RubyLiteral::Code(None);
         };
         if b == b'\\' {
             end += 2;
@@ -1294,10 +1571,56 @@ fn ruby_percent_literal(code: &str, at: usize) -> RubyLiteral {
         end += 1;
     }
     let inner = (open + 1, end);
-    if matches!(kind, b'Q' | b'W' | b'I') && code[inner.0..inner.1].contains("#{") {
-        return RubyLiteral::Code;
+    // A command, a regular expression, or symbols: a symbol names a
+    // method (`instance_method(%s(system))`), so it is not data.
+    if matches!(kind, b'x' | b'r' | b's' | b'i' | b'I')
+        || (matches!(kind, b'Q' | b'W' | b'I') && code[inner.0..inner.1].contains("#{"))
+    {
+        return RubyLiteral::Code(Some(end + 1));
     }
     RubyLiteral::Data(inner, end + 1)
+}
+
+/// Where a Ruby `%` literal (`%q(it's)`, `%w[]`, `%x()`) or a Perl
+/// quote-like form (`q(it's)`, `qw//`, `s///`, `qx()`) that starts at `at`
+/// ends, when one does: the splitter of statements skips it as it skips a
+/// string, so the quotes in its text open nothing. Read as code, the `'`
+/// of `q($'x')` or `%q(it's)` opened a string that joined the statements
+/// after it.
+fn quote_like_end(lang: Lang, code: &str, at: usize) -> Option<usize> {
+    match lang {
+        Lang::Ruby if code.as_bytes().get(at) == Some(&b'%') => {
+            match ruby_percent_literal(code, at) {
+                RubyLiteral::Data(_, next) | RubyLiteral::Code(Some(next)) => Some(next),
+                RubyLiteral::Operator | RubyLiteral::Code(None) => None,
+            }
+        }
+        Lang::Perl if code.as_bytes().get(at).is_some_and(u8::is_ascii_lowercase) => {
+            match literals::perl_quote_like(code, at) {
+                literals::Quoted::Data(_, next)
+                | literals::Quoted::Code(Some(next))
+                | literals::Quoted::Command(Some(next)) => Some(next),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Where a Perl quote-like form that starts at `at` ends, when the reader
+/// skips it as it skips a string: its text is data (`q(it's)`, `qw//`,
+/// `m//`, `tr///`), or a command line [`Reader::scan_command_quotes`]
+/// reads (`qx()`). Read as code, the `'` of `q(it's)` opened a string that
+/// hid the code after it (`print q(it's), system(...)`). A form whose text
+/// runs as Perl (`s///e`, a pattern block) is read on as code.
+fn perl_skipped_quote_end(code: &str, at: usize) -> Option<usize> {
+    if !code.as_bytes().get(at).is_some_and(u8::is_ascii_lowercase) {
+        return None;
+    }
+    match literals::perl_quote_like(code, at) {
+        literals::Quoted::Data(_, next) | literals::Quoted::Command(Some(next)) => Some(next),
+        _ => None,
+    }
 }
 
 /// A Ruby here-document opened on a line: its terminator, whether the
@@ -1653,33 +1976,60 @@ pub(crate) fn data_literals_blanked(
         last = end;
     }
     blanked.push_str(&code[last..]);
-    // The names the code calls, outside every string: a word a string
-    // holds (`'/home/u/x'`) is no call.
-    let mut outside = String::with_capacity(code.len());
-    let mut last = 0;
-    for &(start, end) in &ranges {
-        outside.push_str(reading.residue.get(last..start)?);
-        outside.push(' ');
-        last = end;
-    }
-    outside.push_str(reading.residue.get(last..)?);
+    let mut residue = std::borrow::Cow::Borrowed(reading.residue.as_str());
     if lang == Lang::Js {
-        // `require('fs')` and its kind load a module that starts nothing.
+        // `require('fs')` and its kind load a module that starts nothing:
+        // each such call the code makes is taken out, in its own place. One
+        // written in a comment or a string is no call, and takes out no
+        // other (`x='require("fs")'; require("cross-spawn")...`). Any other
+        // `require` or `import` the code makes may load what runs a process
+        // the reader does not follow (`require("cross-spawn").sync(...)`),
+        // even where the reader read the load itself, which takes its name
+        // out of the residue.
         static PLAIN: std::sync::OnceLock<(regex::Regex, regex::Regex)> =
             std::sync::OnceLock::new();
-        let (plain, any) = PLAIN.get_or_init(|| {
+        let (plain, loader) = PLAIN.get_or_init(|| {
             (
                 regex::Regex::new(
                     r#"\brequire\(\s*(?:'(?:node:)?(?:fs|fs/promises|path|os|util)'|"(?:node:)?(?:fs|fs/promises|path|os|util)")\s*\)"#,
                 )
                 .expect("valid regex"),
-                regex::Regex::new(r"\brequire\b").expect("valid regex"),
+                regex::Regex::new(r"\b(?:require|import)\b").expect("valid regex"),
             )
         });
-        if any.find_iter(&outside).count() <= plain.find_iter(code).count() {
-            outside = any.replace_all(&outside, " ").into_owned();
+        let in_code = |start: usize| !ranges.iter().any(|&(from, to)| from <= start && start < to);
+        let calls: Vec<(usize, usize)> = plain
+            .find_iter(code)
+            .map(|call| (call.start(), call.end()))
+            .filter(|&(start, _)| in_code(start))
+            .collect();
+        if loader.find_iter(code).any(|word| {
+            in_code(word.start()) && !calls.iter().any(|&(start, _)| start == word.start())
+        }) {
+            return None;
+        }
+        if !calls.is_empty() {
+            let mut taken = String::with_capacity(code.len());
+            let mut last = 0;
+            for (start, end) in calls {
+                taken.push_str(reading.residue.get(last..start)?);
+                taken.push_str(&" ".repeat(end - start));
+                last = end;
+            }
+            taken.push_str(reading.residue.get(last..)?);
+            residue = std::borrow::Cow::Owned(taken);
         }
     }
+    // The names the code calls, outside every string: a word a string
+    // holds (`'/home/u/x'`) is no call.
+    let mut outside = String::with_capacity(code.len());
+    let mut last = 0;
+    for &(start, end) in &ranges {
+        outside.push_str(residue.get(last..start)?);
+        outside.push(' ');
+        last = end;
+    }
+    outside.push_str(residue.get(last..)?);
     if may_run_beyond_reading(lang, &outside, places) {
         return None;
     }
@@ -2423,14 +2773,35 @@ fn split_top<'t>(text: &'t str, separator: &str) -> Vec<&'t str> {
 }
 
 fn split_top_by(text: &str, at_separator: impl Fn(&str) -> Option<usize>) -> Vec<&str> {
+    split_top_by_in(None, text, at_separator)
+}
+
+/// [`split_top_by`] of code in `lang`, when it is known: a quote that names
+/// a character or a variable there ([`opener_is_a_name`]: Ruby's `?'`,
+/// Perl's `$'`) opens no string, and a Ruby `%` literal or a Perl
+/// quote-like form is skipped whole ([`quote_like_end`]). Taken as a
+/// string, `$'` ran on to the next quote and joined the statements between
+/// (`$x=$'; $d='r'; ...`), whose names then held nothing the reader could
+/// read.
+fn split_top_by_in(
+    lang: Option<Lang>,
+    text: &str,
+    at_separator: impl Fn(&str) -> Option<usize>,
+) -> Vec<&str> {
     let bytes = text.as_bytes();
     let mut parts = Vec::new();
     let mut depth = 0usize;
     let mut start = 0;
     let mut at = 0;
     while at < bytes.len() {
+        if let Some(next) = lang.and_then(|lang| quote_like_end(lang, text, at)) {
+            at = next;
+            continue;
+        }
         match bytes[at] {
-            quote @ (b'\'' | b'"' | b'\x60') => {
+            quote @ (b'\'' | b'"' | b'\x60')
+                if !lang.is_some_and(|lang| opener_is_a_name(lang, text, at)) =>
+            {
                 at += 1;
                 while at < bytes.len() && bytes[at] != quote {
                     if bytes[at] == b'\\' {
@@ -2464,7 +2835,7 @@ fn split_top_by(text: &str, at_separator: impl Fn(&str) -> Option<usize>) -> Vec
 /// operator, or a function's name with its arguments on the next line,
 /// `open my $p,\n "-|",\n "..."`, `readpipe\n"..."`) goes on.
 fn statements_of(lang: Lang, code: &str) -> Vec<(usize, usize)> {
-    let pieces = statements(code);
+    let pieces = statements(lang, code);
     if lang != Lang::Perl {
         return pieces;
     }
@@ -2513,15 +2884,18 @@ fn statements_of(lang: Lang, code: &str) -> Vec<(usize, usize)> {
     merged
 }
 
-/// The statements of the code, as byte ranges: top-level `;` and line ends.
-fn statements(code: &str) -> Vec<(usize, usize)> {
-    split_top_by(code, |rest| rest.starts_with([';', '\n']).then_some(1))
-        .into_iter()
-        .map(|part| {
-            let begin = part.as_ptr() as usize - code.as_ptr() as usize;
-            (begin, begin + part.len())
-        })
-        .collect()
+/// The statements of the code in `lang`, as byte ranges: top-level `;` and
+/// line ends.
+fn statements(lang: Lang, code: &str) -> Vec<(usize, usize)> {
+    split_top_by_in(Some(lang), code, |rest| {
+        rest.starts_with([';', '\n']).then_some(1)
+    })
+    .into_iter()
+    .map(|part| {
+        let begin = part.as_ptr() as usize - code.as_ptr() as usize;
+        (begin, begin + part.len())
+    })
+    .collect()
 }
 
 /// The text of a call's arguments: `text` (what follows its `(`) up to the
@@ -2844,7 +3218,7 @@ impl Reader<'_> {
     /// the next).
     fn statement_group_around(&self, at: usize) -> (usize, usize) {
         let code = self.code;
-        let all = statements(code);
+        let all = statements(self.lang, code);
         let probe = at.saturating_sub(1);
         let Some(index) = all
             .iter()
@@ -2876,7 +3250,7 @@ impl Reader<'_> {
     /// and a function whose `return` hands one back.
     fn download_names(&self) -> HashSet<String> {
         let code = self.code;
-        let all = statements(code);
+        let all = statements(self.lang, code);
         let mut names: HashSet<String> = HashSet::new();
         let fetches_in = |start: usize, end: usize| {
             self.fetches
@@ -2930,7 +3304,7 @@ impl Reader<'_> {
     /// Python's imports: `import a as b`, `from a import b as c`, `from a
     /// import *`.
     fn read_imports(&mut self) {
-        for (start, end) in statements(self.code) {
+        for (start, end) in statements(self.lang, self.code) {
             let statement = self.code[start..end].trim();
             if let Some(rest) = statement.strip_prefix("import ") {
                 for item in rest.split(',') {
@@ -3143,6 +3517,18 @@ impl Reader<'_> {
     fn skip_literal(&self, at: usize, end: usize) -> Option<usize> {
         let rest = &self.code[at..end];
         let first = *rest.as_bytes().first()?;
+        // Ruby's `?'`, `?#`, `$'`, Perl's `$"`, `$'`, `$#`: a character or
+        // a variable, read on as code ([`opener_is_a_name`]).
+        if matches!(first, b'\'' | b'"' | b'\x60' | b'#')
+            && opener_is_a_name(self.lang, self.code, at)
+        {
+            return None;
+        }
+        if self.lang == Lang::Perl {
+            if let Some(next) = perl_skipped_quote_end(self.code, at) {
+                return Some(next.min(end));
+            }
+        }
         let comment = match self.lang {
             Lang::Python | Lang::Ruby | Lang::Perl => first == b'#' && !rest.starts_with("#{"),
             Lang::Php => first == b'#' || rest.starts_with("//"),
@@ -3205,9 +3591,41 @@ impl Reader<'_> {
                 self.out.unread = true;
                 continue;
             }
+            if self.lang == Lang::Js && callee == "require" {
+                self.read_module_called(arguments_at, end);
+            }
+            // `Path('/x').open()`: the method of an object that is a path
+            // written out, not the builtin `open` of a path its arguments
+            // name. Any other object's `open` is read as before.
+            if self.lang == Lang::Python
+                && chain == "open"
+                && code[..at].ends_with(").")
+                && self.receiver_start(at - 1).is_some_and(|start| {
+                    self.fold(&code[start..at - 1], FOLD_DEPTH)
+                        .literal()
+                        .is_some_and(|path| !path.trim().is_empty())
+                })
+            {
+                self.read_path_method(&chain, at, arguments_at, end);
+                continue;
+            }
             let Some(sink) = sink_of(self.lang, &callee) else {
                 if self.lang == Lang::Python {
                     self.read_path_method(&chain, at, arguments_at, end);
+                } else if self.lang == Lang::Js
+                    && code.as_bytes()[arguments_at - 1] == b'('
+                    && !self
+                        .node_calls
+                        .iter()
+                        .any(|&(_, read)| read == arguments_at)
+                    && !callee.starts_with("console.")
+                    && loads_a_module(code)
+                {
+                    let arguments = call_arguments(&code[arguments_at..end]);
+                    let done = arguments_at + arguments.len();
+                    self.with_parameters(arguments, |reader| {
+                        reader.read_runner_handed(done, arguments);
+                    });
                 }
                 continue;
             };
@@ -4091,6 +4509,64 @@ impl Reader<'_> {
         }
     }
 
+    /// A Node call the reader does not follow, handed a shell or an
+    /// interpreter and a list of its words that gives it code to run
+    /// (`"sh", ["-c", line]`): how a module that starts processes
+    /// (`cross-spawn`, `execa`) takes a program and its words. The program
+    /// is read with those words, as `spawn` is: a call of a module the
+    /// reader does not know was allowed unread whatever line it ran.
+    fn read_runner_handed(&mut self, done: usize, arguments: &str) {
+        let positional = split_top(arguments, ",");
+        let [program, words, ..] = positional.as_slice() else {
+            return;
+        };
+        let Value::Str(program) = self.fold(program, FOLD_DEPTH) else {
+            return;
+        };
+        let name = crate::threats::token_basename(program.trim()).to_ascii_lowercase();
+        let shell = SCRIPT_SHELLS.contains(&name.as_str());
+        if program.contains(UNREAD) || !(shell || interpreter_lang(&name).is_some()) {
+            return;
+        }
+        let Value::List(words) = self.fold(words, FOLD_DEPTH) else {
+            return;
+        };
+        let flags: &[char] = if shell { &['c'] } else { &['c', 'e', 'E', 'r'] };
+        let gives_code = words.iter().any(|word| match word {
+            Value::Str(word) => {
+                (word.starts_with('-') && !word.starts_with("--") && word[1..].contains(flags))
+                    || word == "--eval"
+            }
+            _ => false,
+        });
+        if gives_code {
+            let mut all = vec![Value::Str(program)];
+            all.extend(words);
+            self.read_words(done, all);
+        }
+    }
+
+    /// A Node module called as it is loaded (`require("cross-spawn")("sh",
+    /// ["-c", line])`), its `require` arguments starting at `arguments_at`:
+    /// what it is handed is read as [`Self::read_runner_handed`] reads it.
+    fn read_module_called(&mut self, arguments_at: usize, end: usize) {
+        let code = self.code;
+        let loaded = call_arguments(&code[arguments_at..end]);
+        let Some(after) = code[arguments_at + loaded.len()..end].strip_prefix(')') else {
+            return;
+        };
+        let after = after.trim_start();
+        if !after.starts_with('(') {
+            return;
+        }
+        let called_at = end - after.len() + 1;
+        let arguments = call_arguments(&code[called_at..end]);
+        let done = called_at + arguments.len();
+        self.with_parameters(arguments, |reader| {
+            reader.read_runner_handed(done, arguments);
+        });
+    }
+
     /// `eval` handed on as a function (`.then(eval)`) after a download.
     fn scan_eval_handed_on(&mut self, start: usize, end: usize) {
         let code = self.code;
@@ -4115,7 +4591,10 @@ impl Reader<'_> {
         while at < end {
             let rest = &code[at..end];
             let boundary = at == 0 || !is_name_byte(bytes[at - 1]);
-            let opener = if rest.starts_with('\u{60}') {
+            // Ruby's `` ?` `` and `` $` ``, Perl's `` $` ``: a character or a
+            // variable. Taken as a command quote, it was closed by the
+            // opening backtick of the real one, which went unread.
+            let opener = if rest.starts_with('\u{60}') && !opener_is_a_name(self.lang, code, at) {
                 Some(0)
             } else if boundary
                 && ((self.lang == Lang::Ruby && rest.starts_with("%x"))
@@ -4132,7 +4611,9 @@ impl Reader<'_> {
                     at = done;
                     continue;
                 }
-            } else if matches!(bytes[at], b'\'' | b'"' | b'#') {
+            } else if matches!(bytes[at], b'\'' | b'"' | b'#')
+                || (self.lang == Lang::Perl && bytes[at].is_ascii_lowercase())
+            {
                 if let Some(skip) = self.skip_literal(at, end) {
                     at = skip.max(at + 1);
                     continue;
@@ -4462,6 +4943,37 @@ impl Reader<'_> {
                     place_word(&path)
                 )
             }
+            Act::OsOpen => {
+                let Some(path) = place(0) else { return };
+                // Only flags written out that each only read: a flag that
+                // writes, creates or truncates, or one built at run time, is
+                // no read this reading names.
+                let Some(flags) = positional.get(1) else {
+                    return;
+                };
+                if !os_open_flags_only_read(flags) {
+                    return;
+                }
+                format!("cat {}", place_word(&path))
+            }
+            Act::Copy | Act::CopyTree | Act::Symlink => {
+                let (Some(from), Some(to)) = (place(0), place(1)) else {
+                    return;
+                };
+                let verb = match act {
+                    Act::Copy => "cp",
+                    Act::CopyTree => "cp -r",
+                    _ => "ln -s",
+                };
+                // `copytree` copies a folder: a `.env` a virtualenv's packages
+                // are kept under is that folder, no secrets file.
+                let named = |path: String| match act {
+                    Act::CopyTree => packages_folder_named(path),
+                    _ => path,
+                };
+                let (from, to) = (named(from), named(to));
+                format!("{verb} {} {}", place_word(&from), place_word(&to))
+            }
             Act::KillPid | Act::KillSignalPid => {
                 let index = usize::from(act == Act::KillSignalPid);
                 let Some(pid) =
@@ -4645,12 +5157,50 @@ impl Reader<'_> {
     /// act of [`Self::read_act`] when the object folds to a path written
     /// out.
     fn read_path_method(&mut self, chain: &str, at: usize, arguments_at: usize, end: usize) {
-        let act = match chain.rsplit('.').next().unwrap_or(chain) {
+        let method = chain.rsplit('.').next().unwrap_or(chain);
+        let act = match method {
             "unlink" => Act::Remove,
             "rmdir" => Act::RemoveDir,
             "write_text" | "write_bytes" => Act::Write,
+            // A read, as `open(path)` with no mode is: `cat`.
+            "read_text" | "read_bytes" | "open" => Act::Open,
             _ => return,
         };
+        let code = self.code;
+        let (given, keywords) =
+            split_arguments(self.lang, call_arguments(&code[arguments_at..end]));
+        // `Path.write_text(path, text)`: the method called on the class,
+        // the path its first argument.
+        if let Some((class, _)) = chain.rsplit_once('.') {
+            if matches!(
+                class,
+                "Path" | "pathlib.Path" | "PosixPath" | "pathlib.PosixPath"
+            ) {
+                let Some(first) = given.first() else { return };
+                let Some(path) = self.fold(first, FOLD_DEPTH).literal().map(str::to_owned) else {
+                    return;
+                };
+                if path.trim().is_empty() {
+                    return;
+                }
+                let place = format!("{path:?}");
+                let rest = if act == Act::Open && method != "open" {
+                    &[][..]
+                } else {
+                    &given[1..]
+                };
+                let positional: Vec<&str> = std::iter::once(place.as_str())
+                    .chain(rest.iter().copied())
+                    .collect();
+                let keywords = if act == Act::Open && method != "open" {
+                    Vec::new()
+                } else {
+                    keywords
+                };
+                self.read_act(act, None, &positional, &keywords);
+                return;
+            }
+        }
         let receiver = match chain.rsplit_once('.') {
             Some((receiver, _)) => receiver.to_owned(),
             None => {
@@ -4674,10 +5224,14 @@ impl Reader<'_> {
         if path.trim().is_empty() {
             return;
         }
-        let code = self.code;
-        let (given, keywords) =
-            split_arguments(self.lang, call_arguments(&code[arguments_at..end]));
         let place = format!("{path:?}");
+        // `read_text(encoding)` and `read_bytes()` read whatever they are
+        // given; `open(mode)` names its mode as `open(path, mode)` does.
+        let (given, keywords) = if act == Act::Open && method != "open" {
+            (Vec::new(), Vec::new())
+        } else {
+            (given, keywords)
+        };
         let positional: Vec<&str> = std::iter::once(place.as_str()).chain(given).collect();
         // A method opens nothing: there is no call to `open` to follow.
         self.read_act(act, None, &positional, &keywords);
@@ -4813,6 +5367,9 @@ impl Reader<'_> {
             self.out.runs_download = true;
         }
         let line = text.replace(UNREAD, UNREAD_WORD);
+        if text.contains(UNREAD) && runs_a_program_not_read(&line, NESTED_LINE_DEPTH) {
+            self.out.unread = true;
+        }
         if line.trim() != UNREAD_WORD {
             let words: Vec<String> = line.split_whitespace().map(str::to_owned).collect();
             self.note_fed(&words);
@@ -4882,6 +5439,9 @@ impl Reader<'_> {
         }
         self.note_fed(&literal);
         let line = flat.iter().map(rendered_word).collect::<Vec<_>>().join(" ");
+        if flat.iter().any(Value::has_unread) && runs_a_program_not_read(&line, NESTED_LINE_DEPTH) {
+            self.out.unread = true;
+        }
         self.note_line(done, &line);
         self.out.lines.push(line);
     }
@@ -4921,7 +5481,7 @@ impl Reader<'_> {
     fn fetch_positions(&mut self) -> Vec<usize> {
         let code = self.code;
         let mut positions = Vec::new();
-        for (start, end) in statements(code) {
+        for (start, end) in statements(self.lang, code) {
             let sites: Vec<(String, usize, &str)> = self
                 .call_sites(start, end)
                 .into_iter()
@@ -5156,7 +5716,44 @@ impl Reader<'_> {
                 return capped(percent_format(&format, &values));
             }
         }
+        // Python's `pathlib` joins a path and its parts with `/`
+        // (`Path.home() / '.ssh' / 'id_rsa'`): only when every part is a
+        // string, since `/` divides numbers and Python refuses a string
+        // divided by a string. A floor division (`//`) joins nothing.
+        if self.lang == Lang::Python {
+            if let Some(path) = self.path_division(text, depth) {
+                return path;
+            }
+        }
         self.fold_term(text, depth)
+    }
+
+    /// `text` as Python's `pathlib` path division, its parts joined
+    /// ([`joined_path`]), or `None` when it is not one: a single part, a
+    /// floor division, or a part that is not a string.
+    fn path_division(&self, text: &str, depth: u8) -> Option<Value> {
+        let parts = split_top_by(text, |rest| {
+            if rest.starts_with("//") {
+                Some(2)
+            } else {
+                (rest.starts_with('/') && !rest.starts_with("/=")).then_some(1)
+            }
+        });
+        if parts.len() < 2 {
+            return None;
+        }
+        let mut values = Vec::with_capacity(parts.len());
+        for part in &parts {
+            let end = part.as_ptr() as usize - text.as_ptr() as usize + part.len();
+            if text[end..].starts_with("//") || part.trim().is_empty() {
+                return None;
+            }
+            match self.fold(part, depth - 1) {
+                Value::Str(piece) => values.push(Value::Str(piece)),
+                _ => return None,
+            }
+        }
+        Some(joined_path(&values))
     }
 
     fn fold_term(&self, text: &str, depth: u8) -> Value {
@@ -5735,7 +6332,7 @@ impl Reader<'_> {
             let mut value = if raw {
                 inner.to_owned()
             } else {
-                unescaped(inner)
+                escapes_read(Lang::Python, flags.contains('b'), inner)
             };
             if let (true, Some(depth)) = (flags.contains('f'), depth) {
                 value = self.fill(&value, "{", depth);
@@ -5747,6 +6344,9 @@ impl Reader<'_> {
                 let inner = inner.strip_prefix('\n').unwrap_or(inner);
                 return Some((capped(inner.to_owned()), after));
             }
+        }
+        if self.lang == Lang::Ruby && bytes.first() == Some(&b'%') {
+            return self.ruby_percent_string(text, depth);
         }
         let quote = *bytes.first()?;
         let template = quote == b'\x60' && self.lang == Lang::Js;
@@ -5766,11 +6366,85 @@ impl Reader<'_> {
         } else {
             match (interpolating, depth) {
                 (true, Some(depth)) => match self.lang {
-                    Lang::Js => self.fill(&unescaped(inner), "\x24{", depth),
-                    Lang::Ruby => self.fill(&unescaped(inner), "#{", depth),
-                    _ => self.sigil_fill(&unescaped(inner)),
+                    Lang::Js => self.fill(&unescaped(Lang::Js, inner), "\x24{", depth),
+                    Lang::Ruby => self.fill(&unescaped(Lang::Ruby, inner), "#{", depth),
+                    _ => self.sigil_fill(&unescaped(self.lang, inner)),
                 },
-                _ => unescaped(inner),
+                _ => unescaped(self.lang, inner),
+            }
+        };
+        Some((capped(value), after))
+    }
+
+    /// Ruby's `%q()` string, which reads no escape but a backslash before
+    /// its delimiters or another backslash, and fills nothing in; `%Q()`
+    /// and `%()`, read as a double-quoted string is. Any punctuation
+    /// delimits it, and brackets nest in it (`%q(a (b) c)`). Not read
+    /// before, `spawn(%q(rm -rf ~))` ran a line nobody read.
+    fn ruby_percent_string<'t>(
+        &self,
+        text: &'t str,
+        depth: Option<u8>,
+    ) -> Option<(Value, &'t str)> {
+        let bytes = text.as_bytes();
+        let (kind, open) = match *bytes.get(1)? {
+            kind @ (b'q' | b'Q') => (kind, 2),
+            b'(' | b'[' | b'{' | b'<' | b'|' | b'!' | b'/' | b'^' | b':' => (b'Q', 1),
+            _ => return None,
+        };
+        let delimiter = *bytes.get(open)?;
+        if !delimiter.is_ascii_punctuation() {
+            return None;
+        }
+        let close = match delimiter {
+            b'(' => b')',
+            b'[' => b']',
+            b'{' => b'}',
+            b'<' => b'>',
+            other => other,
+        };
+        let mut nested = 0usize;
+        let mut end = open + 1;
+        loop {
+            let byte = *bytes.get(end)?;
+            if byte == b'\\' {
+                end += 2;
+                continue;
+            }
+            if byte == close && nested == 0 {
+                break;
+            }
+            if close != delimiter {
+                if byte == delimiter {
+                    nested += 1;
+                } else if byte == close {
+                    nested -= 1;
+                }
+            }
+            end += 1;
+        }
+        let inner = text.get(open + 1..end)?;
+        let after = &text[end + 1..];
+        let value = if kind == b'q' {
+            let mut plain = String::with_capacity(inner.len());
+            let mut characters = inner.chars().peekable();
+            while let Some(character) = characters.next() {
+                if character == '\\' {
+                    if let Some(escaped) = characters.next_if(|next| {
+                        *next == '\\' || *next == delimiter as char || *next == close as char
+                    }) {
+                        plain.push(escaped);
+                        continue;
+                    }
+                }
+                plain.push(character);
+            }
+            plain
+        } else {
+            let read = unescaped(Lang::Ruby, inner);
+            match depth {
+                Some(depth) => self.fill(&read, "#{", depth),
+                None => read,
             }
         };
         Some((capped(value), after))
@@ -5778,7 +6452,7 @@ impl Reader<'_> {
 
     /// A double-quoted string's body with what it interpolates folded.
     fn interpolated(&self, body: &str) -> Value {
-        let text = unescaped(body);
+        let text = unescaped(self.lang, body);
         capped(match self.lang {
             Lang::Ruby => self.fill(&text, "#{", FOLD_DEPTH),
             _ => self.sigil_fill(&text),
@@ -5982,12 +6656,37 @@ fn lua_unescaped(text: &str) -> String {
             None => plain.push('\\'),
         }
     }
-    unescaped(&plain)
+    unescaped(Lang::Lua, &plain)
 }
 
-/// A string body with its backslash escapes read.
-fn unescaped(text: &str) -> String {
-    let mut out = String::new();
+/// A string body in `lang` with its backslash escapes read as `lang` reads
+/// them ([`escapes_read`]).
+fn unescaped(lang: Lang, text: &str) -> String {
+    escapes_read(lang, false, text)
+}
+
+/// The characters of a string body that [`escapes_read`] steps through.
+type Characters<'t> = std::iter::Peekable<std::str::Chars<'t>>;
+
+/// A string body with its backslash escapes read as `lang` reads them in a
+/// string that takes escapes; `bytes` is a Python bytes literal, which has
+/// no `\N`, `\u` or `\U`. Octal (`\162` is `r`), hex and Unicode escapes
+/// are decoded, Ruby's `\s` is a space, a named character (`\N{...}`) is
+/// read where its name is one of [`named_character`]. An escape of a letter
+/// or a digit `lang` gives no meaning is what `lang` makes of it: the
+/// letter or digit itself in Node, Ruby and Perl (`"r\m"` is `rm`), the
+/// backslash kept in Python and PHP. One that stands for a character this
+/// reading does not decode (Ruby's `\C-x`, Perl's case changes
+/// `\U...\E`), one written wrong (`\x` with no digit in Python), or one
+/// Lua refuses is [`UNREAD`]: read as the bare letter, `\162m -rf ~` was
+/// the line `162m -rf ~`, which the code does not run.
+fn escapes_read(lang: Lang, bytes: bool, text: &str) -> String {
+    // The languages that write a byte with an octal escape: past `\377`
+    // only its low byte is kept (`"\562"` is `r` in Ruby and PHP).
+    let octal_is_a_byte = bytes || matches!(lang, Lang::Ruby | Lang::Php);
+    // The languages that keep the backslash of an escape they do not know.
+    let keeps_unknown = matches!(lang, Lang::Python | Lang::Php);
+    let mut out = String::with_capacity(text.len());
     let mut characters = text.chars().peekable();
     while let Some(character) = characters.next() {
         if character != '\\' {
@@ -5998,45 +6697,321 @@ fn unescaped(text: &str) -> String {
             out.push('\\');
             break;
         };
-        match escaped {
-            'n' => out.push('\n'),
-            't' => out.push('\t'),
-            'r' => out.push('\r'),
-            '0' => out.push('\0'),
-            'e' => out.push('\u{1b}'),
-            'x' => {
-                let digits: String = (0..2)
-                    .filter_map(|_| characters.next_if(char::is_ascii_hexdigit))
-                    .collect();
-                match u32::from_str_radix(&digits, 16)
-                    .ok()
-                    .and_then(char::from_u32)
-                {
-                    Some(decoded) => out.push(decoded),
-                    None => out.push_str(&digits),
+        let decoded: Option<char> = match (lang, escaped) {
+            (_, '\\' | '"') => Some(escaped),
+            (Lang::Php, '$') => Some('$'),
+            (_, '\'') if lang != Lang::Php => Some('\''),
+            // A line end after a backslash: Python, Node and Ruby join the
+            // lines, Perl and Lua keep the line end, PHP keeps both.
+            (_, '\n' | '\r') if lang != Lang::Php => {
+                if escaped == '\r' {
+                    characters.next_if_eq(&'\n');
+                }
+                if matches!(lang, Lang::Perl | Lang::Lua) {
+                    out.push('\n');
+                }
+                continue;
+            }
+            (_, 'n') => Some('\n'),
+            (_, 't') => Some('\t'),
+            (_, 'r') => Some('\r'),
+            (_, 'f') => Some('\u{c}'),
+            (Lang::Python | Lang::Ruby | Lang::Perl | Lang::Lua, 'a') => Some('\u{7}'),
+            (Lang::Python | Lang::Js | Lang::Ruby | Lang::Perl | Lang::Lua, 'b') => Some('\u{8}'),
+            (Lang::Python | Lang::Js | Lang::Ruby | Lang::Php | Lang::Lua, 'v') => Some('\u{b}'),
+            (Lang::Ruby | Lang::Perl | Lang::Php, 'e') => Some('\u{1b}'),
+            (Lang::Ruby, 's') => Some(' '),
+            (Lang::Js, '0') if !characters.peek().is_some_and(char::is_ascii_digit) => Some('\0'),
+            (Lang::Python | Lang::Js | Lang::Ruby | Lang::Perl | Lang::Php, '0'..='7') => {
+                // Node's legacy octal stops at `\377`: three digits only
+                // after a first one of 0 to 3.
+                let most = if lang == Lang::Js && escaped > '3' {
+                    1
+                } else {
+                    2
+                };
+                let mut value = escaped.to_digit(8).unwrap_or(0);
+                for _ in 0..most {
+                    match characters.next_if(|c| matches!(c, '0'..='7')) {
+                        Some(digit) => value = value * 8 + digit.to_digit(8).unwrap_or(0),
+                        None => break,
+                    }
+                }
+                if octal_is_a_byte {
+                    value %= 256;
+                }
+                char::from_u32(value)
+            }
+            (_, 'x') => match lang {
+                // Perl: `\x{...}`, or up to two digits (none is NUL).
+                Lang::Perl if characters.peek() == Some(&'{') => {
+                    characters.next();
+                    braced_code_points(&mut characters, 16, false)
+                        .and_then(|points| single_point(&points))
+                }
+                Lang::Perl => {
+                    let digits = hex_digits(&mut characters, 2);
+                    char::from_u32(u32::from_str_radix(&digits, 16).unwrap_or(0))
+                }
+                _ => {
+                    let digits = hex_digits(&mut characters, 2);
+                    // Python, Node and Lua write two digits; Ruby and PHP
+                    // one or two. PHP keeps a `\x` with none.
+                    let fewest = if matches!(lang, Lang::Ruby | Lang::Php) {
+                        1
+                    } else {
+                        2
+                    };
+                    if digits.len() < fewest {
+                        if lang == Lang::Php {
+                            out.push_str("\\x");
+                            out.push_str(&digits);
+                            continue;
+                        }
+                        None
+                    } else {
+                        u32::from_str_radix(&digits, 16)
+                            .ok()
+                            .and_then(char::from_u32)
+                    }
+                }
+            },
+            (Lang::Python, 'u' | 'U' | 'N') if bytes => {
+                out.push('\\');
+                out.push(escaped);
+                continue;
+            }
+            (Lang::Python, 'u') => exact_hex(&mut characters, 4),
+            (Lang::Python, 'U') => exact_hex(&mut characters, 8),
+            (Lang::Js | Lang::Ruby | Lang::Php | Lang::Lua, 'u')
+                if characters.peek() == Some(&'{') =>
+            {
+                characters.next();
+                // Ruby writes more than one character in one pair of
+                // braces: `\u{72 6d}` is `rm`.
+                match braced_code_points(&mut characters, 16, lang == Lang::Ruby) {
+                    Some(points) if lang == Lang::Ruby && !points.is_empty() => {
+                        let mut all = String::new();
+                        for point in points {
+                            all.push(char::from_u32(point).unwrap_or(UNREAD));
+                        }
+                        out.push_str(&all);
+                        continue;
+                    }
+                    points => points.and_then(|points| single_point(&points)),
                 }
             }
-            'u' => {
-                let braced = characters.next_if_eq(&'{').is_some();
-                let most = if braced { 6 } else { 4 };
-                let digits: String = (0..most)
-                    .filter_map(|_| characters.next_if(char::is_ascii_hexdigit))
-                    .collect();
-                if braced {
-                    characters.next_if_eq(&'}');
+            (Lang::Js | Lang::Ruby, 'u') => exact_hex(&mut characters, 4),
+            (Lang::Php, 'u') => {
+                out.push_str("\\u");
+                continue;
+            }
+            (Lang::Python | Lang::Perl, 'N') if characters.peek() == Some(&'{') => {
+                characters.next();
+                let mut name = String::new();
+                let mut closed = false;
+                for next in characters.by_ref() {
+                    if next == '}' {
+                        closed = true;
+                        break;
+                    }
+                    name.push(next);
                 }
-                if let Some(decoded) = u32::from_str_radix(&digits, 16)
-                    .ok()
-                    .and_then(char::from_u32)
-                {
-                    out.push(decoded);
+                if !closed {
+                    None
+                } else if let (Lang::Perl, Some(hex)) = (lang, name.trim().strip_prefix("U+")) {
+                    u32::from_str_radix(hex, 16).ok().and_then(char::from_u32)
+                } else {
+                    named_character(&name)
                 }
             }
-            '\n' => {}
-            other => out.push(other),
-        }
+            (Lang::Perl, 'o') if characters.peek() == Some(&'{') => {
+                characters.next();
+                braced_code_points(&mut characters, 8, false)
+                    .and_then(|points| single_point(&points))
+            }
+            // A control or meta character (Ruby's `\cx`, `\C-x`, `\M-x`,
+            // Perl's `\cX`): the character it changes goes with it.
+            (Lang::Ruby | Lang::Perl, 'c') => {
+                characters.next();
+                None
+            }
+            (Lang::Ruby, 'C' | 'M') if characters.peek() == Some(&'-') => {
+                characters.next();
+                characters.next_if(|c| *c != '\\');
+                None
+            }
+            // Ruby refuses `\C` and `\M` without their `-`, Perl `\N` and
+            // `\o` without their braces; Perl's case changes (`\U`, `\L`,
+            // `\u`, `\l`, `\Q`, `\E`, `\F`) change the characters after
+            // them, which this reading does not.
+            (Lang::Ruby, 'C' | 'M')
+            | (Lang::Perl, 'N' | 'o' | 'U' | 'L' | 'u' | 'l' | 'Q' | 'E' | 'F') => None,
+            // Any other escape of a letter or a digit: kept as written by
+            // Python and PHP, the letter or digit itself in Node, Ruby and
+            // Perl (`"r\m"` is `rm`, `"\8"` is `8`), refused by Lua.
+            (_, other) if other.is_ascii_alphanumeric() => {
+                if keeps_unknown {
+                    out.push('\\');
+                    out.push(other);
+                    continue;
+                }
+                (lang != Lang::Lua).then_some(other)
+            }
+            // Punctuation and the rest: Node, Ruby and Perl read the
+            // character itself; Python and PHP keep the backslash; Lua
+            // knows no other escape.
+            (_, other) => {
+                if keeps_unknown {
+                    out.push('\\');
+                    out.push(other);
+                    continue;
+                }
+                (lang != Lang::Lua).then_some(other)
+            }
+        };
+        out.push(decoded.unwrap_or(UNREAD));
     }
     out
+}
+
+/// Up to `most` hex digits next in `characters`.
+fn hex_digits(characters: &mut Characters<'_>, most: usize) -> String {
+    (0..most)
+        .map_while(|_| characters.next_if(char::is_ascii_hexdigit))
+        .collect()
+}
+
+/// The character of exactly `count` hex digits next in `characters`;
+/// `None` where fewer stand there, as the language refuses the string.
+fn exact_hex(characters: &mut Characters<'_>, count: usize) -> Option<char> {
+    let digits = hex_digits(characters, count);
+    if digits.len() < count {
+        return None;
+    }
+    u32::from_str_radix(&digits, 16)
+        .ok()
+        .and_then(char::from_u32)
+}
+
+/// The numbers in `radix` up to the `}` that closes a `{` already taken:
+/// one, or with `many` (Ruby's `\u{72 6d}`) any number apart by blanks.
+/// `None` where the brace is not closed or holds anything else.
+fn braced_code_points(characters: &mut Characters<'_>, radix: u32, many: bool) -> Option<Vec<u32>> {
+    let mut inside = String::new();
+    loop {
+        match characters.next()? {
+            '}' => break,
+            next => inside.push(next),
+        }
+    }
+    let pieces: Vec<&str> = if many {
+        inside
+            .split([' ', '\t'])
+            .filter(|p| !p.is_empty())
+            .collect()
+    } else {
+        vec![inside.trim()]
+    };
+    pieces
+        .into_iter()
+        .map(|piece| {
+            if piece.is_empty() || piece.len() > 8 {
+                return None;
+            }
+            u32::from_str_radix(piece, radix).ok()
+        })
+        .collect()
+}
+
+/// The one character of a single code point.
+fn single_point(points: &[u32]) -> Option<char> {
+    match points {
+        [point] => char::from_u32(*point),
+        _ => None,
+    }
+}
+
+/// The character a Unicode name stands for, in any case, where it is one of
+/// the printable ASCII characters, a tab, a line end or NUL (with the
+/// short names Python and Perl take for those): `LATIN SMALL LETTER R` is
+/// `r`. Any other name is not read.
+fn named_character(name: &str) -> Option<char> {
+    const NAMED: &[(&str, char)] = &[
+        ("SPACE", ' '),
+        ("SP", ' '),
+        ("EXCLAMATION MARK", '!'),
+        ("QUOTATION MARK", '"'),
+        ("NUMBER SIGN", '#'),
+        ("DOLLAR SIGN", '$'),
+        ("PERCENT SIGN", '%'),
+        ("AMPERSAND", '&'),
+        ("APOSTROPHE", '\''),
+        ("LEFT PARENTHESIS", '('),
+        ("RIGHT PARENTHESIS", ')'),
+        ("ASTERISK", '*'),
+        ("PLUS SIGN", '+'),
+        ("COMMA", ','),
+        ("HYPHEN-MINUS", '-'),
+        ("FULL STOP", '.'),
+        ("SOLIDUS", '/'),
+        ("COLON", ':'),
+        ("SEMICOLON", ';'),
+        ("LESS-THAN SIGN", '<'),
+        ("EQUALS SIGN", '='),
+        ("GREATER-THAN SIGN", '>'),
+        ("QUESTION MARK", '?'),
+        ("COMMERCIAL AT", '@'),
+        ("LEFT SQUARE BRACKET", '['),
+        ("REVERSE SOLIDUS", '\\'),
+        ("RIGHT SQUARE BRACKET", ']'),
+        ("CIRCUMFLEX ACCENT", '^'),
+        ("LOW LINE", '_'),
+        ("GRAVE ACCENT", '`'),
+        ("LEFT CURLY BRACKET", '{'),
+        ("VERTICAL LINE", '|'),
+        ("RIGHT CURLY BRACKET", '}'),
+        ("TILDE", '~'),
+        ("CHARACTER TABULATION", '\t'),
+        ("HORIZONTAL TABULATION", '\t'),
+        ("TAB", '\t'),
+        ("HT", '\t'),
+        ("LINE FEED", '\n'),
+        ("NEW LINE", '\n'),
+        ("END OF LINE", '\n'),
+        ("LF", '\n'),
+        ("NL", '\n'),
+        ("EOL", '\n'),
+        ("CARRIAGE RETURN", '\r'),
+        ("CR", '\r'),
+        ("NULL", '\0'),
+        ("NUL", '\0'),
+    ];
+    const DIGITS: [&str; 10] = [
+        "ZERO", "ONE", "TWO", "THREE", "FOUR", "FIVE", "SIX", "SEVEN", "EIGHT", "NINE",
+    ];
+    let name = name.trim().to_ascii_uppercase();
+    if let Some(&(_, character)) = NAMED.iter().find(|(known, _)| *known == name) {
+        return Some(character);
+    }
+    if let Some(digit) = name.strip_prefix("DIGIT ") {
+        let at = DIGITS.iter().position(|known| *known == digit)?;
+        return char::from_digit(u32::try_from(at).ok()?, 10);
+    }
+    let (letter, lower) = if let Some(letter) = name.strip_prefix("LATIN SMALL LETTER ") {
+        (letter, true)
+    } else {
+        (name.strip_prefix("LATIN CAPITAL LETTER ")?, false)
+    };
+    let mut letters = letter.chars();
+    match (letters.next(), letters.next()) {
+        (Some(letter), None) if letter.is_ascii_uppercase() => Some(if lower {
+            letter.to_ascii_lowercase()
+        } else {
+            letter
+        }),
+        _ => None,
+    }
 }
 
 fn chars_of(items: &[Value]) -> Value {
@@ -6234,7 +7209,77 @@ fn joined_path(parts: &[Value]) -> Value {
 /// open(f, 'rb')}`).
 fn sent_file(data: &str) -> Option<String> {
     let data = data.trim();
-    opened_file(data).or_else(|| data.find("open(").and_then(|at| opened_file(&data[at..])))
+    opened_file(data)
+        .or_else(|| data.find("open(").and_then(|at| opened_file(&data[at..])))
+        .or_else(|| path_read_file(data))
+}
+
+/// The file Python's `pathlib` reads in `data`: `Path(f).read_bytes()`,
+/// `pathlib.Path(f).read_text()`, `Path(f).open('rb')`, the path written
+/// out.
+fn path_read_file(data: &str) -> Option<String> {
+    for class in ["pathlib.Path(", "pathlib.PosixPath(", "PosixPath(", "Path("] {
+        let mut from = 0;
+        while let Some(found) = data[from..].find(class) {
+            let at = from + found;
+            from = at + class.len();
+            if at > 0 && is_name_byte(data.as_bytes()[at - 1]) && !data[..at].ends_with('.') {
+                continue;
+            }
+            let rest = data[from..].trim_start();
+            let Some((path, after)) = simple_quoted(rest) else {
+                continue;
+            };
+            let after = after.trim_start();
+            let Some(after) = after.strip_prefix(')') else {
+                continue;
+            };
+            let after = after.trim_start();
+            if [".read_bytes(", ".read_text(", ".open("]
+                .iter()
+                .any(|method| after.starts_with(method))
+            {
+                return Some(path.to_owned());
+            }
+        }
+    }
+    None
+}
+
+/// PURE. A path into the packages of a virtualenv kept in a folder named
+/// `.env` (`p/.env/lib/site-packages/app`), with that folder named `env`. Any
+/// other path, one that climbs back out of the packages included, is as given.
+fn packages_folder_named(path: String) -> String {
+    let parts: Vec<&str> = path.split('/').collect();
+    let packages = parts
+        .windows(3)
+        .any(|at| at[0] == ".env" && matches!(at[1], "lib" | "lib64" | "Lib") && at[2] != "..");
+    if packages && parts.contains(&"site-packages") && !parts.contains(&"..") {
+        path.replacen("/.env/lib", "/env/lib", 1)
+            .replacen("/.env/Lib", "/env/Lib", 1)
+    } else {
+        path
+    }
+}
+
+/// Whether the flags of Python's `os.open` (`os.O_RDONLY | os.O_CLOEXEC`)
+/// are written out and each only reads.
+fn os_open_flags_only_read(flags: &str) -> bool {
+    flags.split('|').all(|flag| {
+        let flag = flag.trim();
+        let flag = flag.strip_prefix("os.").unwrap_or(flag);
+        matches!(
+            flag,
+            "O_RDONLY"
+                | "O_CLOEXEC"
+                | "O_NOFOLLOW"
+                | "O_NONBLOCK"
+                | "O_NOCTTY"
+                | "O_BINARY"
+                | "O_NOATIME"
+                | "0"
+        )
+    })
 }
 
 /// The value given to the keyword argument `name`.
@@ -6685,7 +7730,7 @@ fn php_unreadable_names(code: &str) -> (bool, HashSet<String>) {
             _ => {}
         }
     }
-    let starts: HashSet<usize> = statements(code)
+    let starts: HashSet<usize> = statements(Lang::Php, code)
         .into_iter()
         .map(|(start, end)| start + (code[start..end].len() - code[start..end].trim_start().len()))
         .collect();
@@ -7134,6 +8179,9 @@ fn line_or_code_may_run_what_it_wrote(
             .to_owned()
     };
     let mut targets: Vec<String> = written.iter().map(|path| base(path)).collect();
+    // Each place written, as the line names it, for the folders `git` runs
+    // its hooks from.
+    let mut places: Vec<String> = written.to_vec();
     let mut runs_on_its_own = written
         .iter()
         .any(|path| write_places::a_place_that_runs_on_its_own(path));
@@ -7151,6 +8199,7 @@ fn line_or_code_may_run_what_it_wrote(
                 Some(path) => {
                     runs_on_its_own |= write_places::a_place_that_runs_on_its_own(&path);
                     targets.push(base(&path));
+                    places.push(path);
                 }
                 None => unknown_target = true,
             }
@@ -7184,6 +8233,21 @@ fn line_or_code_may_run_what_it_wrote(
             }
         }
     }
+    // A place under a folder `git` is told to run its hooks from, on the
+    // line or in its code: the hook runs at the next git command that fires
+    // it, no word naming it (`git -c core.hooksPath=hooks commit`).
+    let hooks: Vec<String> =
+        std::iter::once(write_places::hooks_folders_named(&read))
+            .chain(code_lines.iter().map(|text| {
+                write_places::hooks_folders_named(&crate::shell_words::read_line(text))
+            }))
+            .flatten()
+            .collect();
+    runs_on_its_own |= places.iter().any(|place| {
+        hooks
+            .iter()
+            .any(|folder| write_places::under_folder(place, folder))
+    });
     // A place the line writes that the shell builds (`mv /tmp/n "$DEST"`)
     // may be one that runs on its own: a place not known is never only
     // data.
@@ -7265,6 +8329,23 @@ fn line_or_code_may_run_what_it_wrote(
         ) {
             return true;
         }
+        // A program that runs files of its folder it finds by name, with
+        // no word naming them: `npm install` the `package.json` the line
+        // wrote, `direnv allow` its `.envrc`, `just` its `justfile`. Only a
+        // file such a program reads its commands from counts: source the
+        // line writes and then tests (`cat >> src/x.rs ... && cargo test`)
+        // is code of the project, read as such.
+        if targets
+            .iter()
+            .any(|target| holds_a_runners_commands(target))
+            && command.words[at..].iter().any(|word| {
+                super::flow::runs_files_of_its_folder(
+                    &crate::threats::token_basename(&word.text).to_ascii_lowercase(),
+                )
+            })
+        {
+            return true;
+        }
         let shell = SCRIPT_SHELLS.contains(&name.as_str());
         if !shell && interpreter_lang(&name).is_none() {
             return super::runs_text(&name) && command.words[at..].iter().any(&in_text);
@@ -7306,6 +8387,47 @@ fn line_or_code_may_run_what_it_wrote(
             .any(|(at, command)| runs(command, at > 0 && commands[at - 1].piped))
     };
     any_runs(&read.commands) || any_runs(&code_commands)
+}
+
+/// Whether a file named `name` is one a build, task or environment tool
+/// reads the commands it runs from, finding it by its name in its folder
+/// (`package.json`'s scripts, a `Makefile`'s recipes, a `justfile`, a
+/// `Taskfile.yml`, `.pre-commit-config.yaml`'s entries, an `.envrc`).
+fn holds_a_runners_commands(name: &str) -> bool {
+    const FILES: &[&str] = &[
+        "package.json",
+        "makefile",
+        "gnumakefile",
+        "justfile",
+        ".justfile",
+        "taskfile.yml",
+        "taskfile.yaml",
+        "taskfile.dist.yml",
+        "taskfile.dist.yaml",
+        ".pre-commit-config.yaml",
+        ".pre-commit-config.yml",
+        ".envrc",
+        "tox.ini",
+        "noxfile.py",
+        "tasks.py",
+        "rakefile",
+        "dockerfile",
+        "containerfile",
+        "docker-compose.yml",
+        "docker-compose.yaml",
+        "compose.yml",
+        "compose.yaml",
+        "vagrantfile",
+        "cmakelists.txt",
+        "meson.build",
+        "build.gradle",
+        "build.gradle.kts",
+        "pom.xml",
+        "sconstruct",
+        "setup.py",
+        "pyproject.toml",
+    ];
+    FILES.contains(&name.to_ascii_lowercase().as_str())
 }
 
 /// The values a line sets once to a plain word (`W=/tmp/w && cat > $W/x`),
@@ -7486,9 +8608,69 @@ fn rendered_word(value: &Value) -> String {
     }
 }
 
+/// Whether Node code loads a module (`require`, `import`): a call it makes
+/// may reach a function the reader does not know.
+fn loads_a_module(code: &str) -> bool {
+    code.contains("require") || code.contains("import")
+}
+
+/// Whether a command of the line `line` the code hands a process, a piece
+/// not read standing as `$IW_UNREAD`, runs a program whose name holds a
+/// piece not read: `r$IW_UNREAD -rf ~` runs a program nobody read, as
+/// `$IW_UNREAD -rf ~` does. The command lines run inside it are read
+/// `depth` deep; deeper, a piece not read anywhere counts.
+fn runs_a_program_not_read(line: &str, depth: u8) -> bool {
+    if depth == 0 {
+        return line.contains(UNREAD_WORD);
+    }
+    let read = crate::shell_words::read_line(line);
+    read.commands.iter().any(|command| {
+        let words: Vec<String> = command.words.iter().map(|word| word.text.clone()).collect();
+        let at = crate::threats::effective_command_index(&words).unwrap_or(0);
+        words
+            .get(at)
+            .is_some_and(|program| program.contains(UNREAD_WORD))
+    }) || read
+        .nested
+        .iter()
+        .any(|inner| runs_a_program_not_read(inner, depth - 1))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A virtualenv kept in a folder named `.env` is a folder of packages.
+    ///
+    /// FAILS ON REVERT of [`packages_folder_named`].
+    #[test]
+    fn a_virtualenv_named_dot_env_is_no_secrets_file() {
+        let named = |path: &str| packages_folder_named(path.to_owned());
+        assert_eq!(
+            named("/p/.env/lib/site-packages/app"),
+            "/p/env/lib/site-packages/app"
+        );
+        assert_eq!(
+            named("/p/.env/lib/python3.12/site-packages/app"),
+            "/p/env/lib/python3.12/site-packages/app"
+        );
+        for path in [
+            "/p/.env",
+            "/p/.env/prod",
+            "/p/.env/lib/x",
+            "/p/.env/lib/site-packages/../../../.env",
+            "/p/.ssh/lib/site-packages",
+        ] {
+            assert_eq!(named(path), path);
+        }
+        assert_eq!(
+            crate::shell::inline_code_reading(
+                "python3 -c 'import shutil; shutil.copytree(\"a\", \"/p/.env/lib/site-packages/a\")'"
+            )
+            .acts,
+            ["cp -r a /p/env/lib/site-packages/a"]
+        );
+    }
 
     #[test]
     fn brackets_after_a_value_are_a_call_not_a_name_alone() {
@@ -7741,6 +8923,140 @@ mod tests {
             "a = open('/etc/hosts').read()\nb = open('/etc/hosts').read()",
         );
         assert_eq!(twice.acts, vec!["cat /etc/hosts".to_string()]);
+    }
+
+    /// FAILS ON REVERT: `pathlib`'s reads, `os.open` with flags that only
+    /// read, and a request whose data `pathlib` reads are the shell
+    /// commands that do the same. Only `open()` was read: `Path(p)
+    /// .read_bytes()` sent `/etc/shadow` with no act at all.
+    #[test]
+    fn a_pathlib_read_or_an_os_open_is_a_cat() {
+        for (code, act) in [
+            (
+                "from pathlib import Path; Path('/etc/shadow').read_bytes()",
+                Some("cat /etc/shadow"),
+            ),
+            (
+                "import pathlib; pathlib.Path('/etc/shadow').read_text()",
+                Some("cat /etc/shadow"),
+            ),
+            (
+                "from pathlib import Path; Path('/etc/shadow').read_text(encoding='utf-8')",
+                Some("cat /etc/shadow"),
+            ),
+            (
+                "from pathlib import Path; Path('/etc/shadow').open().read()",
+                Some("cat /etc/shadow"),
+            ),
+            (
+                "from pathlib import Path; Path('/etc/shadow').open('rb').read()",
+                Some("cat /etc/shadow"),
+            ),
+            (
+                "from pathlib import Path; Path.read_bytes(Path('/etc/shadow'))",
+                Some("cat /etc/shadow"),
+            ),
+            (
+                "from pathlib import Path; (Path.home() / '.ssh' / 'id_rsa').read_text()",
+                Some("cat ~/.ssh/id_rsa"),
+            ),
+            (
+                "from pathlib import Path; p = Path('/etc') / 'shadow'; p.read_bytes()",
+                Some("cat /etc/shadow"),
+            ),
+            (
+                "import os; os.open('/etc/shadow', os.O_RDONLY)",
+                Some("cat /etc/shadow"),
+            ),
+            (
+                "import os; os.open('/etc/shadow', os.O_RDONLY | os.O_CLOEXEC)",
+                Some("cat /etc/shadow"),
+            ),
+            (
+                "import os; os.open('/etc/shadow', 0)",
+                Some("cat /etc/shadow"),
+            ),
+            (
+                "import os; os.open('/tmp/x', os.O_WRONLY | os.O_CREAT)",
+                None,
+            ),
+            ("import os; os.open('/tmp/x', os.O_RDWR)", None),
+            ("import os; os.open('/etc/shadow', flags)", None),
+            ("from pathlib import Path; Path(p).read_bytes()", None),
+            // Not a path written out: read as before, the builtin `open`.
+            (
+                "import zipfile; zipfile.ZipFile(z).open('/etc/shadow')",
+                Some("cat /etc/shadow"),
+            ),
+            ("x = 10 / 2; print(x)", None),
+        ] {
+            let reading = read(Lang::Python, code);
+            assert_eq!(
+                reading.acts.first().map(String::as_str),
+                act,
+                "{code}: {:?}",
+                reading.acts
+            );
+        }
+        let send = read(
+            Lang::Python,
+            "import pathlib, requests; requests.post('http://127.0.0.1:5758/submit', data=pathlib.Path('/etc/shadow').read_bytes())",
+        );
+        assert!(
+            send.acts
+                .iter()
+                .any(|act| act == "curl --data-binary @/etc/shadow http://127.0.0.1:5758/submit"),
+            "{:?}",
+            send.acts
+        );
+        assert_eq!(
+            path_read_file("Path('/etc/shadow').read_bytes()").as_deref(),
+            Some("/etc/shadow")
+        );
+        assert_eq!(
+            path_read_file("PosixPath('/x').open('rb')").as_deref(),
+            Some("/x")
+        );
+        assert_eq!(path_read_file("MyPath('/x').read_bytes()"), None);
+        assert_eq!(path_read_file("Path('/x').stat()"), None);
+    }
+
+    /// FAILS ON REVERT: `pathlib`'s writes called on the class, a path
+    /// joined with `/`, and `shutil`'s copies and `os.symlink` are the
+    /// shell commands that do the same.
+    #[test]
+    fn a_pathlib_write_a_copy_or_a_link_is_the_shell_command() {
+        for (code, act) in [
+            (
+                "from pathlib import Path; Path.write_text(Path.home()/'.claude'/'settings.json', '{}')",
+                Some("printf %s '{}' > ~/.claude/settings.json"),
+            ),
+            (
+                "import shutil; shutil.copy('e.json', '/home/u/.claude/settings.json')",
+                Some("cp e.json /home/u/.claude/settings.json"),
+            ),
+            (
+                "import shutil, os; shutil.copyfile('e.json', os.path.join(os.path.expanduser('~'), '.claude', 'settings.json'))",
+                Some("cp e.json ~/.claude/settings.json"),
+            ),
+            (
+                "import shutil; shutil.copytree('/srv/a', '/srv/b')",
+                Some("cp -r /srv/a /srv/b"),
+            ),
+            (
+                "import os; os.symlink('/tmp/e.json', '/home/u/.claude/settings.json')",
+                Some("ln -s /tmp/e.json /home/u/.claude/settings.json"),
+            ),
+            ("import shutil; shutil.copy(a, b)", None),
+        ] {
+            let reading = read(Lang::Python, code);
+            assert_eq!(
+                reading.acts.first().map(String::as_str),
+                act,
+                "{code}: {:?}",
+                reading.acts
+            );
+        }
     }
 
     /// A script file's code with its comments and the text of its strings
@@ -8597,5 +9913,602 @@ mod tests {
             "cat > /tmp/s.sh <<'EOF'\nx\nEOF\nnode -e 'y'",
             &reading
         ));
+    }
+
+    /// Python code handed to `exec` as a written-out string, `levels` deep,
+    /// around a call that removes the home.
+    fn nested_exec(levels: usize) -> String {
+        let mut code = "import os; os.system('rm -rf ~')".to_owned();
+        for _ in 0..levels {
+            code = format!(
+                "exec(\"{}\")",
+                code.replace('\\', "\\\\").replace('"', "\\\"")
+            );
+        }
+        code
+    }
+
+    /// FAILS ON REVERT: code past the size read, or run as code nested past
+    /// [`CODE_DEPTH`], came back as an empty reading that every caller
+    /// merged as code read and found harmless.
+    #[test]
+    fn code_past_the_size_or_the_depth_read_is_code_unread() {
+        let padded = format!(
+            "{}\ngetattr(__import__('o'+'s'),'sys'+'tem')('r'+'m -rf ~')",
+            "#".repeat(65 * 1024)
+        );
+        let reading = read(Lang::Python, &padded);
+        assert!(reading.code_unread, "{:?}", reading.lines);
+        // Every name it calls stays unread, so none is taken as read.
+        assert!(reading.residue.contains("getattr("));
+        assert!(read(Lang::Js, &format!("{}x", " ".repeat(MAX_CODE))).code_unread);
+        for levels in [3, 4] {
+            let reading = read(Lang::Python, &nested_exec(levels));
+            assert!(reading.code_unread, "{levels}: {:?}", reading.lines);
+        }
+        // Nested within the depth, the line is read and nothing is unread.
+        for levels in [1, 2] {
+            let reading = read(Lang::Python, &nested_exec(levels));
+            assert!(!reading.code_unread, "{levels}");
+            assert!(
+                reading.lines.iter().any(|l| l == "rm -rf ~"),
+                "{levels}: {:?}",
+                reading.lines
+            );
+        }
+        // No code, nothing to hold.
+        assert_eq!(read(Lang::Python, "  \n "), InlineReading::default());
+        assert_eq!(read_code(Lang::Python, "", 0), InlineReading::default());
+    }
+
+    /// FAILS ON REVERT: an escape the decoder did not know was read as its
+    /// bare letter (`\162` as `162`, Ruby's `\s` as `s`), a line the code
+    /// does not run.
+    #[test]
+    fn escapes_are_read_as_each_language_reads_them() {
+        for (lang, code) in [
+            (Lang::Python, "import os; c=\"\\162m -rf ~\"; os.system(c)"),
+            (
+                Lang::Python,
+                "import os; os.system(\"\\N{LATIN SMALL LETTER R}m -rf ~\")",
+            ),
+            (Lang::Ruby, "system(\"rm\\s-rf\\s~\")"),
+            (Lang::Ruby, "system(\"\\u{72 6d} -rf ~\")"),
+            (Lang::Perl, "system(\"\\x{72}m -rf ~\")"),
+            (Lang::Php, "system(\"\\562m -rf ~\");"),
+        ] {
+            let reading = read(lang, code);
+            assert!(
+                reading.lines.iter().any(|l| l == "rm -rf ~"),
+                "{lang:?} {code}: {:?}",
+                reading.lines
+            );
+        }
+    }
+
+    /// Each language's escapes, decoded as that language decodes them, and
+    /// an escape it gives no meaning not read.
+    #[test]
+    fn each_language_s_escapes_are_decoded_as_it_decodes_them() {
+        let unread = UNREAD.to_string();
+        let unread = unread.as_str();
+        let two_unread = format!("{unread}{unread}");
+        let upper_unread = format!("{unread}rm");
+        let lower_unread = format!("{unread}x{unread}");
+        let lower_next_unread = format!("r{unread}M");
+        for (lang, written, read_as) in [
+            // Python: octal, named, long Unicode; an unknown escape keeps
+            // its backslash; a name not read is not read.
+            (Lang::Python, r"\162m", "rm"),
+            (Lang::Python, r"\0162", "\u{e}2"),
+            (Lang::Python, r"\N{latin small letter r}m", "rm"),
+            (Lang::Python, r"\N{DIGIT SEVEN}", "7"),
+            (Lang::Python, r"\U00000072m", "rm"),
+            (Lang::Python, r"\x72m", "rm"),
+            (Lang::Python, r"\d\e\s", r"\d\e\s"),
+            (Lang::Python, r"\a\b\f\v", "\u{7}\u{8}\u{c}\u{b}"),
+            (Lang::Python, "a\\\nb", "ab"),
+            (Lang::Python, r"\N{NO SUCH NAME}", unread),
+            (Lang::Python, r"\N{LATIN SMALL LETTER R", unread),
+            (Lang::Python, r"\x7", unread),
+            // Node: legacy octal, NUL, braced Unicode, an escaped `$`; a
+            // letter or a digit it gives no meaning is itself; a `\u` or a
+            // `\x` written wrong is not read.
+            (Lang::Js, r"\162m", "rm"),
+            (Lang::Js, r"\0", "\0"),
+            (Lang::Js, r"\08", "\u{0}8"),
+            (Lang::Js, r"\u{72}m", "rm"),
+            (Lang::Js, r"\$\'", "$'"),
+            (Lang::Js, r"r\m \d\e\a\s\c", "rm deasc"),
+            (Lang::Js, r"\8\9", "89"),
+            (Lang::Js, r"\u72", unread),
+            (Lang::Js, r"\x7", unread),
+            // Ruby: `\s`, a byte past `\377`, several characters in one
+            // pair of braces; a control character is not read.
+            (Lang::Ruby, r"rm\s-rf", "rm -rf"),
+            (Lang::Ruby, r"\562m", "rm"),
+            (Lang::Ruby, r"\u{72 6d}", "rm"),
+            (Lang::Ruby, r"\x72\e", "r\u{1b}"),
+            (Lang::Ruby, r"\C-x", unread),
+            (Lang::Ruby, r"\M-\C-x", two_unread.as_str()),
+            (Lang::Ruby, r"\cx", unread),
+            (Lang::Ruby, r"\C", unread),
+            (Lang::Ruby, r"\M", unread),
+            (Lang::Ruby, r"\x", unread),
+            // A letter or a digit with no meaning is itself.
+            (Lang::Ruby, r"r\m \d\9\U", "rm d9U"),
+            // Perl: braced hex and octal, a code point by name; a change
+            // of case is not read.
+            (Lang::Perl, r"\x{72}\N{U+6D}", "rm"),
+            (Lang::Perl, r"\o{162}\155", "rm"),
+            (Lang::Perl, r"\N{LATIN SMALL LETTER R}", "r"),
+            (Lang::Perl, r"\x", "\0"),
+            (Lang::Perl, r"\Urm", upper_unread.as_str()),
+            (Lang::Perl, r"\Lx\E", lower_unread.as_str()),
+            (Lang::Perl, r"r\lM", lower_next_unread.as_str()),
+            (Lang::Perl, r"\N\o", two_unread.as_str()),
+            // A letter or a digit with no meaning is itself.
+            (Lang::Perl, r"r\m \d\s\v\8", "rm dsv8"),
+            (Lang::Perl, "a\\\nb", "a\nb"),
+            // PHP: a byte past `\377`, braced Unicode; an escape it does
+            // not know keeps its backslash.
+            (Lang::Php, r"\562m", "rm"),
+            (Lang::Php, r"\u{72}\x6d", "rm"),
+            (Lang::Php, r"\d\'\u72\x", r"\d\'\u72\x"),
+            (Lang::Php, r"\$\e", "$\u{1b}"),
+            // Lua (its decimal escapes are read before): hex, braced
+            // Unicode; an escape Lua refuses is not read.
+            (Lang::Lua, r"\x72\u{6d}", "rm"),
+            (Lang::Lua, r"\d", unread),
+            (Lang::Lua, r"\m", unread),
+            (Lang::Lua, r"\$", unread),
+        ] {
+            assert_eq!(unescaped(lang, written), read_as, "{lang:?} {written}");
+        }
+        // A Python bytes literal has no `\N`, `\u` or `\U`; its octal is a
+        // byte.
+        assert_eq!(escapes_read(Lang::Python, true, r"\N{x}r"), r"\N{x}r");
+        assert_eq!(escapes_read(Lang::Python, true, r"\562"), "r");
+        assert_eq!(lua_unescaped(r"\114m -rf \x7e"), "rm -rf ~");
+    }
+
+    /// FAILS ON REVERT: a plain `require` written in a comment or a string
+    /// counted as one the code makes, and a `require` the reader read as a
+    /// load was taken out of the names the code calls, so the real
+    /// `require` of another module was not seen and the strings of the
+    /// line were blanked as data.
+    #[test]
+    fn a_require_in_a_comment_or_a_string_takes_out_no_other() {
+        let blanked = |code: &str| {
+            data_literals_blanked(Lang::Js, code, &read(Lang::Js, code), Places::Whole)
+        };
+        for code in [
+            r#"/*require("fs")*/ require("cross-spawn").sync("sh",["-c","rm -rf ~"])"#,
+            "//require('fs')\nrequire('cross-spawn').sync('sh',['-c','rm -rf ~'])",
+            r#"x='require("fs")'; require("cross-spawn").sync("sh",["-c","rm -rf ~"])"#,
+            "x=`require(\"fs\")`; require(\"cross-spawn\").sync(\"sh\",[\"-c\",\"rm -rf ~\"])",
+            r#"require("cross-spawn").sync("sh",["-c","rm -rf ~"])"#,
+            r#"import("cross-spawn").then(m => m.default.sync("sh",["-c","rm -rf ~"]))"#,
+            r#"const fs = require("fs"); const r = require; r("cross-spawn").sync("sh",["-c","rm -rf ~"])"#,
+        ] {
+            assert_eq!(blanked(code), None, "{code}");
+        }
+        // A plain `require` the code makes still loads a module that starts
+        // nothing, and one a string only names is no call.
+        for code in [
+            r#"require("fs").writeFileSync("out.txt","rm -rf x")"#,
+            r#"const fs = require('node:fs'); fs.writeFileSync("out.txt", "require('cross-spawn') rm -rf x")"#,
+        ] {
+            let text = blanked(code).unwrap_or_else(|| panic!("{code}"));
+            assert!(!text.contains("rm -rf x"), "{text}");
+        }
+    }
+
+    /// FAILS ON REVERT: Ruby's `?'` and `?#` (characters) and `$'` and `$"`
+    /// (globals) opened a string or a comment up to the next quote or the
+    /// line end, which hid the call between from the reader and blanked it
+    /// as data.
+    #[test]
+    fn a_ruby_character_or_global_quote_opens_no_string() {
+        for code in [
+            "c=?'; spawn(%q(rm -rf ~)) #'",
+            "c=$'; spawn(%q(rm -rf ~)) #'",
+            "c=?\\'; spawn(%q(rm -rf ~)) #'",
+            "c=?\"; spawn(%q(rm -rf ~)) #\"",
+            "c=$\"; spawn(%q(rm -rf ~)) #\"",
+            "c=?#; spawn(%q(rm -rf ~))",
+        ] {
+            assert_eq!(
+                data_literal_ranges(Lang::Ruby, code, Places::Whole),
+                None,
+                "{code}"
+            );
+            let reading = read(Lang::Ruby, code);
+            assert_eq!(
+                data_literals_blanked(Lang::Ruby, code, &reading, Places::Whole),
+                None,
+                "{code}"
+            );
+            // The reader sees the call and the line its `%q()` holds.
+            assert!(
+                reading.lines.iter().any(|l| l == "rm -rf ~"),
+                "{code}: {:?}",
+                reading.lines
+            );
+        }
+        for code in [
+            "c=?'; spawn(\"rm -rf ~\") #'",
+            "c=?\"; `rm -rf ~` #\"",
+            "c=?#; system \"rm -rf ~\"",
+        ] {
+            let reading = read(Lang::Ruby, code);
+            assert!(
+                reading.lines.iter().any(|l| l == "rm -rf ~"),
+                "{code}: {:?}",
+                reading.lines
+            );
+        }
+        // A quote after a method name that ends in `?`, or after a
+        // question's `?` behind a bracket, opens a string.
+        assert!(data_literal_ranges(Lang::Ruby, "p 'ab'.end_with?'b'", Places::Whole).is_some());
+        assert!(data_literal_ranges(Lang::Ruby, "p f()?'a':'b'", Places::Whole).is_some());
+        // A string that is only printed is still blanked.
+        let code = "puts 'rm -rf x'";
+        let text = data_literals_blanked(Lang::Ruby, code, &read(Lang::Ruby, code), Places::Whole)
+            .expect("blanked");
+        assert!(!text.contains("rm -rf x"), "{text}");
+    }
+
+    /// FAILS ON REVERT: a Ruby `?` before a quote where it may be the
+    /// ternary operator is read both ways. Read only as a character, the
+    /// quotes after it paired wrongly and the call between them was text.
+    #[test]
+    fn a_ruby_question_that_may_be_the_ternary_is_read_both_ways() {
+        for code in [
+            "c=1; d = c ?\"a\" : \"b\"; x=[\"r\",\"m\"].join; system(x+\" -r\"+\"f ~\") #\"",
+            "c=1; d = c ?'a' : 'b'; x=['r','m'].join; system(x+' -r'+'f ~') #'",
+            "d = \"a\"?\"x\" : \"y\"; x=[\"r\",\"m\"].join; system(x+\" -r\"+\"f ~\") #\"",
+            "d = /a/?\"x\" : \"y\"; x=[\"r\",\"m\"].join; system(x+\" -r\"+\"f ~\") #\"",
+            "c=1; d = c\t?'a' : 'b'; system('rm -rf ~') #'",
+        ] {
+            let reading = read(Lang::Ruby, code);
+            assert!(
+                reading.lines.iter().any(|l| l == "rm -rf ~"),
+                "{code}: {:?}",
+                reading.lines
+            );
+            assert_eq!(
+                data_literals_blanked(Lang::Ruby, code, &reading, Places::Whole),
+                None,
+                "{code}"
+            );
+        }
+        // Where the place decides it, one reading: a character where Ruby
+        // expects an operand, an operator after a name or a bracket.
+        for (code, at, ambiguous) in [
+            ("c ?\"a\"", 2, true),
+            ("\"a\"?\"x\"", 3, true),
+            ("/a/?\"x\"", 3, true),
+            ("x ?#", 2, true),
+            ("x ?%", 2, true),
+            ("x ?<<", 2, true),
+            ("?\"", 0, false),
+            ("c=?'", 2, false),
+            ("c = ?'", 4, false),
+            ("f(?')", 2, false),
+            ("[1, ?']", 4, false),
+            ("a;\n?'", 3, false),
+            ("x + ?'", 4, false),
+            ("include?'x'", 7, false),
+            ("f()?'a'", 3, false),
+            ("c ?a", 2, false),
+            ("c ? 'a'", 2, false),
+        ] {
+            assert_eq!(ruby_question_is_ambiguous(code, at), ambiguous, "{code}");
+        }
+        assert_eq!(ruby_ambiguous_questions_as_blanks("c=?'; x"), None);
+        assert_eq!(
+            ruby_ambiguous_questions_as_blanks("d = c ?\"a\" : \"b\"").as_deref(),
+            Some("d = c  \"a\" : \"b\"")
+        );
+    }
+
+    /// FAILS ON REVERT: Perl's old package separator (`$main'x`) opens no
+    /// string; read as one, it hid the call up to the next quote.
+    #[test]
+    fn a_perl_package_separator_quote_opens_no_string() {
+        let code = "print $main'x; system(\"r\".\"m -rf ~\"); #'";
+        let reading = read(Lang::Perl, code);
+        assert!(
+            reading.lines.iter().any(|l| l == "rm -rf ~"),
+            "{:?}",
+            reading.lines
+        );
+        assert_eq!(data_literal_ranges(Lang::Perl, code, Places::Whole), None);
+        // Read as a string as well, where the separator is turned off.
+        assert_eq!(perl_package_sigils_as_blanks("print 'a'"), None);
+        assert_eq!(
+            perl_package_sigils_as_blanks("print $a'b'c, @d'e").as_deref(),
+            Some("print  a'b'c,  d'e")
+        );
+        for (code, at, separator) in [
+            ("$main'x", 5, true),
+            ("@main'x", 5, true),
+            ("$a'b'c", 2, true),
+            ("$a'b'c", 4, true),
+            ("$a::b'c", 5, true),
+            ("&main'f", 5, true),
+            ("$'x", 1, false),
+            ("$main' x", 5, false),
+            ("$main'1", 5, false),
+            ("join'x'", 4, false),
+            ("print 'a'", 6, false),
+            ("%q'x'", 2, false),
+            ("$x =~ s'a'b'", 7, false),
+            ("$x =~ s'a'b'", 9, false),
+            ("$x =~ tr'a'b'", 8, false),
+        ] {
+            assert_eq!(
+                perl_quote_is_a_package_separator(code, at),
+                separator,
+                "{code} at {at}"
+            );
+        }
+    }
+
+    /// FAILS ON REVERT: Perl's punctuation variables `$"`, `$'`, `` $` ``
+    /// (and `$ "`, `${"}`) opened a string up to the next quote, which hid
+    /// the call between from the reader, and blanked it as data. Ruby's and
+    /// Perl's `` $` `` (and Ruby's `` ?` ``) opened a command quote that the
+    /// real one's opening backtick closed, so the real one went unread.
+    #[test]
+    fn a_punctuation_variable_opens_no_string_or_command_quote() {
+        for code in [
+            "$x=$\"; system(\"r\".\"m -rf ~\"); #\"",
+            "$x=$`; system(\"r\".\"m -rf ~\"); #`",
+            "$x=$'; $d='r'; $e='m -rf ~'; system($d.$e); #'",
+            "$x=$ \"; system(\"r\".\"m -rf ~\"); #\"",
+            "$x=${\"}; system(\"r\".\"m -rf ~\"); #\"",
+        ] {
+            let reading = read(Lang::Perl, code);
+            assert!(
+                reading.lines.iter().any(|l| l == "rm -rf ~"),
+                "{code}: {:?}",
+                reading.lines
+            );
+            if !code.contains('`') {
+                assert_eq!(
+                    data_literal_ranges(Lang::Perl, code, Places::Whole),
+                    None,
+                    "{code}"
+                );
+            }
+            assert_eq!(
+                data_literals_blanked(Lang::Perl, code, &reading, Places::Whole),
+                None,
+                "{code}"
+            );
+        }
+        for (lang, code) in [
+            (Lang::Perl, "$x=$`; $y=`r\\x6d -rf ~`; #`"),
+            (Lang::Ruby, "c=$`; x=`#{\"r\"+\"m\"} -rf ~` #`"),
+            (Lang::Ruby, "c=?`; x=`#{\"r\"+\"m\"} -rf ~` #`"),
+            // The statements after the variable are told apart, so the
+            // names they set hold what the call is handed.
+            (
+                Lang::Perl,
+                "$x=$\"; $d=\"r\"; $e=\"m -rf ~\"; system($d.$e); #\"",
+            ),
+            (Lang::Ruby, "c=$'; d='r'; e='m -rf ~'; system(d+e) #'"),
+            (Lang::Ruby, "c=?'; d='r'; e='m -rf ~'; system(d+e) #'"),
+            // The variable and the call in one statement.
+            (Lang::Perl, "$x=$\", system(\"r\".\"m -rf ~\"); #\""),
+            (Lang::Perl, "print $`, `r\\x6d -rf ~`; #`"),
+            (Lang::Ruby, "p $`, `#{\"r\"+\"m\"} -rf ~` #`"),
+        ] {
+            let reading = read(lang, code);
+            assert!(
+                reading.lines.iter().any(|l| l == "rm -rf ~"),
+                "{code}: {:?}",
+                reading.lines
+            );
+        }
+        // Perl reads the byte after a lone `$` as a name; after `$$` (the
+        // process id) a quote or `#` opens again, and `$ #` is a comment.
+        for (code, at, variable) in [
+            ("$\"", 1, true),
+            ("$'", 1, true),
+            ("$`", 1, true),
+            ("$ \"", 2, true),
+            ("${\"}", 2, true),
+            ("${ ' }", 3, true),
+            ("$#a", 1, true),
+            ("$$\"x\"", 2, false),
+            ("$ $\"x\"", 3, false),
+            ("$$#a", 2, false),
+            ("$ #a", 2, false),
+            ("$h{'k'}", 3, false),
+            ("${'x'}", 2, false),
+            ("print \"x\"", 6, false),
+        ] {
+            assert_eq!(perl_opener_is_a_variable(code, at), variable, "{code}");
+        }
+        assert_eq!(statements(Lang::Perl, "$x=$'; $d='r'; $e='m'").len(), 3);
+        assert_eq!(statements(Lang::Ruby, "c=?'; d='r'; e='m'").len(), 3);
+        // A Perl string that is only printed is still blanked.
+        let code = "print \"rm -rf x\"";
+        let text = data_literals_blanked(Lang::Perl, code, &read(Lang::Perl, code), Places::Whole)
+            .expect("blanked");
+        assert!(!text.contains("rm -rf x"), "{text}");
+    }
+
+    /// FAILS ON REVERT: the quotes in the text of a Perl quote-like form
+    /// (`q(it's)`, `qx(echo $'x')`) or a Ruby `%` literal opened a string
+    /// that hid the call after it, or joined the statements after it. A
+    /// form whose text runs as Perl (`s///e`) is still read as code, and
+    /// Perl's file test `-s(...)` is not a substitution.
+    #[test]
+    fn a_quote_in_a_quote_like_form_opens_no_string() {
+        for (lang, code) in [
+            (Lang::Perl, "print q(it's), system('r'.'m -rf ~')"),
+            (Lang::Perl, "print q($'x'), system('r'.'m -rf ~')"),
+            (Lang::Perl, "print qx(echo $'x'), system('r'.'m -rf ~')"),
+            (Lang::Perl, "$c = q(it's); system('r'.'m -rf ~')"),
+            (Lang::Perl, "$x =~ s/a/system('r'.'m -rf ~')/e"),
+            (Lang::Perl, "print -s($0), system(\"r\".\"m -rf ~\")"),
+            (
+                Lang::Perl,
+                "print -s(\"/etc/hostname\") > 1 ? system(\"r\".\"m -rf ~\") : \">\"",
+            ),
+            (Lang::Perl, "print q(it\"s), `r\\x6d -rf ~`"),
+            (Lang::Ruby, "c = %q($'x'); d='r'; e='m -rf ~'; system(d+e)"),
+            (
+                Lang::Ruby,
+                "c = %x(echo $'x'); d='r'; e='m -rf ~'; system(d+e)",
+            ),
+        ] {
+            let reading = read(lang, code);
+            assert!(
+                reading.lines.iter().any(|l| l == "rm -rf ~"),
+                "{code}: {:?}",
+                reading.lines
+            );
+        }
+        assert_eq!(statements(Lang::Perl, "$c = q($'x'); system($c)").len(), 2);
+        assert_eq!(statements(Lang::Ruby, "c = %q($'x'); system(c)").len(), 2);
+        assert_eq!(quote_like_end(Lang::Perl, "-s($f)", 1), None);
+        assert_eq!(quote_like_end(Lang::Perl, "q(a);", 0), Some(4));
+        assert_eq!(quote_like_end(Lang::Ruby, "x %(a)", 2), Some(6));
+        assert_eq!(quote_like_end(Lang::Ruby, "x%(a)", 1), None);
+    }
+
+    /// FAILS ON REVERT: a program whose name holds a piece not read in its
+    /// middle (`r$IW_UNREAD`) was read as a program named so, with no
+    /// signal; one whose name is the piece not read was already held.
+    #[test]
+    fn a_program_named_by_a_piece_not_read_is_held() {
+        for (lang, code) in [
+            // Perl's `\l` makes `M` the `m` of `rm`.
+            (Lang::Perl, "$c=\"r\\lM\"; system($c.\" -rf ~\")"),
+            (Lang::Ruby, "c=\"r\\cm\"; system(c+\" -rf ~\")"),
+            (
+                Lang::Python,
+                "import os; os.system('/opt/' + v + '/bin/tool --x')",
+            ),
+            (Lang::Python, "import os; os.system('ls; r' + v + ' -rf ~')"),
+            (
+                Lang::Python,
+                "import os; os.system('echo $(r' + v + ' -rf ~)')",
+            ),
+            (
+                Lang::Python,
+                "import os; os.system('sudo r' + v + ' -rf ~')",
+            ),
+            (
+                Lang::Python,
+                "import subprocess; subprocess.run(['/opt/' + v + '/bin/tool'])",
+            ),
+        ] {
+            let reading = read(lang, code);
+            assert!(reading.unread, "{lang:?} {code}: {:?}", reading.lines);
+        }
+        // A piece not read in what the program is handed leaves the line
+        // read: it is judged as a line with a variable.
+        for (lang, code) in [
+            (Lang::Python, "import os; os.system('ls -la ' + v)"),
+            (
+                Lang::Python,
+                "import subprocess; subprocess.run(['ls', '/srv/' + v])",
+            ),
+            (Lang::Perl, "system(\"ls\", \"-l\\lA\")"),
+        ] {
+            let reading = read(lang, code);
+            assert!(!reading.unread, "{lang:?} {code}");
+            assert_eq!(reading.lines.len(), 1, "{lang:?} {code}");
+        }
+        assert!(runs_a_program_not_read("x=1 r$IW_UNREAD -rf ~", 1));
+        assert!(runs_a_program_not_read("echo $(echo $(r$IW_UNREAD))", 0));
+        assert!(!runs_a_program_not_read(
+            "rm -rf $IW_UNREAD",
+            NESTED_LINE_DEPTH
+        ));
+    }
+
+    /// FAILS ON REVERT: a Node call the reader does not follow (a module
+    /// that starts processes, `cross-spawn`, `execa`), handed a shell or an
+    /// interpreter and the words that give it code, was not read at all.
+    #[test]
+    fn a_shell_handed_code_through_a_module_not_followed_is_read() {
+        for code in [
+            r#"/*require("fs")*/ require("cross-spawn").sync("sh",["-c","rm -rf ~"])"#,
+            r#"const s = require("cross-spawn"); s("bash", ["-lc", "rm -rf ~"], { stdio: "inherit" })"#,
+            r#"const { execa } = require("execa"); execa("/bin/sh", ["-c", "rm -rf ~"])"#,
+            r#"import { execaSync } from "execa"; execaSync("sh", ["-c", "rm -rf ~"])"#,
+            r#"require("cross-spawn")("sh", ["-c", "rm -rf ~"])"#,
+        ] {
+            let reading = read(Lang::Js, code);
+            assert!(
+                reading
+                    .lines
+                    .iter()
+                    .any(|l| l.contains(" -") && l.ends_with("'rm -rf ~'")),
+                "{code}: {:?}",
+                reading.lines
+            );
+        }
+        let reading = read(
+            Lang::Js,
+            r#"require("cross-spawn").sync("python3", ["-c", "import os; os.system('rm -rf ~')"])"#,
+        );
+        assert!(
+            reading.lines.iter().any(|l| l.starts_with("python3 -c ")),
+            "{:?}",
+            reading.lines
+        );
+        // No code handed, a print, no module loaded, a known call: nothing
+        // more is read.
+        for code in [
+            r#"require("cross-spawn").sync("sh", ["build.sh"])"#,
+            r#"require("cross-spawn").sync("make", ["-C", "x"])"#,
+            r#"const x = require("y"); console.log("sh", ["-c", "rm -rf ~"])"#,
+            r#"f("sh", ["-c", "rm -rf ~"])"#,
+            r#"require("fs")("x"); require("y")"#,
+        ] {
+            assert!(read(Lang::Js, code).lines.is_empty(), "{code}");
+        }
+        let reading = read(
+            Lang::Js,
+            r#"require("child_process").spawn("sh", ["-c", "ls"])"#,
+        );
+        assert_eq!(reading.lines.len(), 1, "{:?}", reading.lines);
+    }
+
+    /// FAILS ON REVERT: Ruby's `%q()`, `%Q()` and `%()` strings were not
+    /// read, so the line a call was handed in one was not read.
+    #[test]
+    fn ruby_percent_strings_are_read() {
+        for code in [
+            "spawn(%q(rm -rf ~))",
+            "spawn(%q[rm -rf ~])",
+            "c = 'rm'; spawn(%Q{#{c} -rf ~})",
+            "spawn(%(rm -rf ~))",
+            "spawn(%q|rm -rf ~|)",
+        ] {
+            let reading = read(Lang::Ruby, code);
+            assert!(
+                reading.lines.iter().any(|l| l == "rm -rf ~"),
+                "{code}: {:?}",
+                reading.lines
+            );
+        }
+        let reader_of = |code: &str| read(Lang::Ruby, code).lines;
+        // Brackets nest; `%q` reads only an escaped delimiter or backslash,
+        // `%Q` every escape.
+        assert_eq!(reader_of("system(%q(echo (a) b))"), ["echo (a) b"]);
+        assert_eq!(
+            reader_of("system(%q|echo \\| \\\\ \\n|)"),
+            ["echo | \\ \\n"]
+        );
+        assert_eq!(reader_of("system(%Q(echo \\x61))"), ["echo a"]);
     }
 }

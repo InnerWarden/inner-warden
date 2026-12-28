@@ -1381,7 +1381,14 @@ fn take_one(mut stream: std::os::unix::net::UnixStream, bytes: &[u8], shared: &S
                 Message::Decision(decision) => {
                     let decision = stamped(*decision, &shared.stamp);
                     let written = crate::graph_io::persist(&shared.graph, &decision);
-                    if let Some(host) = shared.host_graph.get() {
+                    // Only what is told there spends the host record's rate:
+                    // an allowed call spent it too, and past the burst the
+                    // refusal that mattered was dropped.
+                    if let Some(host) = shared
+                        .host_graph
+                        .get()
+                        .filter(|_| crate::graph_io::mirrors(&decision))
+                    {
                         if shared.take_mirror_token() {
                             crate::graph_io::mirror_jail_block(host, &decision);
                         } else {
@@ -1994,6 +2001,38 @@ mod tests {
         drop(channel);
         let own = std::fs::read_to_string(record.path().join("guard-events.jsonl")).unwrap();
         assert_eq!(own.matches("guard.blocked").count(), 1, "{own}");
+    }
+
+    /// The host record's rate was spent on every call the jail reported,
+    /// allowed ones included, though only refusals are told there: past
+    /// [`MIRROR_BURST`] allowed calls the next refusal never reached the
+    /// host. Only a refusal spends it now.
+    ///
+    /// FAILS ON REVERT: take the token before asking whether the call is told.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn allowed_calls_never_spend_the_rate_a_refusal_needs_to_reach_the_host() {
+        let limits = Limits {
+            mirror_per_second: 0.0,
+            ..Limits::default()
+        };
+        let (_base, _record, channel, socket) = channel_with(limits, Stamp::default());
+        let host = tempfile::TempDir::new().unwrap();
+        channel.mirror_blocks_to(host.path().join("graph.json"));
+        for n in 0..MIRROR_BURST as usize + 8 {
+            let mut allowed = decision();
+            allowed.event_hash = None;
+            allowed.command = format!("ls -la dir{n}");
+            allowed.outcome = innerwarden_graph::DecisionOutcome::Allowed;
+            assert_eq!(hand_over(&socket, &allowed), Ok(()));
+        }
+        let mut refused = decision();
+        refused.event_hash = None;
+        assert_eq!(hand_over(&socket, &refused), Ok(()));
+        drop(channel);
+        let events = std::fs::read_to_string(host.path().join("guard-events.jsonl"))
+            .expect("the refusal reaches the host's own record");
+        assert_eq!(events.matches("guard.blocked").count(), 1, "{events}");
     }
 
     /// Review of #352, item 6: what is told beside the host's record is the

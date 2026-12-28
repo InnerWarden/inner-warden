@@ -164,7 +164,7 @@ describe("Protection's screening rows", () => {
   it("lists each connected agent with its state, its own switch, or the step that finishes connecting it", () => {
     const rows = screeningRows(facts.agents, facts.unnamed);
     expect(rows.map((row) => [row.agent.id, row.state, row.step?.command])).toEqual([
-      ["claude-code", "monitor", "innerwarden agents connect claude-code"],
+      ["claude-code", "monitor", "innerwarden agents connect claude-code --enforce"],
       ["codex", "needs_you", "innerwarden agents connect codex --monitor"],
       ["cursor", "refusing", "innerwarden agents connect cursor --monitor"],
       ["gemini", "unknown", "innerwarden agents connect gemini --monitor"],

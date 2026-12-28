@@ -347,7 +347,7 @@ pub(super) fn cargo_run_program_glued(text: &str) -> Option<&str> {
 
 /// Whether `text`, an option of `cargo run`, takes the package or binary it
 /// runs as the next word (`-p`, `--bin`, `-qp`).
-fn cargo_run_program_option(text: &str) -> bool {
+pub(super) fn cargo_run_program_option(text: &str) -> bool {
     CARGO_RUN_PROGRAM_OPTIONS.contains(&text)
         || text.strip_prefix('-').is_some_and(|letters| {
             !letters.starts_with('-')
@@ -731,7 +731,7 @@ mod tests {
             ("./run innerwarden x", "innerwarden"),
             ("python3 drive.py innerwarden", "innerwarden"),
             ("$TOOL innerwarden", "innerwarden"),
-            ("faketime 0 innerwarden", "innerwarden"),
+            ("mywrap 0 innerwarden", "innerwarden"),
             // `rtk env` shows the environment: no launcher.
             ("rtk env innerwarden", "innerwarden"),
         ] {

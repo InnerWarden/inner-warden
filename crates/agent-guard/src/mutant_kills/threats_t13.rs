@@ -32,7 +32,7 @@ fn the_stronger_answer_is_the_higher_score_and_the_first_on_a_tie() {
 /// second one gives the reason of the loosening verb, not of the kernel.
 #[test]
 fn a_refusal_of_the_words_is_kept_and_a_hold_gives_way_to_a_refusal() {
-    let held_then_allow = "faketime 0 innerwarden $V; innerwarden allow foo";
+    let held_then_allow = "mywrap 0 innerwarden $V; innerwarden allow foo";
     assert_eq!(
         guard_self_disable_after_patterns(held_then_allow),
         Some((GUARD_LOOSENING_VERB, 60)),
@@ -57,7 +57,7 @@ fn a_refusal_of_the_words_is_kept_and_a_hold_gives_way_to_a_refusal() {
 /// (`<`) and the second gives the reason of the loosening verb.
 #[test]
 fn a_held_assembled_name_gives_way_to_a_loosening_verb_under_a_pattern() {
-    let held_then_allow = "faketime 0 inner\"warden\" $V; inner*arden allow x";
+    let held_then_allow = "mywrap 0 inner\"warden\" $V; inner*arden allow x";
     assert_eq!(
         guard_self_disable_by_words(held_then_allow),
         Some((GUARD_LOOSENING_VERB, 60)),

@@ -41,6 +41,7 @@ use serde_json::{json, Map, Value};
 use toml_edit::DocumentMut;
 
 use crate::codex_trust::{self, GrantError, Place, Skip, Trust};
+use crate::mode_asked::{LineMode, ModeAsked, Settled};
 use crate::{agents_ops, file_update, hook};
 
 /// The name Gemini lists the hook under, and the name a person disables it by.
@@ -457,6 +458,23 @@ fn found(settings: &Value, spec: &HookSpec) -> Vec<Found> {
         found_in(groups, spec, event, &mut out);
     }
     out
+}
+
+/// The mode of every line of ours in the agent's file.
+fn line_modes(settings: &Value, spec: &HookSpec) -> Vec<LineMode> {
+    found(settings, spec)
+        .into_iter()
+        .map(|found| LineMode::from_flags(found.line.block_review, found.line.monitor))
+        .collect()
+}
+
+/// The mode of the agent's hook under `home`, the strictest where its lines
+/// differ. `None` when it has none, or the file does not read.
+pub(crate) fn mode_there(home: &Path, spec: &HookSpec) -> Option<LineMode> {
+    let path = spec.path(home);
+    let bytes = file_update::read_config(&path).ok()?;
+    let settings = parse(&path, bytes.as_deref()).ok()?;
+    line_modes(&settings, spec).into_iter().max()
 }
 
 /// [`found`] for one event's list.
@@ -1034,27 +1052,30 @@ pub fn install(
     block_review: bool,
     monitor: bool,
 ) -> Result<bool, String> {
-    install_noting_moved(home, spec, guard_bin, block_review, monitor).map(|(wrote, _)| wrote)
+    let asked = ModeAsked::from_flags(block_review, monitor);
+    install_noting_moved(home, spec, guard_bin, asked).map(|(wrote, _, _)| wrote)
 }
 
 /// [`install`], which also names the hooks of the person's that the write
-/// moved ([`moved`]).
+/// moved ([`moved`]) and the mode the line was left in: over a line already
+/// there, a run that names no mode keeps the one it has.
 fn install_noting_moved(
     home: &Path,
     spec: &HookSpec,
     guard_bin: &Path,
-    block_review: bool,
-    monitor: bool,
-) -> Result<(bool, Vec<String>), String> {
+    asked: ModeAsked,
+) -> Result<(bool, Vec<String>, Settled), String> {
     let path = spec.path(home);
     refuse_a_link(&path, spec)?;
     let before = file_update::read_config(&path)?;
     let settings = parse(&path, before.as_deref())?;
+    let settled = asked.settle(line_modes(&settings, spec));
+    let (block_review, monitor) = settled.flags();
     let command = spec.command(guard_bin, block_review, monitor);
     let merged = merge(settings.clone(), spec, &command)
         .map_err(|why| format!("{}: {why}", path.display()))?;
     if merged == settings {
-        return Ok((false, Vec::new()));
+        return Ok((false, Vec::new(), settled));
     }
     let body = match spec.host {
         Host::Antigravity => antigravity_body(before.as_deref(), &settings, &merged)?,
@@ -1064,7 +1085,7 @@ fn install_noting_moved(
         )?),
     };
     commit(&path, before.as_deref(), body)?;
-    Ok((true, moved(&settings, &merged, spec)))
+    Ok((true, moved(&settings, &merged, spec), settled))
 }
 
 /// Take every InnerWarden hook out of the agent's file under `home`, and the
@@ -1161,6 +1182,18 @@ pub const SECOND_CHECK_MARKER: &str = "/run/innerwarden/second-floor.json";
 /// Another marker path, for this crate's and the CLI's tests (debug builds).
 #[cfg(debug_assertions)]
 pub const SECOND_CHECK_MARKER_TEST_ENV: &str = "IW_TEST_SECOND_FLOOR_MARKER";
+
+/// The key InnerWarden Pro's route answers with, beside its marker: the
+/// SHA-256 of the `SubjectPublicKeyInfo` of the certificate Pro's own
+/// dashboard serves, one line of lowercase hex
+/// ([`crate::identity::spki_pin_line`]). Pro 0.17.27 and later write it, as
+/// root, when the dashboard serves over TLS, and remove it at the agent's
+/// boot and stop, and say so in the marker (`route_key`). With this file and
+/// the marker both regular files of root's, the hook believes only a server
+/// that proves it holds this key; the marker of a Pro that writes one and no
+/// key, and the hook does not ask; an older Pro's marker is asked as 1.6.20
+/// asked it (`second_floor_io`).
+pub const SECOND_CHECK_PIN: &str = "/run/innerwarden/second-floor.spki";
 
 /// Whether InnerWarden Pro's second check is on, on this host: its marker
 /// is there, a regular file (one lstat, never through a link). The line
@@ -2036,8 +2069,8 @@ pub fn connect(
     monitor: bool,
     codex: Option<&[OsString]>,
 ) -> Result<Outcome, String> {
-    connect_noting_write(home, spec, guard_bin, block_review, monitor, codex)
-        .map(|connected| connected.outcome)
+    let asked = ModeAsked::from_flags(block_review, monitor);
+    connect_noting_write(home, spec, guard_bin, asked, codex).map(|connected| connected.outcome)
 }
 
 /// What a connect did, beside how it left the hook.
@@ -2046,6 +2079,8 @@ pub struct Connected {
     pub outcome: Outcome,
     /// The hooks of the person's that the write moved ([`moved`]).
     pub moved: Vec<String>,
+    /// The mode the hook was left in, and whether it was kept.
+    pub settled: Settled,
 }
 
 impl Connected {
@@ -2067,16 +2102,16 @@ pub fn connect_noting_write(
     home: &Path,
     spec: &HookSpec,
     guard_bin: &Path,
-    block_review: bool,
-    monitor: bool,
+    asked: ModeAsked,
     codex: Option<&[OsString]>,
 ) -> Result<Connected, String> {
     // The line names the program the caller installs as. Whether that program
     // is there is a question for `status`, as it is for Claude Code's hook.
     let there = |_: &str| hook::ProgramFact::Executable;
     let was_on = state_with(home, spec, there).is_on();
-    let (wrote, moved) = install_noting_moved(home, spec, guard_bin, block_review, monitor)?;
-    let asked = match (spec.host, codex) {
+    let (wrote, moved, settled) = install_noting_moved(home, spec, guard_bin, asked)?;
+    let (block_review, monitor) = settled.flags();
+    let granted = match (spec.host, codex) {
         (Host::Codex, Some(codex)) => Some(codex_trust::grant(
             codex,
             home,
@@ -2092,8 +2127,9 @@ pub fn connect_noting_write(
     // `CODEX_HOME` names, read here as `status` reads them.
     let now = where_codex_reads(home, spec, state_with(home, spec, there));
     Ok(Connected {
-        outcome: settle(spec, wrote || !was_on, asked, &now),
+        outcome: settle(spec, wrote || !was_on, granted, &now),
         moved,
+        settled,
     })
 }
 
@@ -2665,11 +2701,13 @@ mod tests {
         ]}});
         write(home.path(), CODEX.file, &shared.to_string());
         assert_eq!(
-            install_noting_moved(home.path(), &CODEX, bin, false, false),
+            install_noting_moved(home.path(), &CODEX, bin, ModeAsked::AtLeastEnforce)
+                .map(|(wrote, moved, _)| (wrote, moved)),
             Ok((true, vec!["`/opt/audit/second`".to_string()]))
         );
         assert_eq!(
-            install_noting_moved(home.path(), &CODEX, bin, false, false),
+            install_noting_moved(home.path(), &CODEX, bin, ModeAsked::AtLeastEnforce)
+                .map(|(wrote, moved, _)| (wrote, moved)),
             Ok((false, Vec::new()))
         );
 
@@ -2680,7 +2718,8 @@ mod tests {
         ]}});
         write(home.path(), CODEX.file, &twice.to_string());
         assert_eq!(
-            install_noting_moved(home.path(), &CODEX, bin, false, false),
+            install_noting_moved(home.path(), &CODEX, bin, ModeAsked::AtLeastEnforce)
+                .map(|(wrote, moved, _)| (wrote, moved)),
             Ok((true, Vec::new()))
         );
         assert_eq!(
@@ -2716,7 +2755,8 @@ mod tests {
             json!({"hooks": {"PreToolUse": [{"hooks": []}, theirs()]}})
         );
         assert_eq!(
-            install_noting_moved(home.path(), &CODEX, bin, false, false),
+            install_noting_moved(home.path(), &CODEX, bin, ModeAsked::AtLeastEnforce)
+                .map(|(wrote, moved, _)| (wrote, moved)),
             Ok((true, Vec::new()))
         );
         assert_eq!(
@@ -3706,6 +3746,7 @@ mod tests {
         let connected = |moved: Vec<String>| Connected {
             outcome: Outcome::Active { changed: true },
             moved,
+            settled: ModeAsked::Keep.settle([]),
         };
         assert_eq!(connected(Vec::new()).notes(&CODEX), Vec::<String>::new());
         let one = connected(vec!["`/opt/audit/before`".to_string()]).notes(&CODEX);
@@ -3812,9 +3853,13 @@ mod tests {
             connect(home.path(), &GEMINI, bin, false, true, None),
             Ok(Outcome::Active { changed: false })
         );
-        // The other mode is a change.
+        // No mode named: the one it has stays. The other mode is a change.
         assert_eq!(
             connect(home.path(), &GEMINI, bin, false, false, None),
+            Ok(Outcome::Active { changed: false })
+        );
+        assert_eq!(
+            connect(home.path(), &GEMINI, bin, true, false, None),
             Ok(Outcome::Active { changed: true })
         );
         assert_eq!(uninstall(home.path(), &GEMINI), Ok(1));

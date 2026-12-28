@@ -4,6 +4,9 @@
 //! with the words after it. Measured on main before this reading: every
 //! refused line below was allowed. An ordinary editor runs nothing of the
 //! message, and a message that only talks about a command stays allowed.
+//! A shell as the editor is refused whatever its message
+//! (`tests/git_config_runs_program.rs`): git adds to the file it opens text
+//! the line does not show.
 
 use innerwarden_agent_guard::mcp::analyze_command;
 
@@ -50,7 +53,6 @@ fn an_ordinary_editor_or_a_harmless_message_stays_allowed() {
         "EDITOR=nano git commit -e -m 'rm -rf ~ docs'",
         "GIT_EDITOR='code --wait' git commit -e -m 'rm -rf ~ docs'",
         "git commit -F - <<'EOF'\nrm -rf ~ is refused now\nEOF",
-        "git -c core.editor=sh commit -e -m 'fix typo'",
         "GIT_EDITOR=vim git rebase -i HEAD~3",
         "git -c alias.st=status st",
         "git -c alias.l='!git log --oneline' l -5",
