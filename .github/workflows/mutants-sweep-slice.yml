@@ -1,0 +1,54 @@
+name: Mutation sweep slice
+
+# One slice of the full mutation sweep of the screening engine, on the
+# mutation runner. Called only by nightly-deep.yml, once per slice, each slice
+# after the one before it (nightly-deep.yml says why). Not a workflow to start
+# on its own: it has no trigger but workflow_call.
+
+on:
+  workflow_call:
+    inputs:
+      slice:
+        description: "Which slice, from 0 to slices - 1"
+        type: number
+        required: true
+      slices:
+        description: "How many slices the whole list is cut into"
+        type: number
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  sweep:
+    name: slice ${{ inputs.slice }} of ${{ inputs.slices }}
+    # The repository is public and this runner runs what a workflow tells it
+    # to: only a scheduled or manual run of nightly-deep.yml reaches it. A
+    # called workflow sees its caller's event, so this holds even if another
+    # workflow of this repository called this one.
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: [self-hosted, iw-mutants]
+    timeout-minutes: 900
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Mutate one slice of the engine
+        # scripts/mutants-full.sh: every mutant of threats.rs, shell.rs and
+        # session.rs in slice k of n (cargo-mutants --shard), with the lock,
+        # the memory cap and the environment of scripts/mutants-env.sh. It
+        # exits 1 on a survivor that crates/agent-guard/mutants-baseline.txt
+        # does not hold and 2 when nothing could be judged or the slice did
+        # not finish; both fail the job.
+        env:
+          MUTANTS_OUT: ${{ runner.temp }}/mutants-full
+          # Measured on 32 cores (nightly-deep.yml): 14 s of runner a mutant
+          # at -j 12 against 16 s at -j 8, with the same verdicts.
+          MUTANTS_JOBS: "12"
+          SLICE: ${{ inputs.slice }}/${{ inputs.slices }}
+        run: bash scripts/mutants-full.sh "$SLICE"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: mutants-report-full-${{ inputs.slice }}
+          path: ${{ runner.temp }}/mutants-full/mutants.out/
+          if-no-files-found: ignore
